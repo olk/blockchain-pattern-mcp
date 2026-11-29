@@ -932,7 +932,7 @@ uses `/app/pattern`). Drop a JSON file alongside the 109 built-in patterns.
   "best_practices": ["Practice to follow"],
   "ecosystem": ["Reference implementation"],
   "references": ["https://example.org/spec"],
-  "version": "1.0.0"
+  "version": "1.2.0"
 }
 ```
 
@@ -1090,7 +1090,7 @@ All three images are published to two registries simultaneously:
 | TEI embedder | `olkowa/blockchain-pattern-tei-embed-gpu` | `ghcr.io/olk/blockchain-pattern-tei-embed-gpu` | `$(DOCKER_TAG)`, `latest` |
 | TEI reranker | `olkowa/blockchain-pattern-tei-rerank-gpu` | `ghcr.io/olk/blockchain-pattern-tei-rerank-gpu` | `$(DOCKER_TAG)`, `latest` |
 
-All three images share the same `$(DOCKER_TAG)` (the version from `pyproject.toml`), so `tei:1.0.0` always ships with `mcp:1.0.0`. Blob deduplication keeps re-tagging unchanged TEI images cheap.
+All three images share the same `$(DOCKER_TAG)` (the version from `pyproject.toml`), so `tei:1.2.0` always ships with `mcp:1.2.0`. Blob deduplication keeps re-tagging unchanged TEI images cheap.
 
 > **Bandwidth note:** the TEI embedder image is ~7.3 GB (safetensors weights baked in; reranker ~6.7 GB). First push to each registry is ~7 GB upload. Subsequent pushes are incremental — only changed layers are transferred.
 

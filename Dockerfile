@@ -139,7 +139,7 @@ CMD ["--transport", "streamable-http"]
 
 LABEL org.opencontainers.image.title="blockchain-pattern-mcp" \
   org.opencontainers.image.description="MCP server providing blockchain pattern expertise with embedded structured reasoning" \
-  org.opencontainers.image.version="1.0.0" \
+  org.opencontainers.image.version="1.2.0" \
   org.opencontainers.image.authors="Oliver Kowalke" \
   org.opencontainers.image.source="https://github.com/Olk/blockchain-pattern-mcp" \
   org.opencontainers.image.licenses="MIT" \
