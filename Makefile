@@ -23,7 +23,7 @@
 	docker-build-tei-embed-gpu docker-build-tei-embed-cpu \
 	docker-build-tei-rerank-gpu docker-build-tei-rerank-cpu \
 	docker-build-tei-cpu \
-	docker-build-all docker-publish docker-publish-tei \
+	docker-build-all docker-publish \
 	docker-publish-all \
 	docker-up-gpu docker-up-cpu docker-down docker-logs docker-logs-follow \
 	docker-rm clean
@@ -38,8 +38,9 @@ GHCR_REPO       := ghcr.io/olk/blockchain-pattern-mcp
 
 # Local TEI image names: the lane is part of the NAME, never the tag. The -gpu
 # pair (CUDA) and the -cpu pair (candle) both carry :$(DOCKER_TAG) and :latest;
-# the compose files default to :latest. Only the GPU pair is published, under
-# the same $(DOCKER_TAG) as the server.
+# the compose files default to :latest. This repo builds (docker-build-tei*)
+# but never publishes the sidecars: registry tags ship from the shared
+# pattern-tei-infra repo (there is no docker-publish-tei target here).
 TEI_EMBED_IMAGE      := blockchain-pattern-tei-embed-gpu
 TEI_RERANK_IMAGE     := blockchain-pattern-tei-rerank-gpu
 TEI_EMBED_IMAGE_CPU  := blockchain-pattern-tei-embed-cpu
@@ -349,14 +350,7 @@ docker-publish: docker-build ## Push MCP server image to Docker Hub + GHCR + git
 	mcp-publisher login github
 	mcp-publisher publish
 
-docker-publish-tei: docker-build-tei ## Push both GPU TEI images to Docker Hub + GHCR
-	docker login -u olkowa
-	docker login ghcr.io -u olk
-	$(call publish-image,$(TEI_EMBED_IMAGE),$(TEI_EMBED_HUB_REPO),$(TEI_EMBED_GHCR_REPO))
-	$(call publish-image,$(TEI_RERANK_IMAGE),$(TEI_RERANK_HUB_REPO),$(TEI_RERANK_GHCR_REPO))
-	docker logout ghcr.io
-
-docker-publish-all: docker-publish docker-publish-tei ## Build and push all three images
+docker-publish-all: docker-publish ## Build and push the MCP server image (TEI tags ship from pattern-tei-infra)
 
 docker-up-gpu: ## Start the dev stack on the GPU pair (requires make docker-build-all once)
 	$(COMPOSE) up -d --build

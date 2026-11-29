@@ -255,13 +255,10 @@ Aggregator: `docker-build` + `docker-build-tei` + `docker-build-tei-cpu`.
 Docker Hub + GHCR (version + latest tags), creates annotated git tag
 `v<version>` if absent, and pushes the tag.
 
-### `docker-publish-tei`
-`docker-build-tei`, then pushes both GPU TEI images to both registries.
-The `-cpu` pair is never published.
-
 ### `docker-publish-all`
-Aggregator: `docker-publish` + `docker-publish-tei`. Re-running after a
-failed push is safe — already-uploaded layers are cache hits.
+Alias of `docker-publish` (the only registry push this repo owns — the TEI
+sidecar tags ship from the shared `pattern-tei-infra` repo). Re-running
+after a failed push is safe — already-uploaded layers are cache hits.
 
 ### `docker-up-gpu` / `docker-up-cpu` / `docker-down`
 Start (`up -d --build`) the compose stack (`docker/docker-compose.yml`) on
