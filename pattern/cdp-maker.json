@@ -1,0 +1,116 @@
+{
+  "name": "cdp-maker",
+  "aliases": ["collateralized-debt-position", "maker-vault", "cdp", "vault-position"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "A CDP is a per-borrower, independently-addressable debt position: a user locks collateral into a vault and draws a stablecoin against it, and the position — not the protocol's pooled accounting — is the unit of risk. This isolation is what lets a single protocol hold radically different collateral types (ETH-A at one LTV, WBTC-A at another) without one asset's volatility contaminating the others, and it is what makes the position transferable and mergeable. MakerDAO generalised the single-collateral CDP into Multi-Collateral Dai, where per-collateral-type parameters live in an `ilk` struct held in the Spotter, with `mat` carrying the liquidation ratio that every vault of that type is collectively measured against. The 150% of Single-Collateral Dai became 150% of ETH-A; the ratio is a property of the collateral type, not of the individual position, and governance adjusts it through an executive vote subject to the GSM pause delay.",
+  "mechanism": "Four contracts, each with one job. The `vat` is the central accounting ledger where a CDP is a per-ilk `urn` holding locked collateral `ink` (wad) and normalized debt `art` (wad); actual debt is `art` times the ilk's `rate` accumulator, and positions change only through `frob` deltas (`dink`, `dart`), so accounting is centralised even though risk is not. Collateral enters and leaves the vat through per-type Join adapters, while user-facing vault management (numbered CDPs, transfers, merges) sits in the DssCdpManager (`open`, `frob`, `flux`, `quit`, `enter`, `give`) fronted by DSProxy wallets. The `spotter` reads each collateral's OSM/Median price, divides by the governance-set liquidation ratio `mat`, and stores the resulting `spot` price per ilk in the vat; a vault is safe exactly while `ink * spot >= art * rate`. The `dog` is the keeper-facing entry point: `bark(ilk, urn, kpr)` reverts if the position is safe, otherwise seizes it via `vat.grab`, books the debt to the vow with `fess`, starts a Dutch auction through the ilk's clipper (`kick`), and increments `Dirt` against the global `Hole`. The clipper opens each auction at the OSM price scaled by `buf` and decays it per its Abacus function, so a keeper buys at the current on-chain price with single-block settlement — no bidding capital needed, which is precisely why the global liquidation limit could be raised relative to Liquidations 1.2.",
+  "invariants": [
+    "For every vault, ink x spot >= art x rate (collateral value covers debt times the liquidation ratio) — enforced atomically inside `frob` at draw and withdrawal time, not checked after the fact.",
+    "`free` may only withdraw collateral beyond the minimum required; withdrawing collateral into an unsafe range must revert at the point of withdrawal, not at liquidation.",
+    "The global liquidation limit must hold: total DAI in active auctions ≤ `Hole`, with a matching per-ilk `hole` cap, so a market crash cannot dump unbounded collateral onto the auctions at once.",
+    "Vat debt conservation: `vat.debt` must equal total outstanding normalized debt across all ilks, and every unit of Dai must be matched by either urn debt or booked system debt (Sin) — asserted after every frob/grab/fork/fold/heal.",
+    "An auction shortfall must be booked as system debt (Sin in the vow), never silently dropped; any surplus above tab plus penalty returns to the vault owner.",
+    "Dust handling: if a partial liquidation would leave a leftover below the ilk's `dust`, the whole vault is liquidated instead; a partial liquidation whose own auction would be dusty must revert.",
+    "Emergency shutdown must be reachable from any state, and after it no new debt can be drawn and no new auctions started."
+  ],
+  "participants": [
+    {"role": "Vault owner", "responsibility": "Opens the position, chooses collateral amount, manages the debt ratio, and bears liquidation risk."},
+    {"role": "Keeper", "responsibility": "Monitors positions, triggers `bark` on any unsafe vault, and buys in the resulting auction; permissionless and profit-driven."},
+    {"role": "Spotter / oracle", "responsibility": "Reports each collateral's price and holds the governance-set `mat` that defines the liquidation threshold."},
+    {"role": "Governance", "responsibility": "Sets per-ilk risk parameters (liquidation ratio, debt ceiling, penalty, dust) via executive spells subject to the GSM delay."},
+    {"role": "Vow / Surplus buffer", "responsibility": "Absorbs system surplus from stability fees and covers bad debt the auctions cannot raise before a debt auction recapitalises it."}
+  ],
+  "use_cases": [
+    "Stablecoin issuance from over-collateralised crypto collateral (the original SCD and MCD design)",
+    "Vault-based lending with per-collateral risk isolation, where one volatile asset must not taint another's LTV",
+    "Positions that can be transferred or merged, since a CDP is an addressable object with an id",
+    "Protocols that want debt positions with an explicit, per-position collateral ratio rather than a pooled health factor"
+  ],
+  "benefits": [
+    "Per-collateral risk isolation: an ETH-A vault's parameters change without affecting WBTC-A holders.",
+    "Explicit per-position accounting makes the system auditable — every unit of debt is attributable to a named vault with a named collateral.",
+    "Stability fees accrue directly to the position as debt, so borrower cost is a single monotone quantity.",
+    "Dutch-auction liquidations are settleable within a transaction, letting keepers use flash loans instead of bidding capital.",
+    "Positions are transferable and mergeable objects, enabling secondary markets for individual vaults.",
+    "Vat-based ledger centralises all accounting in one module, so invariant violations are localised."
+  ],
+  "tradeoffs": [
+    "Per-position isolation means capital is not shared — a market with many small vaults has fragmented liquidity and more gas per dollar of debt.",
+    "Accounting the system as independent CDPs means no netting: offsetting long and short positions cannot cancel, so bad debt accrues rather than being diversified away.",
+    "Auction-based liquidation requires keeper capital and depth; without sufficient auction demand, the system accrues bad debt and the Vow is drained.",
+    "The global liquidation limit caps concurrent auction exposure — setting it low creates a backlog of increasingly stale positions that may accrue bad debt above market rates by the time they are processed.",
+    "Emergency shutdown is a hard, unrecoverable reset that freezes all positions; necessary but catastrophic.",
+    "Raising the liquidation ratio immediately liquidates every position below the new threshold, which is a blunt policy instrument."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 6,
+    "scalability": 6,
+    "decentralization": 7,
+    "composability": 8,
+    "liquidity": 6,
+    "simplicity": 6,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Auction grinding (Liquidations 1.x English auctions): manipulating successive bids to clear collateral cheaply — the Dutch-auction clipper plus the liquidation penalty (chop) are the defense.",
+    "Oracle compromise or misconfigured `mat`: a corrupted Median/OSM price or wrongly-set liquidation ratio makes safe vaults barkable or leaves unsafe vaults unbarkable.",
+    "Stale price liquidations: if the oracle updates on a delay, vaults are liquidated against a price no longer current, systematically draining users during volatility.",
+    "Dust DoS: creating many vaults below the dust threshold and leaving them open — the liquidation path must resolve dusty leftovers instead of letting them accumulate as a DoS vector.",
+    "Insufficient collateral auction debt (bad debt): when the collateral auction cannot raise debt + penalty, the shortfall drains the Surplus buffer and, if it runs out, triggers a debt auction that dilutes governance token holders.",
+    "Privileged-key abuse: a compromised governance, pause, or ESM-threshold operator can halt the system or trigger an irreversible emergency shutdown, freezing all user positions."
+  ],
+  "mitigations": [
+    "Apply a liquidation penalty (chop) to make auction grinding unprofitable relative to the manipulation gain.",
+    "Enforce the global liquidation limit (Hole/Dirt) plus per-ilk hole/dirt so auctions cannot exceed market depth; Liquidations 2.0's Dutch auction allows a higher limit because settlement is atomic and flash-loan-funded.",
+    "Bound auction staleness: auctions restart via `redo` once elapsed time exceeds `tail` or the price decays below the `cusp` fraction of `top`, re-anchoring `top` to the OSM price scaled by `buf`; buyers cap their price via `take`'s `max` parameter.",
+    "Use Dutch auctions with instant settlement and keeper incentives so liquidations do not depend on large keeper bidding capital.",
+    "Enforce the vat safety check (ink x spot >= art x rate) atomically inside every `frob`, and update `spot` only through the delayed OSM-fed spotter poke, so borrowers and keepers share one price per block.",
+    "Add a dust-handling path and set per-ilk dust thresholds so partial liquidations cannot strand unprofitable dusty auctions.",
+    "Route all risky paths through a pausable global-stop with a documented, governance-timelocked emergency shutdown for the truly unrecoverable case."
+  ],
+  "audit_checklist": [
+    "Does `vat.debt` still equal total normalized debt across all ilks (sum of Art x rate) after every frob/grab/fork/fold/heal?",
+    "Is the safety check (ink x spot >= art x rate) enforced atomically inside frob for both debt draws and collateral withdrawals?",
+    "Are both the global limit (`Hole`/`Dirt`) and the per-ilk limit (`hole`/`dirt`) checked before `bark` starts any auction?",
+    "Does `take` revert while the auction needs reset (elapsed > `tail` or price/top < `cusp`), does `redo` re-anchor `top` to the OSM price scaled by `buf`, and is the buyer's `max` price cap enforced?",
+    "When a partial liquidation would leave a leftover below `dust`, is the whole vault liquidated instead — and does a partial liquidation whose own auction would be dusty revert?",
+    "Is the liquidation penalty calibrated to make auction grinding uneconomic at the current vault size distribution?",
+    "Can the pause/emergency-shutdown path be triggered by anything other than governance, and is it documented as irreversible?",
+    "Does accounting of bad debt flow correctly from `dog` → clipper → Surplus buffer → debt auction, and what is the exact trigger for the debt auction?",
+    "Does closing a vault require repaying art x rate (principal plus accrued stability fee) in DAI, with no governance-token leg owed by the borrower?"
+  ],
+  "related_patterns": ["algorithmic-stablecoin", "hybrid-stablecoin-frax", "over-collateralized-lending", "flash-loan", "perpetual-futures"],
+  "design_principles": [
+    "Isolate risk per position and per collateral type; pooled accounting hides cross-contamination between assets.",
+    "Centralise accounting (the vat) while decentralising risk (per-vault positions), so invariants are checkable in one place.",
+    "Liquidate via a decaying-price auction with a stale-auction reset and a rate limiter, never via an unguarded market call.",
+    "Make every parameter governance-adjustable through a delay, and make the delay long enough to survive a panic.",
+    "Ensure a keeper can act atomically (flash-loan-funded Dutch auction) so liquidation does not depend on scarce keeper capital."
+  ],
+  "best_practices": [
+    "Use a double-entry vat-style ledger so all balance changes are audited in one module.",
+    "Make `bark` require the vault be unsafe at the current spot price, revert when global or per-ilk hole room is exhausted, and handle dusty leftovers per the edge-case logic.",
+    "Model liquidations as instant-settlable Dutch auctions so keepers can flash-borrow, avoiding the keeper-capital bottleneck.",
+    "Fuzz open/frob/flux/quit/bark sequences asserting vat debt conservation and per-urn safety after every operation.",
+    "Set the global liquidation limit against observed keeper and market depth, and revisit it as market structure changes."
+  ],
+  "ecosystem": [
+    "MakerDAO SCD (Single-Collateral Dai, ETH only) and MCD (Multi-Collateral Dai, per-ilk vaults) as the canonical implementations",
+    "The `vat` / Join adapter / `spotter` / `dog` + clipper contract decomposition as the reference architecture",
+    "Liquidations 2.0 Dutch-auction clipper design with Abacus price decay (linear or stair-step exponential decrease)",
+    "Spark Protocol, the Maker/Sky-governed Aave-v3-fork lending market using D3M-minted DAI liquidity and sDAI/sUSDS savings vaults, including the Gnosis Chain xDAI bridge yield integration",
+    "Sky rebrand (2024): MakerDAO became Sky with DAI optionally upgradeable 1:1 to USDS and MKR to SKY; the vault/CDP core continues to secure the stablecoin"
+  ],
+  "references": [
+    "Maker Protocol, Vault Integration Guide, Multi-Collateral Dai, 2021 — https://github.com/makerdao/developerguides/blob/master/vault/vault-integration-guide/vault-integration-guide.md",
+    "MakerDAO DSS, clip.sol source (kick/take/redo, tail/cusp staleness reset, chost partial-purchase guard) — https://github.com/makerdao/dss/blob/master/src/clip.sol",
+    "Maker Governance Manual, Liquidation Ratio parameter, 2022 — https://github.com/makerdao/governance-manual/blob/main/parameter-index/vault-risk/param-liquidation-ratio.md",
+    "Maker Protocol, Global Liquidation Limit parameter, 2022 — http://manual.makerdao.com/parameter-index/core/param-global-liquidation-limit.md",
+    "Maker Protocol, Collateral Auction Integration Guide (Dog/Clipper/Sale structs, Dutch auction, hole/dirt), 2022 — https://github.com/makerdao/developerguides/blob/master/mcd/collateral-auction-integration-guide/collateral-auction-integration-guide.md",
+    "MakerDAO DSS, dog.sol source (bark, partial-liquidation and dust edge cases) — https://github.com/makerdao/dss/blob/master/src/dog.sol",
+    "MIP45: Liquidations 2.0 - Liquidation System Redesign — https://github.com/makerdao/mips/blob/master/MIP45/mip45.md"
+  ],
+  "version": "1.0.1"
+}

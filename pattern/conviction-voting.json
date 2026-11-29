@@ -1,0 +1,127 @@
+{
+  "name": "conviction-voting",
+  "aliases": ["continuous-voting", "time-weighted-voting", "conviction-funding"],
+  "category": "governance",
+  "layer": "governance",
+  "context": "A DAO must decide which of dozens of standing spending requests deserve treasury funds, and gathering a fresh quorum per proposal does not scale — participation collapses under the attention cost of deadlines. Conviction voting replaces the ballot with a clock. Supporters continuously stake governance tokens behind proposals they want funded; the weight of that support grows the longer the stake sits in place and decays when it is pulled; a proposal executes automatically the instant its accumulated conviction crosses a threshold set by how large a slice of the pool it asks for. There is no ballot date, no quorum to assemble, and no coordinator calling the vote. Originally framed by Michael Zargham as Social Sensor Fusion (stakers as noisy sensors whose signals are integrated over time), developed with the Commons Stack and BlockScience from 2019, parameter-tuned in cadCAD before deployment, and first shipped as an Aragon app by 1Hive.",
+  "mechanism": "State per proposal is a conviction accumulator, not a vote tally. Each block or update step: `y_{t+1} = alpha * y_t + sum_a x[a,i]` — previous conviction is multiplied by a decay factor alpha (just below 1) and the currently staked support for that proposal is added on top. The same alpha both charges conviction up and bleeds it down, so influence must be maintained rather than cast once; the parameter is normally quoted as a half-life and is applied per block, not per day (1Hive's Aragon app shipped `decay = 0.9999599`, described in its README as a three-day half-life — ln(0.5)/ln(0.9999599) is ~17,285 blocks, which is three days only at ~15s blocks). Each participant's stake `x[a,i]` is bounded by their holdings `h[a]`, and because stake is rival — tokens behind proposal i are not behind proposal j — conviction functions as a prioritisation mechanism as well as a decision one. Passing is decided by a trigger function comparing `y[i]` against a threshold that scales with the proposal's request size `mu_i = r[i]/R`, so a small ask needs little sustained support and a large ask needs much more; past a configured `maxRatio` (1Hive used 0.2, capping any single proposal at ~20% of the pool) no achievable conviction can pass. When `y[i] >= y*[i]` the proposal is removed from the candidate set and `R` drops by `r[i]`.",
+  "invariants": [
+    "A vote's weight is a function of how long tokens have been staked, so borrowed capital held for a single transaction accrues effectively no conviction.",
+    "A participant's total staked conviction across all proposals is bounded by their token holdings — support cannot be duplicated.",
+    "A passed proposal is removed from the candidate set and its request is deducted from the funding pool exactly once.",
+    "The decay factor alpha is applied per block/tick, so the effective half-life in wall-clock time is a function of the chain's block time, not a chain-independent constant.",
+    "A proposal whose request fraction exceeds maxRatio can never pass, regardless of accumulated conviction.",
+    "Withdrawing support does not retroactively invalidate other proposals' convictions; each accumulator is independent.",
+    "Threshold computation depends only on the current pool size R, so earlier passes change the bar for later proposals."
+  ],
+  "participants": [
+    {"role": "Supporter", "responsibility": "Stakes governance tokens behind one or more proposals and moves stake freely between them; accepts that conviction decays when withdrawn."},
+    {"role": "Proposal submitter", "responsibility": "Requests a specific amount from the shared pool, which fixes the proposal's passing threshold."},
+    {"role": "Pool / treasury custodian", "responsibility": "Holds the common pool, deducts on pass, and funds the payment; the pool is what makes continuous allocation meaningful."},
+    {"role": "Parameter setter", "responsibility": "Chooses decay, maxRatio, minimum-conviction floor, and challenge deposit — the settings determine the system's whole behaviour."},
+    {"role": "Challenger / court", "responsibility": "In production deployments (e.g. GIVgarden), disputes an executed proposal into an escalation court; conviction voting alone has no rejection path."}
+  ],
+  "use_cases": [
+    "Continuous grant and treasury allocation where a steady flow of funding requests competes for a shared pool (1Hive Gardens allocating HNY; GIVgarden on Gnosis Chain — deprecated Mar 2024, kept as historical reference)",
+    "Communities that want funding to flow continuously instead of in lumpy voting cycles",
+    "Public-goods funding pools where the question is priority ordering, not a binary protocol upgrade",
+    "Large one-off funding experiments such as the Aragon Association's $50,000 Conviction Funding pilot (Aug–Oct 2020) that deliberately ran longer than a normal vote"
+  ],
+  "avoid_when": [
+    "Decisions must complete quickly — security patches, emergency parameter changes, and contract upgrades are unsuited to a mechanism that is slow by design",
+    "The decision is binary and needs a clear yes/no record rather than a priority ordering",
+    "There is no common pool to allocate from; conviction voting is a fund-distribution mechanism, not a general governance system",
+    "You cannot tolerate parameter sensitivity — decay and threshold shape determine everything and no setting is correct across treasuries"
+  ],
+  "anti_patterns": [
+    "Quoting a half-life in days without stating the chain's block time — the decay constant is per-block, so the same alpha is a different duration on a different chain",
+    "Assuming time-weighting fixes plutocracy — it blunts a large position arriving late but does nothing about a large position arriving early and waiting",
+    "Deploying without simulating parameters against your own proposal volume; the reference implementation ships as a cadCAD simulation for a reason",
+    "Treating conviction voting as a replacement for a conventional governor — in practice it sits alongside one, with a timelock-backed path for urgent binary votes",
+    "Setting minConviction to zero, letting small proposals spam the candidate set and drain the pool"
+  ],
+  "known_attacks": [
+    "Patient-whale capture — a large holder stakes early and simply waits; conviction weighting only removes the *late-arrival* advantage, not the size advantage",
+    "Conviction oscillation — rapidly moving stake between proposals to harvest charge-up in one place while decay runs in another; mitigated by the fact that decay and charge-up use the same alpha, so oscillation is roughly symmetric and net-negative",
+    "Proposal spam — many low-quality proposals accumulating just enough slow conviction to drain the pool; mitigated by a minimum-conviction floor and maxRatio",
+    "Parameter griefing by whoever can set decay/maxRatio — changing alpha mid-flight invalidates every holder's expectation about how long commitment must be held",
+    "Pool-capture via a single large request that permanently raises R's reduction and starves later small proposals"
+  ],
+  "mitigations": [
+    "Simulate decay, threshold shape, maxRatio, and effective-supply assumptions in cadCAD against historical proposal volume before launch, and re-simulate on every parameter change",
+    "Publish parameters on-chain and change them only through the DAO's ordinary governance path, with an effective date that respects holders' time horizon",
+    "Enforce a minimum conviction threshold for small proposals and a maxRatio cap on any single request",
+    "Layer a challenge deposit plus an escalation court around the mechanism for production deployments — conviction voting alone has no route to reject a passed proposal",
+    "State the per-block decay constant explicitly alongside the intended wall-clock half-life and the target chain's block time"
+  ],
+  "audit_checklist": [
+    "Is the decay factor applied per block/tick, and is the implied half-life computed from the actual target chain's block time?",
+    "Is a participant's total staked support across all proposals provably bounded by their holdings?",
+    "Does the trigger function's threshold scale monotonically with the requested fraction of the pool?",
+    "Is there a hard maxRatio beyond which a proposal can never pass, and is it enforced on submission rather than at execution?",
+    "Can a passed proposal be executed twice, or can a stale threshold be applied after the pool has already been reduced?",
+    "Is there a minimum-conviction floor so trivial proposals cannot drain the pool?",
+    "Is there any rejection or challenge path for a proposal that crosses threshold maliciously?",
+    "Does the escrow/stake accounting survive a supporter withdrawing while their accumulated conviction is still nonzero?"
+  ],
+  "related_patterns": ["snapshot-governance", "quadratic-voting", "erc20-votes", "ve-tokenomics", "on-chain-governance"],
+  "design_principles": [
+    "Replace the deadline with a clock — commitment expressed as duration, not as a moment",
+    "Make support rival — a token backing one proposal is not backing another, so prioritisation is forced rather than optional",
+    "Charge up and bleed down at the same rate so influence must be maintained, not cast once",
+    "Scale the passing bar to the size of the ask so the pool is rationed by the community's own finite stake",
+    "Model the dynamics before deploying — the parameter surface is the design"
+  ],
+  "best_practices": [
+    "Simulate the full parameter set (decay, maxRatio, minimum conviction, threshold shape) against your own proposal history before launch",
+    "State the decay constant per block and the target chain's block time so the half-life is unambiguous",
+    "Run a conventional timelock-backed binary governor in parallel for security-critical and time-critical decisions",
+    "Add a challenge deposit and escalation court in production; the raw mechanism has no rejection path",
+    "Track the effective (participating) supply separately from total supply when tuning the threshold curve"
+  ],
+  "ecosystem": [
+    "1Hive Gardens (Aragon app on Gnosis Chain / xDai) — the first production deployment, allocating the HNY pool",
+    "GIVgarden (GIVeth) — a Gardens deployment publishing its parameters openly (30-day conviction growth, 2.5% per-proposal spending cap, 5% minimum conviction, 5000/10000 GIV action and challenge deposits, Celeste as escalation court); deprecated 7 Mar 2024, docs retained for historical reference",
+    "Aragon Association Conviction Funding pilot — $50,000 allocated over ~6 weeks on mainnet, Aug–Oct 2020",
+    "cadCAD (BlockScience) — the simulation framework used to model and tune the mechanism before deployment",
+    "Substrate's on-chain democracy `Conviction` enum — a related but distinct mechanism where conviction is a multiplier paired with a longer capital lock"
+  ],
+  "benefits": [
+    "No per-proposal coordination overhead — participants express preference whenever they like, so the quorum-assembly bottleneck disappears",
+    "Structurally immune to last-minute swings and flash-loan votes, because weight is a function of duration and cannot be manufactured in one transaction — no snapshot rule or same-transaction check needed",
+    "Time-weighting gives long-term community members more influence than short-term participants",
+    "Continuous fund flow instead of lumpy periodic distributions",
+    "Multiple proposals can accrue conviction simultaneously, so the community is always prioritising rather than queueing",
+    "Rich temporal signal: the whole conviction curve is auditable, not just a final tally"
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 8,
+    "scalability": 8,
+    "decentralization": 6,
+    "composability": 5,
+    "liquidity": 6,
+    "simplicity": 5,
+    "privacy": 5
+  },
+  "tradeoffs": [
+    "Slow by construction — nothing passes quickly, so it is unusable for emergency action and must sit alongside a conventional governor",
+    "Still token-weighted at the base — a large holder who commits early and holds long still dominates, so the underlying plutocracy critique survives the timing mitigation",
+    "Highly parameter-sensitive — decay, maxRatio, and threshold shape determine the entire behaviour and none of them transfers across treasuries",
+    "Stake is tied up for the duration of commitment; capital is locked while conviction charges",
+    "Threshold depends on the current pool size, so early passes raise the bar for later proposals and create ordering effects",
+    "No native rejection path: the raw mechanism only executes, never rejects, so production deployments must add deposits and a court",
+    "Base weight is token ownership, so it inherits every Sybil and identity problem of token-weighted systems — pairing with a Sybil-resistant layer (quadratic, conviction-of-identity) is a common but separate concern"
+  ],
+  "references": [
+    "Michael Zargham / BlockScience, A Brief History of Conviction Voting, 2020 — https://blog.block.science/a-brief-history-of-conviction-voting/",
+    "BlockScience / 1Hive, Mathematically Formalizing the Conviction Voting Algorithm (algorithm_overview.ipynb), 2019 — https://github.com/BlockScience/Aragon_Conviction_Voting/blob/master/algorithm_overview.ipynb",
+    "1Hive, Conviction Voting cadCAD algorithm overview — https://github.com/1Hive/conviction-voting-cadcad/blob/master/algorithm_overview.ipynb",
+    "Conviction Voting, mechanism reference (alpha, trigger function, minConviction) — https://www.convictionvoting.xyz/",
+    "Conviction Voting, DAO governance concept page with deployed parameters and half-life/block-time analysis — https://caper.network/wiki/dao-governance/concepts/voting/conviction-voting",
+    "Blossom Software, A conviction voting app for 1Hive — case study, 2020 — https://blossom.software/work/conviction-voting/",
+    "Giveth, GIVgarden parameters (Conviction Growth 30d, Spending Limit 2.5%, Min Conviction 5%, deposits 5000/10000 GIV; deprecated Mar 2024) — https://docs.giveth.io/givgarden",
+    "Parity Technologies, frame/democracy/src/conviction.rs — Substrate conviction/lock-period mechanism — https://github.com/paritytech/substrate/blob/42044053b5895991d06ddc776e45da61c6462c78/frame/democracy/src/conviction.rs"
+  ],
+  "version": "1.0.0"
+}

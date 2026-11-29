@@ -1,0 +1,98 @@
+{
+  "name": "algorithmic-stablecoin",
+  "aliases": ["pure-algorithmic-stablecoin", "mint-burn-stablecoin", "seigniorage-shares-stablecoin"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "A pure algorithmic stablecoin (UST, IRON, Basis Cash, and their descendants) holds no exogenous reserve. It is backed solely by a second, volatile governance/share token (LUNA, TITAN, BAS) that it mints and burns at par value: one unit of the stable is always redeemable for a dollar-denominated quantity of the share token at whatever the protocol's oracle says that token is worth. The peg is supposed to be held by arbitrage alone — buy the stable below par, burn it for share tokens, sell the share tokens; or buy share tokens, burn them to mint the stable at par, sell the stable above par. Nobody has to be trusted, and the design is capital-efficient, which is exactly why it kept being rebuilt after each collapse: Terra (UST/LUNA, ~$18.7bn at the May 2022 top), Iron Finance's IRON/TITAN, and the earlier Basis/Basis Cash variants all reasoned that arbitrageur incentives alone would pin the price. What those systems actually needed was a bound on the size of the arbitrage window relative to the depth of external liquidity — and the mechanism that enforces that bound is the part each one got wrong.",
+  "mechanism": "Three components. (1) A mint/burn market module offering `swap(UST -> LUNA)` and `swap(LUNA -> UST)` at a 1:1 dollar value taken from an on-chain oracle. (2) An oracle aggregating exchange prices on a fixed interval — Terra's Luna exchange rate was the stake-weighted median of validator-submitted prices tallied each 5-block VotePeriod under a prevote/reveal scheme. (3) A share token whose staking yield was the engine of demand: validators must stake LUNA to secure the chain, and Anchor's ~19.5% subsidized yield is what pulled ~$14bn — roughly three quarters of the ~$18.7bn outstanding UST — off the secondary market and into a yield protocol. The self-reference is the whole design: UST demand creates LUNA staking demand, LUNA price rises, which makes minting UST profitable, which expands UST supply. Remove the exogenous demand source and the loop inverts. Terra deliberately throttled the loop with two parameters — a BasePool-sized redemption capacity and a spread that grew with volume — sized so on-chain redemption could never exceed the depth of the CEX liquidity the oracle read. Widening that capacity while confidence was already draining removed the throttle: the BasePool/PoolRecoveryPeriod parameter changes during the May 2022 depeg raised estimated minting capacity from ~$293M toward ~$1.2B.",
+  "invariants": [
+    "The share token's market capitalisation must stay at or above the stablecoin's outstanding supply for every holder to be able to redeem at par — the CEPR analysis shows the ratio fell below 0.5 on 10 May 2022, after which no feasible quantity of LUNA could redeem all outstanding UST.",
+    "The arbitrage channel must always be open: the total volume redeemable per period must exceed the volume holders want to redeem in the period the peg is under pressure.",
+    "On-chain redemption capacity must remain strictly below the off-chain liquidity the oracle prices against, or the oracle itself becomes the arbitrage target.",
+    "The oracle must not lag the exchange price it tracks — a delayed price makes the mint/burn rate stale and lets arbitrage extract value from the gap.",
+    "The share token must not be simultaneously (a) the only backing, (b) the staking asset securing the chain, and (c) the yield-bearing asset attracting stablecoin demand, because all three collapse on the same signal."
+  ],
+  "participants": [
+    {"role": "Holder", "responsibility": "Holds the stablecoin as a dollar substitute and is the residual claimant on the share token."},
+    {"role": "Share-token holder / validator", "responsibility": "Stakes the share token to secure the chain and capture yield, absorbing the inflation that minting the stablecoin creates."},
+    {"role": "Arbitrageur", "responsibility": "Supplies the peg by burning on one side and buying the other, but only within the redemption capacity and spread actually offered."},
+    {"role": "Oracle operators", "responsibility": "Report the share token price; their consensus defines the mint/burn rate and therefore the redemption value."},
+    {"role": "Protocol treasury", "responsibility": "Holds an external reserve (Terra's Luna Foundation Guard bitcoin) used to prop the peg when the endogenous loop fails — an admission that the pure loop is insufficient."}
+  ],
+  "benefits": [
+    "Fully collateralised by its own logic rather than by third-party custody, so there is no issuer balance sheet to attest.",
+    "Capital-efficient relative to an over-collateralised design: no lock-up of $1.50 of ETH per $1 of DAI.",
+    "Composable with the host chain's staking economics — the stablecoin's demand directly funds the chain's security budget.",
+    "Reflexivity creates a demand flywheel in the growth phase that no collateral-backed design can match on capital efficiency."
+  ],
+  "tradeoffs": [
+    "The peg's only enforcement is arbitrageur willingness, which is exactly weakest under stress — precisely when it is needed most.",
+    "Redemption capacity and spread, the only brakes on the run, are the same parameters an attacker profits from widening.",
+    "The stablecoin's market cap outgrowing the share token's is a positive-feedback depeg, not a bug: the CEPR framework notes only two of three of {peg stability, decentralisation, capital efficiency} can hold at once.",
+    "Governance of the oracle is governance of the peg; validator-submitted prices are a political process regardless of the median arithmetic.",
+    "Scarce external reserves can only cover a fraction of the liability — LFG's $1.5bn defence was 8% of the $18bn outstanding, against Hong Kong's currency board holding more than 3x stock of currency.",
+    "The redemption queue/fee structure is not neutral: Rostova's transaction-level analysis finds the limit on at-par redemption was the main factor impeding price stabilisation in the first days of the collapse, before the oracle degraded."
+  ],
+  "quality_attributes": {
+    "security": 2,
+    "cost_efficiency": 9,
+    "scalability": 6,
+    "decentralization": 8,
+    "composability": 8,
+    "liquidity": 4,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Death spiral / reflexive run: redemptions mint more share token, diluting its price, which raises the LUNA value per UST needed and invites more redemptions. LUNA supply went from 0.4bn on 10 May to 32bn on 12 May; price from $31 to $0.01.",
+    "Oracle-driven arbitrage extraction: depress the share token on the exchanges the oracle reads, mint the stable at the stale high rate, then swap back — profitable exactly when fees are too low to price manipulation in. Terra sized fees against exchange liquidity to make this unprofitable; any growth in on-chain redemption capacity re-opened it.",
+    "Volatility spiral driven by native staking economics: as the share token falls, validator stake becomes nearly worthless, cheap to acquire, and Terra had to halt the chain — which removed the staking demand that was propping the peg.",
+    "Yield-dependency contagion: a large share of the stablecoin supply sat in Anchor, so any Anchor withdrawal rate became a direct UST burn rate. Between 7–8 May, ~20% of Anchor deposits exited and LUNA fell 17%.",
+    "Minsky moment (Liu, Makarov & Schoar): once the share token's market cap fell below the stablecoin's, redemption at par became arithmetically impossible and the peg could not be defended by any amount of arbitrage."
+  ],
+  "mitigations": [
+    "Full exogenous collateralisation — MakerDAO's model — and the one Frax actually adopted in V3, targeting >=100% CR at all times.",
+    "Exogenous reserve coverage that scales with supply; the CEPR and Richmond Fed analyses both point to reserves far exceeding outstanding stablecoin, as Hong Kong's currency board held.",
+    "A direct redemption path to a token exogenous to the system, which Rostova identifies as absent in UST and a major factor in the collapse.",
+    "A redemption spread that rises sharply with volume and a capacity ceiling calibrated against external liquidity depth, never relaxed while the peg is stressed.",
+    "Oracle hardening: median-of-submitters with outlier rejection, plus deviation bounds against a slow-moving reference rate rather than pure block-by-block exchange prices.",
+    "Decouple the yield source from the stablecoin. Anchoring the stablecoin's demand to an unsustainable 20% APY in the system that issues it is the load-bearing error."
+  ],
+  "audit_checklist": [
+    "What is the exact ratio of backing asset market cap to outstanding stable supply, at its historical minimum? At what price of the backing asset does it fall below 1?",
+    "How large is the redemption window relative to the depth of the liquidity the oracle prices against, at the moment of maximum stress rather than at genesis?",
+    "Can governance widen the redemption capacity or lower the spread without a delay? Is that delay long enough to matter in a panic?",
+    "What fraction of the stablecoin's supply sits in the system's own lending or yield protocol, and what is the withdrawal rate observed in the worst historical run?",
+    "Does the oracle degrade gracefully under stress — what happens if exchange prices diverge across venues?",
+    "Does the chain's staking requirement depend on the backing token's price? If it falls to near zero, what halts or governance attack follows?",
+    "Is there an exogenous reserve, what is it denominated in, and what fraction of supply does it cover at the peak?"
+  ],
+  "related_patterns": ["hybrid-stablecoin-frax", "cdp-maker", "over-collateralized-lending", "constant-product-amm", "stable-swap-curve"],
+  "design_principles": [
+    "Only two of {peg stability, decentralisation, capital efficiency} can be achieved at once; the design names which one it sacrifices.",
+    "The backing token's value must derive from something other than the stablecoin it backs, or the peg has no external anchor.",
+    "Any brake on the endogenous loop is also a brake on user exits — brake design is liquidity design.",
+    "A reserve that does not scale with liability is a political gesture, not a solvency mechanism."
+  ],
+  "best_practices": [
+    "If building one, size the exogenous reserve at multiples of peak outstanding supply before launch, not after.",
+    "Treat the oracle as part of the security model: define the maximum tolerated deviation, the staleness bound, and the fallback feed.",
+    "Publish the redemption capacity and spread policy in advance and commit to not relaxing it under stress.",
+    "Never route the stablecoin's demand through a yield product denominated in the backing token."
+  ],
+  "ecosystem": [
+    "Terra UST/LUNA with the Luna Foundation Guard bitcoin reserve (May 2022 collapse)",
+    "Iron Finance IRON/TITAN (June 2021 partial-collateralised depeg)",
+    "Rai Reflex Index RAI (PID-controlled, ETH-collateralized, free-floating design as an alternative to a volatile single share token)",
+    "Frax's migration from fractional-algorithmic to fully collateralised as the canonical correction"
+  ],
+  "references": [
+    "Jiageng Liu, Igor Makarov, Antoinette Schoar, Anatomy of a Run: The Terra Luna Crash, NBER Working Paper 31160, 2023 — https://www.nber.org/papers/w31160 (published version: Journal of Financial Economics 184, 2026 — https://doi.org/10.1016/j.jfineco.2026.104359)",
+    "Russell Wong, Why Stablecoins Fail: A Look at Terra, Federal Reserve Bank of Richmond Economic Brief 22-24, 2022 — https://www.richmondfed.org/publications/research/economic_brief/2022/eb_22-24",
+    "Paul Tierno, Andrew P. Scott, Eva Su, Algorithmic Stablecoins and the TerraUSD Crash, Congressional Research Service Insight IN11928, 2022 — https://www.congress.gov/crs_external_products/IN/PDF/IN11928/IN11928.2.pdf",
+    "CEPR, Algorithmic stablecoins and devaluation risk, VoxEU Columns, 2022 — https://cepr.org/voxeu/columns/algorithmic-stablecoins-and-devaluation-risk",
+    "Gleb Kurovskiy, Natalia Rostova, How Algorithmic Stablecoins Fail, SNB-CIF Conference on Cryptoassets and Financial Innovation, 2023 — https://www.snb.ch/dam/jcr:5140cb30-3c8c-433d-8619-0354b8f1036e/sem_2023_05_26_rostova.n.pdf",
+    "Jaewoo Cho, A Token Economics Explanation for the De-Pegging of the Algorithmic Stablecoin: Analysis of the Case of Terra, Ledger, 2023 — https://ledgerjournal.org/ojs/ledger/article/view/283"
+  ],
+  "version": "1.0.1"
+}

@@ -1,0 +1,108 @@
+{
+  "name": "on-chain-metadata",
+  "aliases": ["metadata-uri-pattern", "data-uri-metadata", "content-addressed-token-metadata", "token-metadata-resolution"],
+  "category": "storage",
+  "layer": "storage",
+  "context": "An NFT's identity is a tokenId; everything a holder and a marketplace need to know about it — name, description, image, traits — is metadata that ERC-721 puts behind `tokenURI(id)` and ERC-1155 behind `uri(id)`, defined as 'a distinct Uniform Resource Identifier conforming to RFC 3986' that may point at a JSON document. The pattern is the whole resolution chain: how the contract produces the URI, what the URI points at (an `ipfs://` CID, an Arweave permalink, an `https://` endpoint, or a `data:` URI with the JSON embedded), how that content is kept retrievable, and how clients learn it changed. The ERC-721 metadata JSON schema is deliberately minimal — `name`, `description`, `image` — and everything beyond it (attributes, animation, background colour) is marketplace convention rather than standard.",
+  "mechanism": "`tokenURI` returns a string; the client resolves it. Four resolutions dominate. (1) HTTP(S) to a web server or CDN: fastest and most flexible, and the server operator can change the bytes at any time — including after sale. (2) IPFS: `ipfs://<CID>/<id>.json` where the CID is a hash of the content, so the bytes cannot change without changing the CID. ERC-1155 exploits this with a substitution rule — the `{id}` substring in the URI (or anywhere in the JSON it points at) is replaced by the 64-character zero-padded lowercase hex token id — so one `uri` serves every token type without per-token storage. (3) Arweave/permanent storage: one write, addressed forever. (4) `data:` URI: the JSON (or even a base64 image or inline SVG) is embedded in the contract itself, which removes every external dependency at the cost of permanently more expensive deploys and heavier off-chain `tokenURI` reads, since the string is carried in bytecode. The metadata JSON schema defines `name`, `description` and `image` (image pointing at an `image/*` resource, recommended between 320 and 1080 px), and the URI is explicitly allowed to be mutable — ERC-721 itself notes that an NFT representing a house should have metadata about occupants. Mutation is made observable by ERC-4906's `MetadataUpdate` / `BatchMetadataUpdate` events and the 0x49064906 interface id, so indexers can re-fetch rather than cache stale JSON.",
+  "invariants": [
+    "`tokenURI` MUST revert for a nonexistent or burned tokenId, never return a URL for an id that does not exist.",
+    "If a URI is content-addressed (CID), the bytes behind it can never change — mutability must be expressed by the contract returning a different CID.",
+    "Metadata JSON should conform to the ERC-721 Metadata JSON Schema (name, description, image), with non-standard fields treated as conventions.",
+    "A metadata change that alters the JSON must be announced with ERC-4906 `MetadataUpdate`; a change of URI alone does not require it.",
+    "The `{id}` substitution rule for ERC-1155 must be honoured by clients: lowercase hex, no 0x prefix, zero-padded to 64 characters.",
+    "An image field must point at a real resource; a dead URI makes the token unreadable even though the token itself is fine."
+  ],
+  "participants": [
+    {"role": "Token contract", "responsibility": "Returns the URI, usually base URI + tokenId, and emits update events when metadata changes."},
+    {"role": "Content host (IPFS / Arweave / CDN)", "responsibility": "Serves the JSON and the referenced media; for CIDs the bytes are immutable."},
+    {"role": "Client / marketplace", "responsibility": "Resolves the URI, fetches and caches the JSON, and honours update events and the {id} rule."},
+    {"role": "Indexer", "responsibility": "Fetches, normalises and re-fetches on update events so the displayed traits are current."},
+    {"role": "Buyer", "responsibility": "Relies on the combination of immutability and disclosure; a `data:` URI is the only fully self-contained guarantee."}
+  ],
+  "use_cases": [
+    "Static collectibles where immutable, content-addressed metadata is the product's core claim",
+    "Large collections where per-token JSON is stored off-chain and shared via the `{id}` substitution",
+    "On-chain-only collections with `data:` URIs, so the token renders with no external dependency at all",
+    "Gaming items whose traits change and therefore need update events and mutable resolution",
+    "Deeds and registries where the JSON documents real-world state changes"
+  ],
+  "benefits": [
+    "Costs are decoupled from the token: one CID serves every token in a collection, and the JSON lives off-chain.",
+    "Content addressing gives a verifiable permanence claim — a CID proves which bytes existed, independent of any provider.",
+    "One ABI works for every collection, so wallets, marketplaces and indexers are written once.",
+    "`data:` URIs make a token fully self-describing: no gateway, no host, no rot.",
+    "ERC-1155's `{id}` substitution means one `uri` call covers a collection of any size, at zero per-token storage cost."
+  ],
+  "tradeoffs": [
+    "Off-chain metadata is a dependency the chain cannot enforce: hosting, pinning and format are all outside the contract.",
+    "`data:` URIs are permanently expensive — the string is deployed code, so it raises deployment cost and can push a contract toward the EIP-170 code-size limit.",
+    "Mutable HTTP metadata destroys verifiability: the token is provable, the image is not, and marketplaces cache inconsistently.",
+    "Schema drift is real — `attributes`, `animation_url`, `background_color` and `properties` are conventions with no enforcement, so indexers must be defensive.",
+    "Media is a separate object: an immutable JSON can point at a mutable or dead image, which is the most common visible failure.",
+    "Resolving metadata costs the client time and money (gateway bandwidth), and naive clients fetch gigabytes of media without limits."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 8,
+    "scalability": 9,
+    "decentralization": 7,
+    "composability": 9,
+    "liquidity": 5,
+    "simplicity": 7,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Mutable-metadata bait: an immutable-looking token whose JSON behind an HTTPS endpoint is swapped to a scam asset after sale.",
+    "Hostile media: the JSON is verified but the `image` field points at an arbitrary URL, so rendering executes attacker-controlled content in a permissive client.",
+    "Dead-link griefing: the metadata JSON is fine but the image 404s, making the token appear worthless while it is fully owned.",
+    "Base64/size griefing: oversized `data:` URIs exhaust off-chain read gas budgets and push deployment toward the EIP-170 code-size limit.",
+    "Index staleness: caches keyed on the URI never refetch, so a metadata update never reaches the UI.",
+    "Substitution bug: clients that do not zero-pad the `{id}` to 64 hex characters fetch the wrong document and display incorrect traits."
+  ],
+  "mitigations": [
+    "Store immutable, content-addressed CIDs (IPFS/Arweave) and pin them on at least two independent nodes; express any mutation as a new CID returned by the contract.",
+    "Emit ERC-4906 `MetadataUpdate` (and `BatchMetadataUpdate` for ranges) on every JSON change and register 0x49064906 via ERC-165.",
+    "Make `tokenURI` revert for nonexistent and burned ids so indexers cannot resolve phantom tokens.",
+    "Keep `data:` payloads small (metadata JSON, inline SVG, short animations) and never embed large media; check the contract stays under the EIP-170 limit.",
+    "In clients, treat all fetched JSON and media as untrusted content, and render in a sandboxed context with a size cap.",
+    "Implement the `{id}` substitution exactly — lowercase hex, no prefix, zero-padded to 64 characters."
+  ],
+  "audit_checklist": [
+    "Does `tokenURI` revert for nonexistent and burned token ids?",
+    "Is the base URI immutable, or are all changes announced with MetadataUpdate events?",
+    "Does the contract register ERC-4906 (0x49064906) when metadata can change?",
+    "For ERC-1155, is the `{id}` substitution documented for clients and is `uri` correct for every type?",
+    "If using `data:` URIs, is total contract code size under the EIP-170 limit and is the base64 payload minimal?",
+    "Are all referenced media (image, animation) immutable and content-addressed, or explicitly documented as mutable?",
+    "Is there a recovery story if the hosting provider disappears (published CID list, multi-provider pinning)?"
+  ],
+  "related_patterns": ["erc721", "erc1155", "dynamic-nft", "ipfs-gateway-fallback", "data-timestamping", "eip2981-royalties"],
+  "design_principles": [
+    "The token proves ownership; the metadata only describes it — keep verifiability on the side that has it.",
+    "Content addressing is the only way to make 'immutable metadata' a claim rather than a promise.",
+    "Mutability belongs in the contract's return value, never in the bytes behind a fixed URI.",
+    "Announce changes with standard events, or every client becomes a cache with a guess."
+  ],
+  "best_practices": [
+    "Use `baseURI + tokenId` resolution so the collection's metadata location can move without redeploying.",
+    "Prefer `ipfs://` CIDs or Arweave permalinks for anything sold as permanent, and pin on more than one operator.",
+    "Emit MetadataUpdate whenever the JSON changes and BatchMetadataUpdate for bulk changes.",
+    "For small, fully self-contained items, `data:` URIs eliminate every external dependency — just watch the code-size budget.",
+    "Publish the full metadata JSON set so buyers can verify the collection without trusting your server."
+  ],
+  "ecosystem": [
+    "ERC-721 Metadata JSON Schema (name, description, image) and the `tokenURI(uint256)` interface id 0x5b5e139f",
+    "ERC-1155 `IERC1155MetadataURI.uri(uint256)` with the `{id}` substitution mechanism and `URI(value, id)` event",
+    "ERC-4906 MetadataUpdate / BatchMetadataUpdate (interface id 0x49064906) for change notification",
+    "IPFS CIDs and Arweave permalinks as the immutability substrate; `data:` URIs for self-contained tokens",
+    "Marketplace conventions beyond the schema: attributes/traits, animation_url, background_color, properties"
+  ],
+  "references": [
+    "William Entriken, Dieter Shirley, Jacob Evans, Nastassia Sachs, ERC-721: Non-Fungible Token Standard (metadata extension and JSON schema), 2018 — https://eips.ethereum.org/EIPS/eip-721",
+    "OpenZeppelin, ERC1155 API Reference (uri(), the `{id}` substitution mechanism, URI event), 2025 — https://docs.openzeppelin.com/contracts/5.x/api/token/ERC1155",
+    "Anders, Lance Snow, Shrug, Nathan, ERC-4906: EIP-721 Metadata Update Extension, 2022 — https://eips.ethereum.org/EIPS/eip-4906",
+    "IPFS, Address IPFS on the web (CID resolution, path vs subdomain gateways, IPNS for mutable pointers), 2026 — https://docs.ipfs.tech/how-to/address-ipfs-on-web/"
+  ],
+  "version": "1.0.0"
+}

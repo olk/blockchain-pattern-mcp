@@ -1,0 +1,109 @@
+{
+  "name": "erc721-burnable",
+  "aliases": ["burnable-nft", "erc721-burn-extension"],
+  "category": "nft",
+  "layer": "nft",
+  "context": "Many NFT designs need the holder — not the contract owner — to be able to destroy their own token: consumable items, redemption certificates, expiring access passes, artwork that should be permanently retired after sale, and deflationary collections where supply reduction is part of the tokenomics. Without an explicit burn path, holders can only send a token to a dead address, which permanently locks the assets but emits the wrong event semantics and does not decrement balances in a way off-chain tooling expects. ERC721Burnable adds a single authorised burn entry point on top of ERC-721.",
+  "mechanism": "The extension is deliberately thin. It exposes one public function, `burn(tokenId)`, whose authorisation rule is that the caller must be the current owner of that token, an address approved for that specific token, or an approved operator for the owner — an approved spender may burn, which is a genuine trust delegation and is what lets a marketplace or escrow destroy a token on the holder's instruction. Internally `burn` calls `_update(address(0), tokenId, msg.sender)`, passing the caller as `auth` so `_checkAuthorized` runs first; `_update` then clears the per-token approval, decrements the previous owner's balance, writes the owner slot to the zero address, and emits `Transfer(owner, address(0), tokenId)` — burning is expressed as a transfer to the zero address, not as a separate event, so the log stream stays a single canonical supply history that any ERC-721 indexer can replay. (The internal `_burn(tokenId)` helper performs no authorisation check of its own; it calls `_update` with `auth` set to zero and merely requires the token to exist.) Because the balance counter is decremented, `balanceOf` stays consistent with the ownership mapping and no separate totalSupply bookkeeping is required. Custom `_update` overrides — the single extension point in OpenZeppelin Contracts v5, which removed `_beforeTokenTransfer`/`_afterTokenTransfer` — apply to burns as well as mints and transfers, so an allowlist or royalty check placed there must explicitly skip the burn case or tokens become unburnable.",
+  "invariants": [
+    "Only the token owner, a per-token approved spender, or an approved operator may burn that token — never an arbitrary caller.",
+    "A burn decrements the owner's balance by exactly one and leaves the tokenId with no owner.",
+    "The per-token approval is cleared as part of the burn, so a stale approval cannot act on a burned tokenId.",
+    "Burning emits `Transfer(owner, address(0), tokenId)`, keeping supply reconstructible from the standard event log alone.",
+    "After a burn, `ownerOf(tokenId)` reverts; it does not return the zero address.",
+    "A burned tokenId is retired by convention — the base `_mint` does not itself block re-minting a burned id, so collections that must guarantee permanent retirement enforce it in an `_update` override or an explicit burned-set (lazy-initialisation schemes such as ERC721A's spot mints track burn state separately)."
+  ],
+  "participants": [
+    {"role": "Token holder", "responsibility": "Initiates the burn of their own token; irretrievable once confirmed."},
+    {"role": "Approved spender", "responsibility": "May burn the token it is approved for — a deliberate and risky delegation."},
+    {"role": "Collection contract", "responsibility": "Owns `_burn` and the event semantics; supply reduction is a holder-side action."},
+    {"role": "Marketplace / escrow", "responsibility": "Burns a token after a settled sale or as part of a redeem flow."}
+  ],
+  "use_cases": [
+    "Consumable items that must be provably destroyed after use",
+    "Redemption certificates burned once the underlying claim is fulfilled",
+    "Expiring access passes retired at end of term",
+    "Collections with a stated deflationary or supply-burn policy",
+    "Amendments or corrections where a token must be invalidated and reissued under a new ID"
+  ],
+  "benefits": [
+    "Supply reduction is expressed through the standard `Transfer` event, so every existing ERC-721 indexer reflects burns correctly with no special-casing.",
+    "Balances and the ownership mapping stay consistent because `_burn` decrements the same counter `transfer` increments.",
+    "Approval is cleared atomically, so no stale allowance survives the token.",
+    "Per-token approval delegation lets a marketplace or escrow destroy a token without taking ownership first.",
+    "Minimal bytecode — a single public function over the existing `_update`, so no additional attack surface over the base implementation.",
+    "Holder-driven rather than issuer-driven, which preserves user agency while still allowing an issuer to mandate a burn for a specific token."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 7,
+    "scalability": 8,
+    "decentralization": 9,
+    "composability": 7,
+    "liquidity": 6,
+    "simplicity": 8,
+    "privacy": 3
+  },
+  "tradeoffs": [
+    "Irreversible by construction — a wrong burn cannot be undone, and the tokenId is retired permanently in a standard implementation.",
+    "Approved spenders can destroy a token without consent; approving a spender for a burnable collection is a materially stronger delegation than for a non-burnable one.",
+    "Custom logic in an `_update` override applies to burns as well as transfers, so a transfer restriction that forgets to skip the burn case can make a token effectively unburnable while appearing burnable in the UI.",
+    "Breaks fractional ownership and wrapping assumptions: wrapped or staked ERC-721s depend on the token existing, and a burn invalidates any wrapper, escrow or collateral position that references it.",
+    "Disrupts royalty and licensing models — a burned token cannot accrue EIP-2981 royalties, and any licence tied to continued ownership ends abruptly.",
+    "Marketplaces that track 'listings' or 'offers' keyed by live tokens must handle the burn event or display phantom entries.",
+    "Supply-based economics become harder to reason about: total supply is not a stored field, so any off-chain supply figure must be recomputed from the event log."
+  ],
+  "known_attacks": [
+    "Reentrancy through the burn path if an overriding `_update` makes an external call (e.g. a royalty or hook callback) before state settles — the reference `_update` completes all writes and makes no external call on the burn path, and overrides must preserve checks-effects-interactions.",
+    "Unauthorised burn via a leaked or over-broad approval: any address approved for a token can destroy it.",
+    "Burn-during-callback griefing: if an integrating contract (marketplace, staking) exposes a token-burn path without a reentrancy guard, the burn can be re-entered before state settles.",
+    "Accounting desynchronisation in protocols that cache token counts or balances and do not handle `Transfer` to the zero address.",
+    "Collateral positions left unrecoverable when a burned token was deposited into a lending market or wrapper contract."
+  ],
+  "mitigations": [
+    "Use the reference `ERC721._update` path so all writes precede any external call; add an explicit non-reentrancy guard where burns can be reached from a callback.",
+    "Front-end confirmation must state irreversibility explicitly — do not present burn as a reversible 'send to 0x0'.",
+    "Scope approvals tightly and prefer `safeTransferFrom` to marketplaces over granting standing `ApprovalForAll` on a burnable collection.",
+    "Ensure custom `_update` overrides explicitly skip the burn case (`to == address(0)`) in transfer restrictions so allowlists do not trap tokens.",
+    "In lending, staking and wrapper integrations, check token liveness before accepting an ERC-721 as collateral and handle the burn event to liquidate cleanly.",
+    "Index burns from the `Transfer` log with `to == address(0)` rather than from a separate supply variable, so burns and mints share one history."
+  ],
+  "audit_checklist": [
+    "Does `burn` authorise only the owner, per-token approved spender, or approved operator?",
+    "Is the approval cleared as part of the burn?",
+    "Is `Transfer(owner, address(0), tokenId)` emitted with the correct owner as `from`?",
+    "Does `ownerOf` revert after a burn rather than returning address(0)?",
+    "Are all storage writes completed before any external call in the burn path?",
+    "Does the `_update` override skip the burn case, so transfer restrictions cannot make a token unburnable?",
+    "Is the balance decrement consistent with the ownership mapping, so no totalSupply drift accumulates?",
+    "If the collection is wrapped or stakable, is the burn path blocked or handled for those positions?"
+  ],
+  "related_patterns": ["erc721", "erc721a", "erc721-enumerable", "soulbound-token", "erc1155", "reentrancy-guard", "checks-effects-interactions", "eip2981-royalties"],
+  "design_principles": [
+    "Burn is a transfer to the zero address, not a separate concept — one event history for all supply change.",
+    "Authorisation mirrors transfer authorisation so the mental model is one permission system, not two.",
+    "Irreversibility is a feature, surfaced honestly in the interface rather than softened.",
+    "Smallest sufficient surface: one function, no new state, no new invariants."
+  ],
+  "best_practices": [
+    "Inherit the OpenZeppelin ERC721Burnable extension rather than writing a bespoke burn function.",
+    "Emit an explicit UI warning that a burn cannot be undone, and never label it as a transfer.",
+    "Decide early whether the collection should be burnable — adding it later changes the trust model of every outstanding approval.",
+    "Block burn while a token is escrowed, staked or pledged as collateral, or make those positions burn-aware.",
+    "Reconcile burns off-chain from the `Transfer` event stream so supply stays consistent across every indexer."
+  ],
+  "ecosystem": [
+    "OpenZeppelin Contracts ERC721Burnable",
+    "OpenZeppelin Contracts ERC1155Burnable as the multi-token analogue",
+    "Punk-style contracts where holders burn to prove uniqueness",
+    "Redeem/burn flows in loyalty and certificate contracts"
+  ],
+  "references": [
+    "William Entriken, Dieter Shirley, Jacob Evans, Nastassia Sachs, ERC-721: Non-Fungible Token Standard, 2018 — https://eips.ethereum.org/EIPS/eip-721",
+    "OpenZeppelin, ERC721 API Reference (ERC721Burnable extension), v5.x — https://docs.openzeppelin.com/contracts/5.x/api/token/erc721",
+    "OpenZeppelin, ERC721Burnable source, Contracts master (v5.x) — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/token/ERC721/extensions/ERC721Burnable.sol",
+    "Witek Radomski, Andrew Cooke, Philippe Castonguay, James Therien, Eric Binet, Ronan Sandford, ERC-1155: Multi Token Standard, 2018 — https://eips.ethereum.org/EIPS/eip-1155",
+    "Sean Papanikolas, ERC-2309: ERC-721 Consecutive Transfer Extension, 2019 — https://eips.ethereum.org/EIPS/eip-2309"
+  ],
+  "version": "1.0.0"
+}

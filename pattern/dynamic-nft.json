@@ -1,0 +1,106 @@
+{
+  "name": "dynamic-nft",
+  "aliases": ["mutable-metadata-nft", "evolving-nft", "updatable-metadata-nft", "onchain-traits-nft"],
+  "category": "nft",
+  "layer": "nft",
+  "context": "ERC-721 and ERC-1155 assume a token's metadata is essentially fixed: `tokenURI(id)` returns a URI whose JSON should be stable for the life of the asset. That assumption breaks for game characters (health, level, equipment), for deeds and titles that record real-world ownership changes, and for membership tokens whose status evolves. Projects responded by making the URI host mutable — the same tokenId points at different JSON over time — which works technically and destroys verifiability: buyers, indexers and marketplaces have no way to know whether the JSON changed legitimately, what changed, or who authorised it. The pattern formalises mutability by making each change an explicit, evented on-chain state transition and separating identity (immutable tokenId) from state (mutable attributes).",
+  "mechanism": "Three standardised shapes exist. ERC-4906 adds `MetadataUpdate(uint256 _tokenId)` and `BatchMetadataUpdate(from, to)` events plus interface id 0x49064906, letting any indexer learn it must re-fetch `tokenURI`; it says nothing about what changed, so the contract remains the source of truth for content. ERC-5185 ('Updatable Metadata Extension') keeps the original JSON immutable and defines a catalogue of transformation recipes with a named, versioned engine (the sole defined engine is `jsonata@1.8.*`); each `MetadataUpdates(string URI)` event points at a JSON file listing update steps (tokenId, recipeKey, args), and any third party can replay the whole sequence from the original metadata to verify the current state — a failed or schema-violating step keeps the previous metadata. ERC-7496 moves the mutable attributes themselves on-chain: `getTraitValue(tokenId, key)` / `setTrait(tokenId, key, value)` with the `TraitUpdated` event family (single, range, list, uniform-value variants) plus interface id 0xaf332f3e, so other contracts can read a trait, and a marketplace can check redemption status at fulfilment time. ERC-3664 takes the further step of tokenising attributes as attachable components (transferable, upgradeable, evolvable, combinable), which is what makes on-chain composability possible.",
+  "invariants": [
+    "Every attribute change is the result of an explicit on-chain transaction that emits an event — no time-dependent or implicit derivation (ERC-7496 forbids block.timestamp-based traits for exactly this reason).",
+    "The current state is reconstructible by replaying the event log from the original metadata or from the on-chain trait store.",
+    "Identity (tokenId, contract) never changes; only the state attached to it does, and the two are never conflated in an index.",
+    "Off-chain traits are never trusted: a marketplace checks trait state at the time of transfer, not the state at listing time, otherwise it can be frontrun.",
+    "Any trait marked `validateOnSale` is protected at order creation and fulfilment so a buyer cannot be sold a token whose redeemable status was consumed in the same block."
+  ],
+  "participants": [
+    {"role": "Token contract", "responsibility": "Owns the authoritative mutable state and emits the standard update events on every mutation."},
+    {"role": "Metadata host / renderer", "responsibility": "Serves the JSON that the standard events point at; ERC-5185 lets it be a pure function of original metadata plus the recipe sequence."},
+    {"role": "Marketplace", "responsibility": "Re-fetches on MetadataUpdate, checks on-chain traits at fulfilment, and must not cache mutable attributes across blocks."},
+    {"role": "Indexer", "responsibility": "Replays the event log to reconstruct state, so the mutation history is auditable rather than merely the current value."},
+    {"role": "Player / holder", "responsibility": "Triggers the state transitions (level up, equip, evolve) that the protocol allows them to trigger."}
+  ],
+  "use_cases": [
+    "Game characters and items with mutable attributes (level, health, durability, ownership by a guild)",
+    "Real-world deeds and titles whose occupancy or lien status changes",
+    "Membership and reputation tokens whose status evolves",
+    "Yield-bearing position NFTs whose accrued state is pushed by explicit on-chain updates (accrual must be evented; block-derived values violate the no-implicit-derivation invariant)",
+    "Subscriptions and access passes with an expiry/revocation state"
+  ],
+  "benefits": [
+    "Buyers and indexers get a verifiable mutation history instead of an unverifiable mutable URL.",
+    "Composability: on-chain traits (ERC-7496) let other contracts branch on a token's state — redeem an entitlement, gate a game move, price an item by level.",
+    "ERC-5185 preserves the immutability guarantee of the original metadata while allowing controlled evolution, which is the compromise most static-asset buyers actually want.",
+    "Standard events mean one marketplace integration supports every compliant collection rather than one bespoke parser per project.",
+    "Marketplaces can defend against trait frontrunning by validating on-chain state at fulfilment."
+  ],
+  "tradeoffs": [
+    "Conformance is not compatibility: a collection that emits ERC-4906 is not automatically correct — a project can still mutate the URI without any auditable history.",
+    "Off-chain mutation remains unauditable in practice; the standard only says 'ask the contract again', and a hostile operator can return different JSON per requester.",
+    "On-chain traits cost storage per attribute and add a write to every gameplay action, which is why most shipping games still compute traits off-chain.",
+    "Caching clients (marketplace pages, wallets, price APIs) must invalidate on every update event or they display stale state — a persistent source of user-visible inconsistency.",
+    "Mutable state destroys the 'freeze the metadata' property that made NFTs valuable as static, verifiable artefacts; buyers may rationally discount such collections.",
+    "ERC-5185's determinism guarantee depends on a specified, version-pinned transformation engine — an engine that drifts or is unavailable breaks independent verification."
+  ],
+  "quality_attributes": {
+    "security": 5,
+    "cost_efficiency": 4,
+    "scalability": 6,
+    "decentralization": 5,
+    "composability": 9,
+    "liquidity": 6,
+    "simplicity": 5,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Trait / redemption frontrunning: an attacker watches a token listed with `validateOnSale` metadata, buys or redeems the trait, and leaves the seller's listing worthless because the marketplace validated state at listing time.",
+    "Silent metadata swap: a contract serves mutable bytes behind a fixed non-content-addressed URI (or points the URI at different content), so a buyer purchases an image they never inspected.",
+    "Index desynchronisation: a project emits a bespoke event instead of MetadataUpdate, so marketplaces and aggregators keep showing the first version indefinitely.",
+    "Unauthorised mutation: a dynamic NFT's setter is missing access control, letting anyone rewrite another holder's attributes.",
+    "Attribute exhaustion / griefing: game logic that depends on mutable traits can be manipulated by ordering state changes within a block."
+  ],
+  "mitigations": [
+    "Emit ERC-4906 `MetadataUpdate` (and `BatchMetadataUpdate` for ranges) on every JSON change, and register interface id 0x49064906 via ERC-165.",
+    "Keep the original metadata immutable and express every update as an explicit transaction plus a standard event, so the log is the audit trail.",
+    "For attributes that must be read by contracts, store them on-chain (ERC-7496 `setTrait`) rather than in mutable JSON.",
+    "Marketplaces must re-read token state at fulfilment time, not at listing time, and should hash trait state at order creation if they need tamper evidence.",
+    "Put access control and an optional timelock or guardian on the mutation functions so a compromised operator cannot rewrite history silently.",
+    "Serve metadata from immutable content-addressed URIs (CID) and never mutate bytes behind a fixed server URI; express the mutable part via the contract's update events, not by swapping hosted content."
+  ],
+  "audit_checklist": [
+    "Does every path that changes the JSON behind `tokenURI` emit MetadataUpdate/BatchMetadataUpdate?",
+    "Is `supportsInterface(0x49064906)` wired correctly?",
+    "Are on-chain trait setters access-controlled, and is there a paused/guardian path?",
+    "Can a buyer be frontrun on a mutable attribute between listing and fulfilment, and does the marketplace check state at transfer time?",
+    "Is the original metadata immutable and the update sequence deterministic and replayable?",
+    "Are trait values event-sourced so an indexer can rebuild state without polling the contract?"
+  ],
+  "related_patterns": ["erc721", "erc1155", "on-chain-metadata", "ipfs-gateway-fallback", "erc998-composable", "eip2981-royalties"],
+  "design_principles": [
+    "Identity is immutable; state is mutable — never let one property do both jobs.",
+    "Every mutation is an explicit transaction that emits a standard event, so history is reconstructible from logs alone.",
+    "Put state on-chain only when other contracts must read it; otherwise keep it in verifiable content-addressed JSON.",
+    "Clients must validate mutable state at the moment of transfer, not at the moment of listing."
+  ],
+  "best_practices": [
+    "Choose deliberately: static asset → immutable CID; controlled evolution → ERC-5185 recipes; contract-readable state → ERC-7496 traits.",
+    "Version the metadata schema alongside the collection and announce changes in the description field so indexers can migrate.",
+    "Emit BatchMetadataUpdate for bulk mutations (level ups, season resets) instead of thousands of single-token events.",
+    "Keep the trait key namespace stable and document it, since keys are part of the public composability surface.",
+    "Test that a full event replay reconstructs the same state a direct contract read returns."
+  ],
+  "ecosystem": [
+    "ERC-4906 EIP-721 Metadata Update Extension (Final, 2022; requires ERC-165 + ERC-721)",
+    "ERC-5185 NFT Updatable Metadata Extension (Stagnant; deterministic recipe-based updates via jsonata@1.8.*)",
+    "ERC-7496: ERC-721/ERC-1155 NFT Dynamic Traits (Draft, 2023; interface id 0xaf332f3e)",
+    "ERC-3664 component-NFT (Draft; attribute tokenisation: transferable, upgradeable, evolvable; requires ERC-20 + ERC-1155)",
+    "Loot / EtherOrcs style collection designs as the origin of mutable-trait demand"
+  ],
+  "references": [
+    "Christophe Le Bars, ERC-5185: NFT Updatable Metadata Extension, 2022 — https://ercs.ethereum.org/ERCS/erc-5185",
+    "Adam Montgomery, Ryan Ghods, 0age, James Wenzel, Stephan Min, ERC-7496: NFT Dynamic Traits, 2023 — https://ercs.ethereum.org/ERCS/erc-7496",
+    "Anders, Lance Snow, Shrug, Nathan, ERC-4906: EIP-721 Metadata Update Extension, 2022 — https://ercs.ethereum.org/ERCS/erc-4906",
+    "TylerZ, TY, ERC-3664: Next generation metaverse NFT (component-NFT), 2021 — https://github.com/DRepublic-io/EIPs/blob/master/EIPS/eip-3664.md",
+    "OpenZeppelin, ERC1155 API Reference (IERC1155MetadataURI `uri` and the `{id}` substitution mechanism), 2025 — https://docs.openzeppelin.com/contracts/5.x/api/token/ERC1155"
+  ],
+  "version": "1.0.0"
+}

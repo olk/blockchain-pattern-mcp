@@ -1,0 +1,107 @@
+{
+  "name": "erc721",
+  "aliases": ["non-fungible-token-standard", "nft-standard"],
+  "category": "token-standard",
+  "layer": "token-standard",
+  "context": "You need an asset where every unit is individually distinguishable and individually transferable — a deed to a specific house, a specific collectible, a specific licence seat — rather than a fungible claim on a pool. ERC-721 generalises ERC-20 by replacing the single 'balance of msg.sender' with a (tokenId -> owner) mapping so that each unit carries its own identity, its own approval, and its own metadata pointer. The standard exists so that wallets, marketplaces and indexers can be written once against a fixed ABI and then work against any collection, without knowing anything about the specific collection's business logic.",
+  "mechanism": "Core state is a uint256 -> address ownership mapping plus a per-owner balance counter, so a transfer is one owner-slot SSTORE and two balance updates. Authorization is two-tier: a per-token `Approval(owner, spender, tokenId)` grant, and a blanket `ApprovalForAll(owner, operator)` grant that covers an owner's entire collection in one write. Safe-transfer variants are the important ones: after applying the ownership change, clearing the per-token approval and emitting `Transfer`, `safeTransferFrom` checks whether the recipient holds contract code and, if so, calls `onERC721Received(operator, from, tokenId, data)` and requires the magic return value `0x150b7a02`, otherwise the whole transaction reverts. That handshake is what makes ERC-721 composable with contract-based holders and marketplaces; the plain `transferFrom` deliberately omits it and puts the loss on the caller. Minting is expressed as a `Transfer` from the zero address, burning as a `Transfer` to the zero address — the event, not the function name, is the canonical record of supply change. Extension points (`_update`, `_mint`, `_burn`, `_approve`, `_baseURI`) are internal so that collections layer behaviour without changing the ABI — the v4 `_beforeTokenTransfer`/`_afterTokenTransfer` hooks were removed in OpenZeppelin v5 in favour of overriding `_update`.",
+  "invariants": [
+    "Every live tokenId has exactly one owner; `ownerOf` reverts for a nonexistent or burned token rather than returning address(0).",
+    "The sum of all owner balances equals the number of live tokens. There is no explicit totalSupply field — it is implied by the ownership mapping, which is why an `Enumerable` extension needs a separate counter.",
+    "A `Transfer` event is emitted on every ownership change (mint from 0x0, burn to 0x0, transfer) with the sole normative exception of bulk creation inside the constructor.",
+    "At the time of any transfer, the per-token approval for that token is reset to none.",
+    "safeTransferFrom to a contract that does not implement `onERC721Received` reverts atomically — the sender's balance is never left mutated.",
+    "`supportsInterface(0x80ac58cd)` returns true and the call costs under 30,000 gas, per ERC-165."
+  ],
+  "participants": [
+    {"role": "Holder (EOA)", "responsibility": "Owns tokenIds, initiates transfers, and signs approvals."},
+    {"role": "Operator / approved spender", "responsibility": "Moves tokens on behalf of a holder, via a per-token Approval or a blanket ApprovalForAll."},
+    {"role": "Receiver contract", "responsibility": "Implements onERC721Received returning 0x150b7a02 to opt into safe transfers."},
+    {"role": "Marketplace / indexer", "responsibility": "Consumes Transfer and ApprovalForAll logs; never calls a bespoke collection method."}
+  ],
+  "use_cases": [
+    "Generative and collectible art drops where each token carries distinct metadata",
+    "Real-world asset deeds and tokenised property title",
+    "In-game items that must move independently of a fungible balance",
+    "Membership and licence seats that must be individually revokable",
+    "Wrapped positions: an NFT held by a contract as collateral (OpenZeppelin ERC721Wrapper)"
+  ],
+  "benefits": [
+    "Universal tooling: every mainstream wallet, marketplace, block explorer and indexer already speaks the ABI, so a new collection is discoverable on day one.",
+    "Per-unit programmability — a single token can be frozen, escrowed, staked or burned without touching the rest of the collection.",
+    "The `onERC721Received` handshake turns the standard into a safe composition boundary rather than a raw value transfer.",
+    "Approval scoping at token granularity enables precise per-listing escrow in a marketplace.",
+    "Metadata is a URI resolved by the contract, so artwork can live off-chain (IPFS, Arweave) while ownership stays verifiable on-chain."
+  ],
+  "tradeoffs": [
+    "Transfers cost far more than ERC-20: creating a token writes a fresh ownership slot (~20,000 gas SSTORE from zero), and each transfer rewrites the owner slot plus the two balance counters.",
+    "No built-in supply figure or enumeration — `totalSupply` and 'which tokens does this address hold' are not available without extra storage, forcing indexers.",
+    "The optional Enumerable extension doubles-to-triples write cost across the collection, so large drops are usually not enumerable.",
+    "The `data` parameter is specified as having no format, which pushes arbitrary payload conventions onto integrators and creates an implicit API surface.",
+    "ERC-721 conformance is only about the ABI: nothing prevents a collection from implementing arbitrary transfer restrictions inside `_beforeTokenTransfer`, so 'ERC-721 compliant' does not imply transferable.",
+    "No native royalty mechanism — signalling is only EIP-2981, which is advisory and off-chain enforced."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 4,
+    "scalability": 4,
+    "decentralization": 9,
+    "composability": 9,
+    "liquidity": 7,
+    "simplicity": 8,
+    "privacy": 3
+  },
+  "known_attacks": [
+    "Reentrancy through the `onERC721Received` callback invoked from `safeTransferFrom`/`_safeMint`: the recipient contract regains control mid-transfer and can re-enter a marketplace or staking contract while the outer call's state is only half-applied.",
+    "Accidental permanent loss: sending an NFT with `transferFrom` to a contract that does not implement `onERC721Received` succeeds and strands the token forever — this is the single most common user-level ERC-721 loss.",
+    "Approval race: `approve(A)` followed by `approve(B)` (or by a revoke) lets A front-run the second transaction and move the token while still approved; the owner's change then applies to a token they no longer hold, or reverts on a cleared approval.",
+    "Missing existence check: implementations that return address(0) instead of reverting in `ownerOf` let callers operate on burned tokens.",
+    "Interface misdetection: contracts answering `supportsInterface` unconditionally with `true` trick integrators into calling hooks they do not implement."
+  ],
+  "mitigations": [
+    "Apply checks-effects-interactions: update balances, clear approvals and emit events before the external `onERC721Received` call; use OpenZeppelin's `ERC721._update` which enforces this ordering.",
+    "Prefer `_safeMint`/`_safeTransfer` in user-facing mint paths and keep raw `_mint`/`_transfer` internal; `transferFrom` remains mandatory standard surface for owners and approved operators, so document the loss risk rather than removing it.",
+    "Mitigate approval races by revoking (approve the zero address) and awaiting confirmation before granting a new approval, or by scoping marketplace escrow through `setApprovalForAll` operators; if a superseded approve reverts on a cleared approval, surface it in the UI.",
+    "On the receiver side, implement `onERC721Received` to return 0x150b7a02 strictly; on the sender side, rely on the code-size check plus the magic-value check (OpenZeppelin `ERC721Utils.checkOnERC721Received`), and never accept 0xffffffff as an interface id.",
+    "For marketplaces, use `setApprovalForAll` once per collection rather than per-token approvals, and always transfer via `safeTransferFrom`."
+  ],
+  "audit_checklist": [
+    "Does every mutating path clear the per-token approval before the external call?",
+    "Is `ownerOf` reverting (not returning zero) for nonexistent and burned tokens?",
+    "Are user-facing mint paths safe variants (`_safeMint`/`_safeTransfer`), with raw `_mint`/`_transfer` kept internal?",
+    "Can the recipient re-enter during `onERC721Received` and observe inconsistent balances or double-count the token?",
+    "Does `supportsInterface` answer correctly for 0x80ac58cd plus each implemented extension (0x5b5e139f metadata, 0x780e9d63 enumerable), return false for 0xffffffff, and stay under 30,000 gas — with 0x150b7a02 claimed only if the contract genuinely implements the receiver callback?",
+    "Are mint and burn both expressed as Transfer events with zero address, so supply is reconstructible from logs?",
+    "If `_update` enforces allowlists or royalties, is the check skipped for burns (a common double-revert bug)?",
+    "Does `tokenURI` revert for nonexistent tokens rather than returning a URL for a nonexistent id?"
+  ],
+  "related_patterns": ["erc721a", "erc721-enumerable", "erc721-burnable", "erc1155", "erc6551-tba", "dynamic-nft", "soulbound-token"],
+  "design_principles": [
+    "Identity lives in the tokenId, not in a balance — every unit is independently addressable.",
+    "Event log is the source of truth for supply and ownership history, so off-chain state can always be rebuilt.",
+    "The safe/unsafe transfer split makes the composability risk explicit and pushes it onto the integrator rather than hiding it.",
+    "Interface detection via ERC-165 lets one contract advertise several capabilities without a registry."
+  ],
+  "best_practices": [
+    "Inherit OpenZeppelin Contracts' ERC721 rather than implementing the interface from scratch.",
+    "Use `_safeMint` for user-facing mint paths; for batch mints reach for ERC721A-style consecutive minting (ERC-2309) rather than looping single mints.",
+    "Keep tokenURI resolution to a base URI + tokenId pattern so metadata can move without redeploying.",
+    "Advertise exactly the interfaces you implement via ERC-165 (0x80ac58cd plus metadata/enumerable as applicable), and return false for 0xffffffff.",
+    "If the collection will exceed a few thousand tokens, do not implement Enumerable — index from events instead.",
+    "If royalties matter, implement `royaltyInfo` per EIP-2981 to signal them, and enforce on-chain via a transfer hook or marketplace allowlist; never rely on the signal alone."
+  ],
+  "ecosystem": [
+    "OpenZeppelin Contracts ERC721 / ERC721Enumerable / ERC721Burnable / ERC721Consecutive / ERC721Votes",
+    "ERC-165 interface detection (interface id 0x80ac58cd)",
+    "chiru-labs ERC721A optimised implementation",
+    "ERC-2981 royalty signalling and ERC-2309 consecutive transfer extension",
+    "Seaport, Blur, OpenSea as primary ABI consumers"
+  ],
+  "references": [
+    "William Entriken, Dieter Shirley, Jacob Evans, Nastassia Sachs, ERC-721: Non-Fungible Token Standard, 2018 — https://eips.ethereum.org/EIPS/eip-721",
+    "Christian Reitwießner, Nick Johnson, Fabian Vogelsteller, Jordi Baylina, Konrad Feldmeier, William Entriken, ERC-165: Standard Interface Detection, 2018 — https://eips.ethereum.org/EIPS/eip-165",
+    "OpenZeppelin, ERC721 API Reference, v5.x — https://docs.openzeppelin.com/contracts/5.x/api/token/ERC721",
+    "Witek Radomski, Andrew Cooke, Philippe Castonguay, James Therien, Eric Binet, Ronan Sandford, ERC-1155: Multi Token Standard, 2018 — https://eips.ethereum.org/EIPS/eip-1155"
+  ],
+  "version": "1.0.0"
+}

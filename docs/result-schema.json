@@ -1,0 +1,547 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "blockchain-design-schema",
+  "title": "BlockchainDesign",
+  "description": "Blockchain Design Result schema — top-level fields match src/schemas/design.py::BlockchainDesign; definition subschemas match their respective schema classes",
+  "type": "object",
+  "required": [
+    "overview",
+    "components"
+  ],
+  "properties": {
+    "overview": {
+      "$ref": "#/definitions/BlockchainOverview"
+    },
+    "components": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/definitions/Component"
+      }
+    },
+    "relationships": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/Relationship"
+      }
+    },
+    "quality_attributes": {
+      "type": "object",
+      "description": "Quality attribute annotations keyed by the eight quality_attributes dimensions from docs/pattern-schema.json",
+      "properties": {
+        "security": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "System security (0-10)"
+        },
+        "cost_efficiency": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "Cost efficiency: gas, proving, infra (0-10)"
+        },
+        "scalability": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "System scalability (0-10)"
+        },
+        "decentralization": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "Decentralization / trust minimization (0-10)"
+        },
+        "composability": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "Composability with other protocols (0-10)"
+        },
+        "liquidity": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "Liquidity depth and capital efficiency (0-10)"
+        },
+        "simplicity": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "Simplicity (0-10)"
+        },
+        "privacy": {
+          "type": [
+            "number",
+            "string"
+          ],
+          "description": "Privacy (0-10)"
+        }
+      },
+      "additionalProperties": {
+        "type": [
+          "number",
+          "string"
+        ]
+      },
+      "default": {}
+    },
+    "api_contracts": {
+      "type": "array",
+      "default": [],
+      "description": "REST API contracts for code generation",
+      "items": {
+        "$ref": "#/definitions/ApiContract"
+      }
+    },
+    "shared_data_models": {
+      "type": "array",
+      "default": [],
+      "description": "Data models shared across components",
+      "items": {
+        "$ref": "#/definitions/DataModel"
+      }
+    },
+    "event_contracts": {
+      "type": "array",
+      "default": [],
+      "description": "Event contracts for async communication",
+      "items": {
+        "$ref": "#/definitions/EventContract"
+      }
+    }
+  },
+  "definitions": {
+    "BlockchainOverview": {
+      "type": "object",
+      "required": [
+        "style",
+        "category",
+        "principles"
+      ],
+      "properties": {
+        "style": {
+          "type": "string",
+          "enum": [
+            "algorithmic-stablecoin",
+            "arweave-permanent",
+            "auto-compounding",
+            "bonding-curve-pattern",
+            "burn-mint-bridge",
+            "calldata-over-memory",
+            "calldata-storage",
+            "carbon-credit-tokenization",
+            "ccip-messaging",
+            "cdp-maker",
+            "checks-effects-interactions",
+            "clone-factory-eip1167",
+            "concentrated-liquidity",
+            "constant-product-amm",
+            "conviction-voting",
+            "cow-protocol-pattern",
+            "create2-deterministic",
+            "data-timestamping",
+            "dynamic-nft",
+            "eip2981-royalties",
+            "eip4844-blob",
+            "eip712-typed-data",
+            "erc1155",
+            "erc20-votes",
+            "erc3643-compliance",
+            "erc4337",
+            "erc4626-vault",
+            "erc6551-tba",
+            "erc721",
+            "erc721-burnable",
+            "erc721-enumerable",
+            "erc721a",
+            "erc998-composable",
+            "eternal-storage-pattern",
+            "fhe-pattern",
+            "flash-loan",
+            "flash-swap",
+            "flashbots-protect",
+            "green-blockchain-patterns",
+            "hybrid-stablecoin-frax",
+            "intent-solver-pattern",
+            "interest-rate-model",
+            "ipfs-gateway-fallback",
+            "ipfs-storage",
+            "layerzero-omnichain",
+            "light-client-bridge",
+            "liquid-restaking-lrt",
+            "liquidation-mechanism",
+            "lock-mint-bridge",
+            "merkle-whitelist",
+            "meta-transactions-erc2771",
+            "mev-boost-pattern",
+            "mev-share-pattern",
+            "multi-chain-deployment",
+            "multisig",
+            "native-restaking-eigenlayer",
+            "nonce-management",
+            "on-chain-aggregation",
+            "on-chain-governance",
+            "on-chain-metadata",
+            "onchain-ai-inference",
+            "optimistic-bridge",
+            "optimistic-rollup",
+            "options-vault-ribbon",
+            "oracle-pattern",
+            "over-collateralized-lending",
+            "ownable",
+            "paymaster-pattern",
+            "perpetual-futures",
+            "plasma",
+            "plonk-pattern",
+            "pull-over-push",
+            "quadratic-voting",
+            "rage-quit",
+            "rainbowkit-pattern",
+            "real-estate-tokenization",
+            "rebase-mechanism",
+            "reentrancy-guard",
+            "reveal-mechanism",
+            "rollup-as-a-service",
+            "royalty-enforcement",
+            "semi-fungible-tokens",
+            "session-keys-pattern",
+            "sidechain-validator",
+            "smart-contract-pattern",
+            "snapshot-governance",
+            "social-recovery-pattern",
+            "soulbound-token",
+            "stable-swap-curve",
+            "staking-rewards",
+            "state-channel",
+            "stealth-address-pattern",
+            "storage-packing",
+            "streaming-payments-sablier",
+            "timelock",
+            "tokenization",
+            "tokenized-treasury-rwa",
+            "transaction-replacement",
+            "transaction-status-tracking",
+            "unchecked-math",
+            "uniswapx-pattern",
+            "user-operations-erc4337",
+            "validium",
+            "ve-tokenomics",
+            "walletconnect-protocol",
+            "wormhole-messaging",
+            "zk-rollup",
+            "zksnark-groth16",
+            "zkstark-pattern"
+          ],
+          "description": "Blockchain style from BlockchainStyle enumeration"
+        },
+        "category": {
+          "type": "string",
+          "enum": [
+            "account-abstraction",
+            "bridge",
+            "defi-primitive",
+            "defi-trading",
+            "developer-tooling",
+            "governance",
+            "identity",
+            "l2-scaling",
+            "lifecycle",
+            "mev",
+            "nft",
+            "oracle",
+            "privacy",
+            "security",
+            "storage",
+            "token-standard"
+          ],
+          "description": "Blockchain pattern category from PatternCategory enumeration"
+        },
+        "principles": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "constraints": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
+    "Component": {
+      "type": "object",
+      "required": [
+        "id",
+        "name",
+        "type",
+        "description",
+        "responsibilities"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9_-]*$",
+          "description": "Unique component identifier"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "type": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "responsibilities": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string"
+          }
+        },
+        "interfaces": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "technology_stack": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "api_contract": {
+          "$ref": "#/definitions/ApiContract"
+        },
+        "data_models": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/DataModel"
+          },
+          "default": []
+        },
+        "config_requirements": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
+    "Relationship": {
+      "type": "object",
+      "required": [
+        "source",
+        "target",
+        "type",
+        "description"
+      ],
+      "properties": {
+        "source": {
+          "type": "string"
+        },
+        "target": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        }
+      }
+    },
+    "ApiContract": {
+      "type": "object",
+      "required": [
+        "component_id",
+        "base_path"
+      ],
+      "properties": {
+        "component_id": {
+          "type": "string",
+          "description": "Reference to component this API belongs to"
+        },
+        "base_path": {
+          "type": "string",
+          "description": "Base path for all endpoints, e.g., '/api/v1/users'"
+        },
+        "endpoints": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ApiEndpoint"
+          },
+          "default": []
+        },
+        "description": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    },
+    "ApiEndpoint": {
+      "type": "object",
+      "required": [
+        "method",
+        "path"
+      ],
+      "properties": {
+        "method": {
+          "type": "string",
+          "enum": [
+            "GET",
+            "POST",
+            "PUT",
+            "DELETE",
+            "PATCH"
+          ]
+        },
+        "path": {
+          "type": "string",
+          "description": "Endpoint path, e.g., '/users/{user_id}'"
+        },
+        "summary": {
+          "type": "string",
+          "default": ""
+        },
+        "request_schema": {
+          "type": "object",
+          "description": "JSON Schema for request body",
+          "additionalProperties": true
+        },
+        "response_schema": {
+          "type": "object",
+          "description": "JSON Schema for response body",
+          "additionalProperties": true
+        },
+        "auth_required": {
+          "type": "boolean",
+          "default": true
+        },
+        "tags": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        }
+      }
+    },
+    "DataModel": {
+      "type": "object",
+      "required": [
+        "name"
+      ],
+      "properties": {
+        "name": {
+          "type": "string",
+          "description": "Model name, e.g., 'User', 'Order'"
+        },
+        "fields": {
+          "type": "array",
+          "items": {
+            "$ref": "#/definitions/ModelField"
+          },
+          "default": []
+        },
+        "description": {
+          "type": "string",
+          "default": ""
+        },
+        "is_shared": {
+          "type": "boolean",
+          "default": false
+        }
+      }
+    },
+    "ModelField": {
+      "type": "object",
+      "required": [
+        "name",
+        "type"
+      ],
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "type": {
+          "type": "string",
+          "description": "Field type (str, int, float, bool, datetime, list, dict)"
+        },
+        "required": {
+          "type": "boolean",
+          "default": true
+        },
+        "description": {
+          "type": "string",
+          "default": ""
+        },
+        "default": {
+          "type": [
+            "string",
+            "number",
+            "boolean",
+            "null",
+            "array",
+            "object"
+          ]
+        }
+      }
+    },
+    "EventContract": {
+      "type": "object",
+      "required": [
+        "event_name",
+        "payload_schema",
+        "published_by"
+      ],
+      "properties": {
+        "event_name": {
+          "type": "string",
+          "description": "Event name, e.g., 'user.created', 'order.completed'"
+        },
+        "payload_schema": {
+          "type": "object",
+          "description": "JSON Schema for event payload",
+          "additionalProperties": true
+        },
+        "published_by": {
+          "type": "string",
+          "description": "Component ID that publishes this event"
+        },
+        "consumed_by": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "default": []
+        },
+        "description": {
+          "type": "string",
+          "default": ""
+        }
+      }
+    }
+  }
+}

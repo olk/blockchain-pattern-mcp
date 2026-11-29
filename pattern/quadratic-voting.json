@@ -1,0 +1,122 @@
+{
+  "name": "quadratic-voting",
+  "aliases": ["qv", "voice-credits"],
+  "category": "governance",
+  "layer": "governance",
+  "context": "One-address-one-vote is trivially Sybil-attacked and one-token-one-vote lets whales decide everything, while a flat per-issue ballot throws away the intensity of preference — the motivated minority loses to the indifferent majority. Quadratic voting splits the difference: each participant receives an equal budget of voice credits, allocates them across a ballot of proposals, and the cost of supporting an item is quadratic. One vote on an item costs 1 credit, two cost 4, three cost 9; going from 2 to 3 votes costs 5 more credits and from 3 to 4 costs 7. A participant with strong preference on one issue can buy depth there by sacrificing breadth elsewhere, and because only quadratic cost induces marginal cost linear in votes purchased, the resulting vote count is proportional to how much the participant values one unit of influence over the outcome. Proposed by Lalley and Weyl (2012/2018), it is the most mature mechanism for capturing preference intensity in collective decision-making.",
+  "mechanism": "Each voter receives a budget of voice credits B (in the classic form, distributed equally regardless of wealth). Allocating v_i credits to proposal i yields sqrt(v_i) votes on it, so the total cost of n votes on one item is n^2. Constraints that must be enforced together, not separately: a voter's summed credit allocations across all items must not exceed their budget (votes on an item equal the square root of the credits allocated to it), so voting power is *split* among choices rather than reused — running several independent single-choice votes in parallel does NOT implement QV, because it lets one stake weight many options. On-chain implementations usually keep voting power separate from credit budget and apply one of several square-root schemes: snapshot-style quadratic on non-monetary credits, or sqrt(token holdings) as the voting power so whale influence is compressed. Non-monetary credits plus identity gating is what lets the mechanism be used for grant allocation rather than money-weighted voting.",
+  "invariants": [
+    "A voter's total credit spend across all ballot items is bounded by their budget — voting power must be divided, never reused.",
+    "The cost function is genuinely quadratic (n^2 in credits for n votes), not linear; a linear cost reproduces one-dollar-one-vote and collapses the mechanism's welfare property.",
+    "Credits are allocated per voter, not per token, so Sybil resistance is a hard prerequisite rather than an optimisation.",
+    "Ballot contents must be fixed before voting opens — QV has no built-in mechanism for deciding what goes on the ballot, and a proposer with power over the agenda can repeatedly present weakly-approved items until the minority burns out its credits.",
+    "Tallying must not reveal individual allocations in a way that lets a partial tally be reconstructed, since that leaks how credits were spent."
+  ],
+  "participants": [
+    {"role": "Voter / credit holder", "responsibility": "Allocates a bounded budget across ballot items, trading depth on one issue for breadth across others."},
+    {"role": "Ballot curator", "responsibility": "Decides which items appear; the agenda is the largest ungoverned power in a QV round."},
+    {"role": "Credit issuer", "responsibility": "Sets each participant's budget — equal in the classic form, which is what makes it non-plutocratic."},
+    {"role": "Sybil-resistance layer", "responsibility": "Proof-of-personhood, passport scoring, or a membership roll; without it, one human simply splits across addresses."},
+    {"role": "Tallyer", "responsibility": "Aggregates square-root-weighted allocations, ideally without exposing intermediate per-voter allocations."}
+  ],
+  "use_cases": [
+    "DAO grant allocation rounds where influence should follow the number of contributors rather than the size of any one contribution",
+    "Token-holder governance where whale dominance must be compressed — snapshot spaces commonly implement QV-equivalent outcomes as sqrt(token holdings)",
+    "Civic consultations: the Colorado House Democratic caucus budget-prioritisation vote (2019) and the Taiwan Presidential Hackathon are the cited real deployments",
+    "Preference-intensity problems in shareholder or board-level deliberation where a flat ballot misrepresents intensity"
+  ],
+  "avoid_when": [
+    "Sybil resistance is not in place — splitting credits across addresses defeats the entire mechanism at near-zero cost",
+    "Ballot control is centralised, because agenda-setting power overwhelms the vote-splitting protection",
+    "You need a verifiable public tally; classic QV is most private when credits are secret, and secret ballots are expensive to implement",
+    "The electorate is small enough that split-ticket collusion among a handful of parties dominates the tally",
+    "You need a simple, cheap, low-participation decision — the mechanism's complexity buys preference fidelity that a coin vote does not offer"
+  ],
+  "anti_patterns": [
+    "Implementing QV as several parallel single-choice votes — each option then gets the same full stake weight and power is reused, not split",
+    "Issuing credits proportional to token holdings, which restores the plutocracy the mechanism exists to remove",
+    "Treating the square-root rule as sufficient Sybil defence; it is not — splitting one credit budget across N identities yields sqrt(N) times the total influence at zero extra cost",
+    "Assuming QV fixes the ballot-agenda problem — it does not, and repeatedly proposing weakly-approved items is a documented failure mode",
+    "Publishing per-voter allocations so partial tallies can be reconstructed, defeating the privacy property that makes QV work"
+  ],
+  "known_attacks": [
+    "Sybil splitting — one participant divides their credit budget across many addresses, recovering sqrt(N) times the influence; this is the dominant attack and the reason identity or membership gating is not optional",
+    "Collusion and vote buying — if the maximum affordable total is low, a small group can coordinate the full budget cheaply; Buterin notes that if votes must be public, any coalition can see how the others voted and destroy the mechanism",
+    "Ballot manipulation by an agenda controller, who repeatedly surfaces weakly-approved items until the committed minority exhausts its credits",
+    "Tallying attacks against private QV — partial-tally reconstruction from published aggregates, and the requirement to prove key ownership in a way that has not been robustly deployed"
+  ],
+  "mitigations": [
+    "Gate participation with proof-of-personhood, passport scoring, or a curated membership roll before issuing credits; treat identity as part of the mechanism, not an add-on",
+    "Make the ballot (or at least the proposal admission rule) itself governed and rate-limited, so agenda-setting power is bounded",
+    "Use non-monetary credits for grant rounds so the mechanism can operate without a token market signalling who deserves influence",
+    "Keep allocations private and release only the aggregate; if the tally must be verifiable, use a ZK construction rather than publishing per-voter allocations",
+    "Set the credit budget so that collusion among the largest plausible coalition is economically or reputationally prohibitive",
+    "Enforce the split constraint in the tally (sum of credit allocations ≤ budget) rather than assuming voters behave"
+  ],
+  "audit_checklist": [
+    "Does the tally enforce the budget constraint across ALL of a voter's items, or can one stake be counted on several options?",
+    "Are credits allocated per participant (equal budget), or derived from holdings?",
+    "Is there a Sybil-resistance or membership gate on credit issuance, and can it be bypassed by creating a fresh address?",
+    "Who controls the ballot, and is that power bounded or rate-limited?",
+    "Is per-voter allocation data published anywhere (including via events or an indexer) that would allow partial-tally reconstruction?",
+    "Is the cost function actually quadratic end to end, including any frontend estimate the voter sees?",
+    "Is the vote split verifiable (e.g. by ZK proof) rather than trusted to the client?"
+  ],
+  "related_patterns": ["conviction-voting", "erc20-votes", "snapshot-governance", "on-chain-governance"],
+  "design_principles": [
+    "Only quadratic cost induces marginal cost linear in votes purchased, and that is what makes the outcome welfare-improving",
+    "Influence must be split, not duplicated — the budget constraint is the mechanism",
+    "Equal credit distribution is the anti-plutocracy property; token-derived credits throw it away",
+    "Identity and ballot control are part of the design, not deployment details",
+    "Privacy of allocations and verifiability of the aggregate are in tension; choose deliberately"
+  ],
+  "best_practices": [
+    "Issue credits per verified participant and never in proportion to token holdings",
+    "Keep the tally split-constrained in the contract, not merely in the UI",
+    "Curate and rate-limit the ballot, and expose who curates it",
+    "Use non-monetary credits for allocation rounds so the mechanism is independent of a token price",
+    "If privacy matters, use a ZK tally and publish only the aggregate",
+    "Treat the credit budget as a parameter to tune against observed collusion, not a default"
+  ],
+  "ecosystem": [
+    "Snapshot — the most widely used DAO governance platform supporting quadratic (square-root-weighted) voting strategies",
+    "Gitcoin Grants Stack (QV rounds) — non-monetary voice credits plus Gitcoin Passport identity verification",
+    "Giveth — quadratic funding rounds and the GIVpower curation system for project visibility weighting",
+    "Colorado House Democratic caucus (2019) and Taiwan Presidential Hackathon as non-crypto deployments",
+    "Research implementations with UC-security proofs under DDH for liquid democracy under QV (eprint 2025/803)"
+  ],
+  "benefits": [
+    "Captures preference intensity: a strongly-motivated minority can win on the issues it cares about without buying outright control",
+    "Compresses plutocracy when implemented as sqrt(token holdings), without giving up token-gated participation entirely",
+    "Forces honest tradeoffs — a voter cannot be infinitely loud on every issue, which limits both tyranny of the majority and all-eggs-in-one-basket extremism",
+    "Self-normalising budgets remove the need for a wealth proxy to be the ballot currency",
+    "Portable across settings: it has been deployed in state legislatures, hackathons, DAO grants, and token governance"
+  ],
+  "quality_attributes": {
+    "security": 5,
+    "cost_efficiency": 6,
+    "scalability": 6,
+    "decentralization": 8,
+    "composability": 6,
+    "liquidity": 4,
+    "simplicity": 4,
+    "privacy": 6
+  },
+  "tradeoffs": [
+    "Trivially Sybil-attacked without identity gating, and splitting into addresses recovers sqrt(N) times the influence at zero cost — the identity requirement is the real cost of the mechanism",
+    "Does not solve agenda-setting: whoever curates the ballot holds power the vote-splitting rule does not constrain",
+    "Collusion collapses it toward one-dollar-one-vote when the affordable total is small relative to the electorate's largest coalition",
+    "Classic QV wants private ballots, which are expensive to implement; secret ballots are an offline technology that does not map cleanly onto a public chain",
+    "Higher cognitive and UI burden: voters must spend credits across many items, and the quadratic cost is unintuitive without good tooling",
+    "Quadratic voting is optimal for a fixed number of collective decisions — its theory does not extend cleanly to every governance question",
+    "Typically not token-weighted, so it detaches governance influence from economic stake, which some protocols consider unacceptable"
+  ],
+  "references": [
+    "Steven P. Lalley, E. Glen Weyl, Quadratic Voting: How Mechanism Design Can Radicalize Democracy, American Economic Association, 2018 — https://www.aeaweb.org/articles?id=10.1257%2Fpandp.20181002",
+    "Vitalik Buterin, Quadratic Payments: A Primer, 2019 — https://vitalik.eth.limo/general/2019/12/07/quadratic.html",
+    "Gitcoin, Quadratic Voting — mechanism reference — https://gitcoin.co/mechanisms/quadratic-voting",
+    "Quadratic voting, Wikipedia — mechanism history, VCG roots, Sybil critique — https://en.wikipedia.org/wiki/Quadratic_voting",
+    "Universally Composable On-Chain Quadratic Voting (liquid democracy under QV, UC-security proof under DDH), IACR ePrint 2025/803 — https://eprint.iacr.org/2025/803.pdf"
+  ],
+  "version": "1.0.0"
+}

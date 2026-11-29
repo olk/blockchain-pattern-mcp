@@ -1,0 +1,129 @@
+{
+  "name": "storage-packing",
+  "aliases": ["slot-packing", "bit-packing", "struct-packing", "variable-packing", "statevar-packing"],
+  "category": "developer-tooling",
+  "layer": "execution",
+  "context": "The EVM reads and writes storage one 32-byte word at a time, and the Solidity compiler will pack several sub-32-byte values into a single slot if — and only if — they are declared adjacently and in an order that fits. Get the ordering wrong and a `bool` at the bottom of a struct burns an entire slot to store one byte. Because a zero-to-nonzero SSTORE on a cold slot costs 22,100 gas while a subsequent warm write to the same slot costs 2,900 (or 100 if already dirty), and storage is the majority of EVM gas burned, packing adjacent fields so they share a slot is often the single largest gas win available to a contract — frequently around 20,000 gas per transaction, without touching the ABI or requiring assembly.",
+  "mechanism": "Solidity's layout rules: state variables are laid out contiguously from slot 0; the first item in a slot is stored lower-order aligned; value types use only as many bytes as necessary; if a value does not fit in the remaining space of the current slot it moves to the next slot; structs and array data always start a new slot but pack tightly inside; items after a struct or array start a new slot; and with inheritance, layout follows the C3-linearised base-ward order, so variables from different contracts can share a slot. So `uint128, uint128, uint256` occupies two slots while `uint128, uint256, uint128` occupies three. The critical asymmetry: when a value smaller than 32 bytes is used for storage, the compiler combines multiple reads or writes into a single operation — that is the win. But if you are not reading or writing all the values in a slot together, packing can backfire, because writing one value in a multi-value slot forces the slot to be read first and recombined. That is why packing should follow access patterns, not just size: put fields together only if they are read together. Mappings and dynamic arrays always occupy a whole slot boundary regardless, and cannot be packed into.",
+  "invariants": [
+    "Only contiguous items smaller than 32 bytes share a slot, in declaration order; a mapping or dynamic array acts as a slot boundary that resets packing.",
+    "Structs and arrays always begin at a new slot, so a struct can never share a slot with the field preceding it.",
+    "Writing any field of a packed slot reads-modifies-writes the entire word — unrelated fields in the same slot are read and rewritten as collateral.",
+    "Packing changes the storage layout, so it is a breaking change for any deployed proxy or any contract reading another contract's raw slots via assembly.",
+    "With inheritance, declaration order across the C3-linearised hierarchy determines which fields share slots; adding a base contract can silently repack an entire derived layout.",
+    "Reduced-size types only help for storage values; for function arguments and memory the compiler does not pack, so the smaller type buys nothing."
+  ],
+  "participants": [
+    {"role": "Contract author", "responsibility": "Chooses field types and declaration order to minimise the number of slots the runtime must touch."},
+    {"role": "Solidity compiler", "responsibility": "Applies the documented layout rules; it does not reorder fields for you, and it emits the `storageLayout` output that shows slot and offset per variable."},
+    {"role": "EVM", "responsibility": "Prices access per 32-byte slot with warm/cold accounting — a shared slot pays the cold surcharge once."},
+    {"role": "Storage reader (assembly / off-chain indexer)", "responsibility": "Must track the exact layout; any raw slot read breaks when packing changes."}
+  ],
+  "use_cases": [
+    "Flags and small fields that live with a hot value — `address owner` (20 bytes) adjacent to `bool paused` (1 byte) share one slot instead of two",
+    "Packed structs representing positions, orders, positions with timestamps, or NFT attributes where fields are always read together",
+    "Reducing cold-slot count in a frequently-called function, so one 2,100-gas cold surcharge covers several logical fields",
+    "Minimising the number of distinct slots a contract must touch within a single transaction, which is what warm/cold accounting actually rewards",
+    "Paired with SSTORE2-style small pointers (e.g. SSTORE3's `uint40` pointer) so the pointer fits alongside other state"
+  ],
+  "avoid_when": [
+    "The packed fields are never read or written together — packing then forces an extra read-modify-write of the whole word and can cost more than separate slots",
+    "The contract is an upgradeable proxy and the layout has already been published — repacking breaks every existing storage read",
+    "Other contracts or off-chain tooling read your slots directly via assembly or `eth_getStorageAt`",
+    "You are adding fields to a struct on a live contract — inserting a field in the middle reinterprets everything after it",
+    "You want type-level clarity; `uint128 amount` loses the unit unless the name carries it, and the saving is invisible on cold layouts"
+  ],
+  "anti_patterns": [
+    "Ordering fields largest-first out of habit — `uint128, uint256, uint128` costs three slots where `uint128, uint128, uint256` costs two",
+    "Letting a `bool`, `uint8`, or `uint16` sit at the end of a struct or contract body, wasting 31 bytes and an entire SSTORE",
+    "Packing for size while ignoring access pattern, so the shared slot must be read and rewritten on every partial update",
+    "Repacking a live struct by inserting a field in the middle rather than appending",
+    "Assuming the compiler reorders variables for you — it lays them out in declaration order, top to bottom",
+    "Using `uint128` for a function argument expecting the packing to apply — the compiler does not pack arguments or memory, so the smaller type buys nothing there"
+  ],
+  "known_attacks": [
+    "Storage-layout desync after an upgrade — a proxy whose implementation repacks fields reads attacker-influenced bytes out of the wrong fields",
+    "Byte-collision between packed fields — a field written with insufficient masking in assembly overwrites a neighbour in the same word",
+    "Unintended read-modify-write amplification — a partial update of a packed slot touches neighbours, and if a neighbour was corrupted the corruption is laundered forward",
+    "Off-chain indexer drift — a decoder built against the old `storageLayout` reads garbage after a repack, which can silently corrupt risk calculations",
+    "Read-only reentrancy-adjacent confusion is not specific to packing, but packed word semantics mean a single SLOAD legitimately observes all packed fields at once, which changes the reasoning a reviewer must apply"
+  ],
+  "mitigations": [
+    "Freeze the storage layout once deployed: append new fields at the end, never insert, and treat `storageLayout` as part of the contract's public interface",
+    "Check the compiler's `storageLayout` output (slot, offset, numberOfBytes) in CI and diff it between releases",
+    "Group by access pattern first, size second — pack fields that are always read and written in the same call",
+    "Use full-width masking in any assembly that writes a packed field: mask, combine, write, never blind SSTORE",
+    "For upgradeable proxies, run layout-compatibility checks between the old and new implementation's layouts before deploying",
+    "Document the layout in the contract so external tools and future maintainers can decode raw slots correctly"
+  ],
+  "audit_checklist": [
+    "Does the `storageLayout` show wasted space — small types at `offset 0` in their own slot, or a trailing 1-byte field alone in a slot?",
+    "Are packed fields read and written together, or is there a partial update forcing a read-modify-write?",
+    "For upgradeable contracts, does the new layout match the deployed one for every pre-existing field?",
+    "Were any fields inserted in the middle of an existing struct rather than appended?",
+    "Do any assembly writes to a packed slot mask correctly before combining?",
+    "Are there mappings or dynamic arrays acting as unexpected slot boundaries between fields that were assumed to pack?",
+    "Do external tools read raw slots, and have they been updated for the current layout?",
+    "Are reduced-size types used as function arguments where the compiler does not pack, buying nothing?"
+  ],
+  "related_patterns": ["calldata-storage", "calldata-over-memory"],
+  "design_principles": [
+    "Gas is priced per slot, not per field — the unit of cost is the 32-byte word",
+    "Warm/cold accounting means the real win is touching fewer distinct slots in one transaction, not storing fewer bytes",
+    "Pack by access pattern first and size second, because a shared slot means a shared read-modify-write",
+    "The declared layout is part of the contract's interface — it is externally observable via `eth_getStorageAt`",
+    "Field order is a deliberate design choice; the compiler will not make it for you"
+  ],
+  "best_practices": [
+    "Order fields smallest-first within each contiguous group that fits 32 bytes",
+    "Group fields that are always read and written in the same call, even if that means a slot holds logically unrelated values",
+    "Inspect `forge inspect <contract> storage-layout` and eliminate any slot with significant trailing unused bytes",
+    "Append to structs and contracts; never insert, and keep a published layout diff in CI",
+    "Mask explicitly in any hand-written assembly that updates a packed field",
+    "Name packed fields with their unit (`uint128 amountUsd6`) so the reduced width is self-documenting"
+  ],
+  "ecosystem": [
+    "Solidity documentation, Layout of State Variables in Storage — the canonical packing rules — https://docs.soliditylang.org/en/stable/internals/layout_in_storage.html",
+    "Solidity documentation (v0.6.7), Layout of State Variables in Storage — same rules with the short `bytes`/`string` encoding note — https://docs.soliditylang.org/en/v0.6.7/internals/layout_in_storage.html",
+    "Solidity gas optimisation notes (docs/miscellaneous.rst) — 'use shorter types for struct elements and sort them such that short types are grouped together' — https://github.com/ethereum/solidity/blob/c4cbbb054b5ed3b8ceaa21ee5b47b0704762ff40/docs/miscellaneous.rst",
+    "ethereum/solidity issue #12460 — Unexpected SLOADs when storing a tightly packed struct; compiler is not always optimal here, individual field assignment is recommended — https://github.com/ethereum/solidity/issues/12460",
+    "EIP-2929 — COLD_SLOAD_COST 2100, WARM_STORAGE_READ_COST 100, the warm/cold accounting packing exploits — https://eips.ethereum.org/EIPS/eip-2929",
+    "EIP-1153 transient storage and Solady LibTransient — the adjacent alternative of not touching persistent slots at all — https://eips.ethereum.org/EIPS/eip-1153"
+  ],
+  "benefits": [
+    "A single cold SSTORE surcharge (2,100 gas) is paid once for a whole group of fields instead of once per field",
+    "Typically around 20,000 gas saved per transaction when a whole slot is eliminated, with no assembly and no ABI change",
+    "Warm writes to an already-touched slot cost only 2,900 gas (or 100 if dirty), so co-located fields compound across a transaction",
+    "Reduces the cold-slot count that a function must touch, which is what warm/cold accounting actually rewards",
+    "Pure declaration-order change — no logic change, no external interface change, trivially reviewable",
+    "Enables smaller pointers in pointer-based storage schemes, since a `uintNN` pointer fits inside a neighbouring word"
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 10,
+    "scalability": 8,
+    "decentralization": 5,
+    "composability": 5,
+    "liquidity": 3,
+    "simplicity": 9,
+    "privacy": 5
+  },
+  "tradeoffs": [
+    "Packing for size while ignoring access pattern makes partial updates more expensive, since a packed slot must be read and recombined even to write one field",
+    "Breaks storage layout compatibility for proxies and for anything reading raw slots, so it is effectively frozen once deployed",
+    "Reduces type clarity — `uint128 amount` carries no unit and requires naming discipline to stay correct",
+    "Solidity's codegen is not always optimal on packed writes; a `Struct(a,b,c)` assignment can emit an SLOAD the developer did not expect, and individual field assignment is often cheaper",
+    "Mappings and dynamic arrays act as hard slot boundaries that silently defeat packing between them",
+    "The benefit is invisible until you inspect the layout, so contracts routinely ship with a `bool` occupying its own slot",
+    "Packed words make single-word SLOADs observe several fields at once, which changes the reasoning an auditor must apply to every state read in that slot"
+  ],
+  "references": [
+    "Solidity documentation, Layout of State Variables in Storage (current stable), https://docs.soliditylang.org/en/stable/internals/layout_in_storage.html",
+    "Solidity documentation, Layout of State Variables in Storage (0.6.7) — `uint128, uint128, uint256` vs `uint128, uint256, uint128`, https://docs.soliditylang.org/en/v0.6.7/internals/layout_in_storage.html",
+    "Solidity docs source, miscellaneous.rst — 'shorter types for struct elements and sort them such that short types are grouped together', https://github.com/ethereum/solidity/blob/c4cbbb054b5ed3b8ceaa21ee5b47b0704762ff40/docs/miscellaneous.rst",
+    "ethereum/solidity issue #12460 — Unexpected SLOADs during storing a tightly packed struct; use individual assignments, https://github.com/ethereum/solidity/issues/12460",
+    "Vitalik Buterin et al., EIP-2929: Gas cost increases for state access opcodes (COLD_SLOAD_COST 2100 / WARM_STORAGE_READ_COST 100), 2020 — https://eips.ethereum.org/EIPS/eip-2929",
+    "Philogy, SSTORE3 — small packable pointers as a packing-driven design constraint, https://github.com/Philogy/sstore3"
+  ],
+  "version": "1.0.0"
+}

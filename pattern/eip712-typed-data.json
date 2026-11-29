@@ -1,0 +1,101 @@
+{
+  "name": "eip712-typed-data",
+  "aliases": ["typed-structured-data", "eip-712", "structured-signing", "domain-separated-signing"],
+  "category": "security",
+  "layer": "execution",
+  "context": "Signing an opaque 32-byte hash is unforgeable but useless: a wallet cannot show the user what they are authorising, so a signature over `0xab12...` is indistinguishable from a token approval, a permit, a governance vote or an order. EIP-712 extends the signable-message set to structured data — a Solidity-like struct schema plus an instance of it — hashed in a way that is injective and collision-resistant, and wrapped in a domain separator that binds the signature to a specific name, version, chain and verifying contract. The result is the substrate for nearly every gasless and off-chain-authorised flow in the ecosystem: ERC-2612 permit, ERC-2771 meta-transactions, Permit2, Gnosis Safe transaction signing, Seaport orders and Governor vote-by-signature.",
+  "mechanism": "Three definitions. `typeHash = keccak256(encodeType(typeOf(s)))` where `encodeType` renders `Name(type name,type name,...)` and appends referenced struct types sorted by name. `encodeData` concatenates 32-byte-encoded members in declaration order: atoms padded to 32 bytes, integers sign-extended to 256 bits, addresses as uint160, booleans as 0/1, dynamic `bytes`/`string` as `keccak256(contents)`, arrays as `keccak256` of the concatenated encodings, and nested structs as their `hashStruct`. `hashStruct(s) = keccak256(typeHash || encodeData(s))`. The full message to sign is `keccak256(0x19 || 0x01 || domainSeparator || hashStruct(message))`, where `domainSeparator = hashStruct(eip712Domain)` over the subset of `{name, version, chainId, verifyingContract, salt}` the protocol uses. The `\\x19\\x01` prefix makes the encoding injective: RLP-encoded transactions never begin with `\\x19`, and EIP-191 personal-sign messages begin with `\\x19E` (`0x45`, the 'E' of 'Ethereum Signed Message'), so the `0x01` version byte is what distinguishes structured data from them. The RPC method is `eth_signTypedData` (implemented by wallets as `eth_signTypedData_v4`), and wallets receive a `TypedData` JSON object with `types`, `primaryType`, `domain` and `message` and render it to the user. Note the EIP's own scope statement: it explicitly does not include replay protection — that is the application's job, typically a nonce or a deadline.",
+  "invariants": [
+    "The signed digest is `0x1901 || domainSeparator || hashStruct(message)` — byte 0x19 distinguishes it from RLP transactions, and the 0x01 version byte distinguishes it from other EIP-191 modes such as personal-sign (`0x19E...`).",
+    "Two different structs can never hash to the same value because the typeHash prefix differs whenever the types differ; the same struct with different values cannot collide because `encodeData` is injective within a type.",
+    "The domain separator prevents collisions between DApps that happen to declare identical structs, and between different contracts, chains or protocol versions.",
+    "`encodeData` is deterministic: the same struct instance always produces the same 32-byte-per-member encoding on every client implementation.",
+    "Replay protection is NOT provided by the standard — the message or domain must carry a nonce, deadline or single-use identifier."
+  ],
+  "participants": [
+    {"role": "Signer / wallet", "responsibility": "Presents the typed data to the user in structured form and signs keccak256(0x1901 || domainSeparator || hashStruct(message))."},
+    {"role": "Protocol contract", "responsibility": "Declares the domain (name, version, chainId, verifyingContract), implements the matching struct hash, and enforces nonce/deadline on consumption."},
+    {"role": "Relayer / submitter", "responsibility": "Delivers the signed message on chain; must not be able to alter any field."},
+    {"role": "RPC provider", "responsibility": "Implements eth_signTypedData consistently; historical divergence in domain field ordering was a real source of lost signatures."}
+  ],
+  "use_cases": [
+    "ERC-2612 permit: approve + swap collapsed into one signed authorisation",
+    "Permit2 and other batched allowance signatures",
+    "Gnosis Safe multi-transaction authorisation, where the domain carries chainId and the Safe address",
+    "Marketplace orders (Seaport) and off-chain order signing for DEX aggregators",
+    "Governance vote-by-signature, claim vouchers, and airdrop allocations signed by an authority"
+  ],
+  "benefits": [
+    "Human-verifiable signing: wallets decode the struct and show field names, which is what makes phishing resistance and informed consent possible.",
+    "Domain separation prevents the classic cross-protocol signature replay — a permit signature cannot be replayed against a different token or contract with an identical struct.",
+    "Gas and UX savings: many operations need zero on-chain transactions (permit) or one instead of two (approve + swap).",
+    "No exotic cryptography: it is keccak256 plus secp256k1, both already in every wallet and client.",
+    "Schema reuse — the type string doubles as documentation and as the on-chain struct definition."
+  ],
+  "tradeoffs": [
+    "No replay protection: implementers must add a nonce or deadline themselves, and getting it wrong re-opens replay.",
+    "Encoding divergence is historically real — domain field order and `uint`/`int` aliases have differed between clients, silently invalidating signatures.",
+    "Signatures remain public and usable by anyone: a signed message can be front-run by a third party who submits it first, which is safe only when the effect is identical or the domain encodes the intended submitter.",
+    "Wallet support is not uniform; a user on an unsupported wallet must fall back to manual `eth_sign`, which is a different, far weaker encoding.",
+    "The spec is optimised for tree-like data: recursive struct types are supported, but hashes of cyclical data are explicitly undefined, and naive implementations traverse DAGs sub-optimally (visiting shared nodes twice)."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 9,
+    "scalability": 8,
+    "decentralization": 8,
+    "composability": 9,
+    "liquidity": 5,
+    "simplicity": 7,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Signature replay across domains: a signature obtained for one contract/chain is replayed on another if the domain omits `verifyingContract` or `chainId`.",
+    "Cross-scheme confusion: a 32-byte hash is itself a valid message type, so a contract that accepts arbitrary hashes can be tricked into treating an EIP-191 personal-sign as an EIP-712 authorisation or vice versa.",
+    "Missing nonce/deadline replay: an authorisation without a single-use identifier can be submitted repeatedly, or long after the user's intent expired.",
+    "Front-running of signed actions: an attacker extracts a pending signed message and submits it first; the effect is the same for the signer only when the contract treats the operation as idempotent.",
+    "Silent wallet-encoding mismatch (historically with `Permit` field order and chainId placement) causing valid signatures to fail verification."
+  ],
+  "mitigations": [
+    "Always include `chainId` and `verifyingContract` in the domain; include `salt` for permanent separation and `version` so the schema can evolve.",
+    "Use OpenZeppelin's `EIP712` base (or `ERC20Permit`) rather than hand-writing `encodeData`.",
+    "Enforce a per-owner nonce and/or a deadline on every signature-consuming function — never trust the EIP for this.",
+    "For signatures that must not be front-runnable by third parties, bind the intended submitter into the signed message (e.g. a designated executor or the nonce assigned by the contract).",
+    "Test signature fixtures against at least two independent client implementations to catch encoding drift."
+  ],
+  "audit_checklist": [
+    "Does the domain include chainId and verifyingContract? Is the domain separator computed (or cached with a constructor guard) per contract?",
+    "Are struct definitions on-chain and off-chain byte-for-byte identical, including member order and types?",
+    "Is there a nonce and/or deadline, and is the nonce checked-and-incremented in the same transaction?",
+    "Does the verifier reject signatures from the zero address (ecrecover returns 0 on malformed input)?",
+    "Can a signature obtained for one protocol be replayed against another struct with the same shape?",
+    "Are `v`, `s` malleability and signature-range checks handled (EIP-2 low-s enforcement)?"
+  ],
+  "related_patterns": ["meta-transactions-erc2771", "nonce-management", "multisig", "on-chain-governance", "merkle-whitelist"],
+  "design_principles": [
+    "Sign meaning, not bytes — the structure is part of the security property, not a display convenience.",
+    "Separate domains by construction: the version byte and domain separator make incompatible messages cryptographically incompatible.",
+    "Injective within a type, disjoint across types — the typeHash prefix buys this for free.",
+    "Standardise the wire format, not the replay policy — the EIP deliberately leaves nonces and deadlines to the application."
+  ],
+  "best_practices": [
+    "Derive the on-chain hash from the Solidity struct and a `TYPEHASH` constant, so the schema is visible in the contract.",
+    "Use `eth_signTypedData_v4` in tooling and test against the wallet matrix you support.",
+    "Set short deadlines on permits rather than `uint(-1)` unless the user explicitly wants a standing authorisation.",
+    "For batch authorisations, include an array of typed entries rather than a single opaque hash — the user can then see what they are approving.",
+    "Cache the domain separator in immutables/storage and use EIP-2 compliant signature validation."
+  ],
+  "ecosystem": [
+    "EIP-712: Typed structured data hashing and signing (Ethereum Improvement Proposals no. 712, Final, 2017)",
+    "ERC-2612 permit as the canonical EIP-712 consumer",
+    "ERC-2771 meta-transactions and Permit2 built on the same encoding",
+    "Gnosis Safe (safe-smart-account) EIP-712 transaction hashing with a Safe-specific domain",
+    "eth_signTypedData / eth_signTypedData_v4 JSON-RPC methods, widely implemented across wallets"
+  ],
+  "references": [
+    "Remco Bloemen, Leonid Logvinov, Jacob Evans, EIP-712: Typed structured data hashing and signing, 2017 — https://eips.ethereum.org/EIPS/eip-712",
+    "Martin Lundfall, ERC-2612: Permit Extension for EIP-20 Signed Approvals, 2020 — https://eips.ethereum.org/EIPS/eip-2612",
+    "OpenZeppelin, Cryptography API Reference (EIP712 domain separator and `_hashTypedDataV4` digest, ECDSA, MessageHashUtils) — https://docs.openzeppelin.com/contracts/5.x/api/utils/cryptography"
+  ],
+  "version": "1.0.0"
+}

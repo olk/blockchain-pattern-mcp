@@ -1,0 +1,119 @@
+{
+  "name": "streaming-payments-sablier",
+  "aliases": ["token-vesting-stream", "escrowed-stream", "vesting-as-a-service", "linear-token-release"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "A streaming payment releases tokens to a recipient continuously over time, rather than in one lump at a fixed future date. The primitive it replaces is the vesting cliff or the delayed payout: a contractor, a grant recipient, or a treasury allocation that must arrive over months rather than at once. Executing that on-chain with per-block transfers would be absurd, and executing it with a single unlock date gives the recipient no benefit and gives the payer no partial-termination rights. The design is therefore a time-parameterised escrow: the payer deposits the full amount once, the contract computes the vested amount as a pure function of `block.timestamp`, and the recipient pulls whatever has vested whenever they like. Sablier is the canonical production implementation and its shape generalises — the distribution function is pluggable (linear, dynamic with arbitrary segments, tranched, price-gated), and the stream itself is an ERC-721 so it is transferable.",
+  "mechanism": "A stream holds the full deposited amount in escrow from creation; nothing is transferred out until withdrawn. The vested amount is a view function computed from elapsed time, never stored incrementally, which is what keeps the cost O(1) regardless of duration. Sablier's Lockup Linear is the base case: before `cliffTime` the streamed amount is the start unlock `s`; after it, `streamed = x × streamableAmount + s + c` where `x` is the elapsed-time percentage with discrete unlock steps (`floor(elapsed / granularity) × granularity / streamableTime`) — so granularity is a real design parameter, not a rounding detail: 1 second gives smooth continuous release, and a weekly period gives a conventional vesting schedule. An optional cliff means nothing beyond the start unlock is withdrawable before `cliffTime`, but accrual continues; when the cliff passes, the recipient gets the accumulated amount plus the ongoing rate. The **Dynamic** model generalises to an array of `(amount, exponent, timestamp)` segments, each following `f(x) = x^exp × segmentAmount` (linear at exp = 1, accelerating above, decelerating below), letting any monotone distribution be expressed; its contract docstring lists the preconditions the calculation depends on (ascending segment timestamps, first segment after start, last equal to end, sums not overflowing uint128) — those are the assumptions an implementation must not violate. **Tranched** exists specifically because Dynamic is expensive for periodic vesting: for step/weekly/monthly unlocks, tranches are gas-efficient. **Price-Gated (LPG)** is all-or-nothing: the full deposit unlocks when a Chainlink-reported price reaches the target or the end time passes. The stream is an ERC-721, which makes vesting schedules transferable when the `transferable` creation flag is set and gives the recipient a real object; `withdrawMaxAndTransfer` does both in one call. Cancellation is a boolean chosen at creation — a non-cancelable stream cannot be clawed back by the sender, which is the property that makes it acceptable to a recipient — and the sender can later irreversibly give up cancellation rights via `renounce`. Withdrawals require a protocol fee paid in native currency (`msg.value`), computed as a minimum via the SablierComptroller, which is a spam-control and sustainability mechanism rather than a tax on the recipient's vested amount. Notably, `withdraw` invokes a hook on the recipient when the caller is not the recipient and the recipient contract is on the comptroller-managed allowlist — recipient contracts opt into callback-bearing flows by implementing the recipient interface and being allowlisted by the comptroller.",
+  "invariants": [
+    "The sum of all withdrawn amounts plus the currently-withdrawable amount must never exceed the deposited amount; a stream must never be over-owed.",
+    "The vested (streamed) amount must be monotonically non-decreasing in time — a distribution function that decreases over time would let a recipient withdraw and then un-withdraw.",
+    "`withdrawableAmountOf(stream) = max(0, streamed(now) − withdrawn)` — withdrawn must never exceed streamed at any earlier point in time, or a later withdrawal would be under-paid relative to the recipient's entitlement.",
+    "Before a cliff, the withdrawable amount must be exactly the start unlock (nothing accrues to the recipient before the cliff even though it accrues to the stream).",
+    "A depleted or null stream must reject all withdrawals, and a stream's funds must not be withdrawable by anyone but the recipient (or an approved third party).",
+    "If the stream is cancelable, the sender's recovery plus the recipient's vested must never exceed the deposit at any cancellation time.",
+    "The distribution function's documented preconditions (ascending segment timestamps, sums within uint128, start in the past / end in the future to avoid overflow and index errors) must hold for every created stream."
+  ],
+  "participants": [
+    {"role": "Sender / payer", "responsibility": "Deposits the full amount, sets the distribution, duration, cliff, and cancelability; may withdraw the unvested remainder only if the stream is cancelable."},
+    {"role": "Recipient", "responsibility": "Holds the stream NFT and pulls vested tokens over time; may transfer the stream to another address if transferable."},
+    {"role": "Lockup contract", "responsibility": "Holds escrowed tokens per stream, computes the streamed amount from the distribution function, and enforces withdrawal constraints."},
+    {"role": "LockupMath library", "responsibility": "Pure calculation of the streamed amount per distribution model (LL, LD, etc.) under the documented preconditions."},
+    {"role": "SablierComptroller", "responsibility": "Supplies the minimum protocol fee in wei for each withdrawal, which is spam control and protocol sustainability."},
+    {"role": "Approved third party / public caller", "responsibility": "Approved third parties may withdraw to any address on the recipient's behalf; anyone (public) may withdraw to the recipient address. If the caller is not the recipient and the recipient contract is on the comptroller-managed allowlist, a hook is invoked on the recipient during withdrawal and cancel."}
+  ],
+  "use_cases": [
+    "Employee and contractor compensation released continuously rather than at a cliff.",
+    "Grant and foundation disbursements that should arrive over a funding period.",
+    "Treasury or ecosystem token distributions with a multi-month schedule.",
+    "Any agreement where the recipient needs cash flow over time and the payer wants the escrow fully funded up front."
+  ],
+  "benefits": [
+    "Continuous release from a single upfront deposit: the recipient gets cash flow, the payer gets certainty and completion risk elimination.",
+    "O(1) cost regardless of duration — the vested amount is computed on demand from timestamps, not by distributing over blocks.",
+    "Composable schedule shapes (linear, cliff, dynamic segments, tranched, price-gated) behind one interface.",
+    "The stream is an ERC-721, so a vesting schedule is transferable and can be held, sold, or used as collateral.",
+    "Cancelability is a first-class choice, letting the payer define whether the arrangement is a commitment or an option.",
+    "Payment must be exact or revert (amount ≤ withdrawable), so a recipient cannot accidentally withdraw more than has vested.",
+    "Fee paid by the withdrawal caller in native currency, keeping protocol spam costly without taxing the recipient's entitlement."
+  ],
+  "tradeoffs": [
+    "Non-cancelable streams are irrevocable — if the recipient misbehaves or the agreement is voided, the sender has no recourse, so the cancelable/non-cancelable choice is a genuine risk allocation, not a formality.",
+    "Timestamps are the only clock: a stream is only as trustworthy as block time, and any protocol that can manipulate timestamp granularity (weak L2s) can affect release timing.",
+    "Gas cost scales with the complexity of the distribution: Dynamic segments are significantly more expensive than Tranched, which is precisely why Tranched exists — schedule richness has a gas price.",
+    "There is no interest: escrowed tokens sit idle and generate nothing, so the payer forgoes yield on funds that are locked for the stream's duration (unlike a lending-market deposit or a vault share).",
+    "A cliff means the recipient cannot withdraw before the cliff but accrual still runs, so the reported 'withdrawable' understates the eventual entitlement until the cliff passes — a common source of user confusion and integration bugs.",
+    "Protocol fees on withdrawal are a friction cost for frequent small withdrawals; the minimum-fee model discourages dust withdrawals but also penalises the recipient who wants many small pulls.",
+    "The escrow holding all funds means a large stream concentrates risk in the Lockup contract; any bug in withdrawal accounting is directly a fund-loss bug."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 7,
+    "scalability": 8,
+    "decentralization": 8,
+    "composability": 8,
+    "liquidity": 5,
+    "simplicity": 6,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Over-withdrawal accounting: if `withdrawableAmountOf` or the withdrawn counter can be manipulated (rounding, granularity floor, or a segment-math bug), a recipient can withdraw more than vested, draining escrowed funds belonging to other streams.",
+    "Non-monotonic distribution: a malformed Dynamic segment array (out-of-order timestamps, or a segment whose timestamp precedes start) can make the streamed amount decrease with time, enabling withdraw-then-further-withdraw against the same vested budget.",
+    "Integer/uint128 overflow in the segment-sum preconditions: the LockupMath docstring explicitly assumes segment amounts sum to the deposit without overflow and that start is in the past / end in the future; violating these (via crafted parameters) can panic or miscompute.",
+    "Cancel-after-full-vesting: if a cancelable stream's cancellation path can be invoked after full vesting, it must not claw back vested funds; a bug here lets the sender steal vested tokens.",
+    "Timestamp manipulation: on chains with coarse or attacker-influenced timestamps, the streamed amount can be advanced faster (or frozen) than real time.",
+    "Callback reentrancy via the recipient hook: `withdraw` invokes a hook on the recipient when the caller is not the recipient and the recipient is allowlisted; a malicious recipient contract could reenter during the hook. The interaction must complete state (withdrawn counter) before any external call.",
+    "Front-running a known large withdrawal: because the whole amount is escrowed, an observer who sees a pending `create` or a large `withdraw` cannot steal funds, but composability that prices the stream NFT assumes the escrow is unclaimable by third parties — a violated invariant turns the NFT into a claim on someone else's funds."
+  ],
+  "mitigations": [
+    "Cap every withdrawal at `streamed(now) − withdrawn` and revert otherwise, so the contract can never be over-owed.",
+    "Validate the distribution function's preconditions at creation (ascending segment timestamps, first segment after start, last equal to end, sums within uint128, start < end) rather than trusting the caller.",
+    "Ensure the streamed amount is monotone non-decreasing in time; reject segment arrays that could produce a decrease.",
+    "Apply checks-effects-interactions on withdrawal (update the withdrawn counter before any transfer or hook) and guard against reentrancy across the recipient hook.",
+    "For cancelable streams, only allow the sender to recover the *unvested* remainder at cancellation time, never vested funds.",
+    "Use Tranched for periodic vesting instead of Dynamic segments to keep gas bounded, and document the gas trade-off.",
+    "On chains with weak timestamp guarantees, avoid relying on sub-minute granularity or bound the release rate accordingly."
+  ],
+  "audit_checklist": [
+    "Is every withdrawal bounded by `withdrawableAmountOf` (= streamed(now) − withdrawn), with a revert if the amount is larger or zero?",
+    "Is the streamed (vested) amount monotonically non-decreasing in time for every distribution model?",
+    "Are the LockupMath preconditions (ascending segment timestamps, sums within uint128, start in past / end in future, granularity ≤ streamable range) validated or assumed at stream creation?",
+    "Does the cliff correctly suppress withdrawability before `cliffTime` while accrual continues, and does `withdrawableAmountOf` reflect that?",
+    "Does cancellation only ever recover the unvested remainder, and can it be invoked after full vesting?",
+    "Is the `withdrawn` counter updated before any external transfer or recipient hook (checks-effects-interactions + reentrancy guard)?",
+    "Are approved third-party / allowlisted withdrawals, and the recipient hook, gated so a non-recipient cannot drain a stream?",
+    "Is the minimum protocol fee (via SablierComptroller) enforced (msg.value ≥ fee), and can it not be bypassed?",
+    "Is the stream NFT's transferability correctly reflected in custody — does transferring the NFT correctly move withdrawal rights and not allow the previous recipient to also withdraw?"
+  ],
+  "related_patterns": ["erc4626-vault", "erc721", "staking-rewards", "pull-over-push", "timelock"],
+  "design_principles": [
+    "Compute vested value on demand from timestamps — never distribute incrementally over blocks.",
+    "Escrow the entire amount up front; release is a pull by the recipient, not a push by the protocol.",
+    "Make the distribution function pluggable behind one interface so schedule richness is a caller choice.",
+    "Represent the stream as a transferable object (ERC-721) so the schedule itself is composable.",
+    "Make cancelability an explicit choice, because it is the core risk allocation between payer and recipient.",
+    "Keep the recipient's hard guarantee: withdraw at will, up to what has vested, on demand."
+  ],
+  "best_practices": [
+    "Use Lockup Linear for simple continuous release, Lockup Tranched for periodic (weekly/monthly) vesting (gas-efficient), and Dynamic only when the schedule truly needs arbitrary segments.",
+    "Pass explicit `minAmountOut`-style bounds (the withdraw amount cap) and let the contract enforce `amount ≤ withdrawable` rather than trusting the caller.",
+    "Set cancelability deliberately — non-cancelable for a genuine commitment, cancelable if the arrangement is an option the payer may revoke.",
+    "Withdraw in batches (`withdrawMultiple`) or use `withdrawMax` to amortise the per-call protocol fee across streams.",
+    "If integrating the stream NFT, always check the recipient/owner when moving custody, since withdrawal rights follow the NFT.",
+    "On weak-timestamp chains, avoid sub-block granularity assumptions and consider a bounded release rate."
+  ],
+  "ecosystem": [
+    "Sablier Lockup (Linear, Dynamic, Tranched, Price-Gated models; LockupMath library; ERC-721 streams; SablierComptroller minimum fee) as the canonical implementation",
+    "ERC-4906 (metadata interface) and ERC-721 (the stream token) used by Sablier",
+    "Superfluid money-streaming (per-second transfers via Super Tokens) and the ERC-1620 money-streaming standard that inspired Sablier as adjacent primitives",
+    "Traditional vesting/escrow on-chain, which Sablier generalises into continuous release"
+  ],
+  "references": [
+    "Sablier, LockupMath library (calculateStreamedAmountLD/LL, distribution functions, documented preconditions), 2024 — https://docs.sablier.com/reference/lockup/contracts/libraries/library.LockupMath",
+    "Sablier, ISablierLockup interface (withdraw/withdrawMax/withdrawMaxAndTransfer/withdrawMultiple, fee requirements, recipient hook on allowlisted withdrawal), 2024 — https://docs.sablier.com/reference/lockup/contracts/interfaces/interface.ISablierLockup",
+    "Sablier, Create a Lockup Linear Stream (createWithDurationsLL, granularity, unlock amounts, cliff), 2024 — https://docs.sablier.com/guides/lockup/examples/create-stream/lockup-linear",
+    "Sablier, Stream Shapes (Linear, Unlock Linear, Dynamic, Tranched; granularity and cliff semantics), 2024 — https://docs.sablier.com/concepts/lockup/stream-shapes",
+    "Sablier, Withdraw from Streams (withdraw, withdrawMax, withdrawMaxAndTransfer, withdrawMultiple, protocol fee), 2024 — https://docs.sablier.com/guides/lockup/examples/stream-management/withdraw"
+  ],
+  "version": "1.0.0"
+}

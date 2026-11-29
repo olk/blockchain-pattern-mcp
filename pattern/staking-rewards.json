@@ -1,0 +1,116 @@
+{
+  "name": "staking-rewards",
+  "aliases": ["farming-rewards", "masterchef", "reward-per-token", "liquidity-mining"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "Staking rewards distribute a fixed or rate-limited emission to depositors proportional to their staked balance and the time they held it, without ever iterating over depositors. The core problem is that a naive implementation either needs a bot calling `distribute()` every block (a liveness dependency and a gas bill no user will pay) or a `for` loop over all stakers (unbounded gas, so the pool caps out at a few thousand users). SushiSwap's MasterChef solved this in 2020 with the accumulator-plus-debt scheme, and it became the template that essentially every farm since has copied: two storage values per pool (`lastRewardBlock`, `accSushiPerShare`) and two per user (`amount`, `rewardDebt`). The design's entire virtue is that reward accrual is *lazy* — it is computed from the block gap since the last update whenever anyone touches the pool — so the cost is O(1) per interaction and O(1) per block regardless of how many users there are.",
+  "mechanism": "The invariant is `pending = user.amount × pool.accSushiPerShare / 1e12 − user.rewardDebt`. On `updatePool`, the elapsed block gap is multiplied by the emission rate (times the pool's allocation share `allocPoint / totalAllocPoint`) to get the interval's reward, which is minted and then divided by the pool's total staked supply and scaled by 1e12 before being added to the accumulator. `rewardDebt` is the accumulated reward the user was *already* owed at their last interaction — it is set to `user.amount × accSushiPerShare / 1e12` on deposit and on withdraw, so the subtraction zeroes out any retroactive entitlement. That is the whole trick: a new depositor's `rewardDebt` is set to their full current entitlement at deposit time, so the accumulator's history before they arrived cancels out. The Synthetix variant differs in one instructive way: instead of storing `rewardDebt`, it stores a snapshot `rewardPerTokenPaid` and accumulates the difference into a separate `rewards` mapping, paying out only on an explicit `getReward()`. MasterChef pays out implicitly on every deposit and withdraw; Synthetix pays out only when asked. MasterChef uses blocks as its unit of time, Synthetix uses timestamps. MasterChef supports multiple pools in one contract weighted by allocation points; Synthetix has one. MasterChef's `updatePool` deliberately skips accrual when `lpSupply == 0` (but still advances `lastRewardBlock`) so emissions are not wasted on an empty pool.",
+  "invariants": [
+    "A user must never be able to claim rewards for time before their deposit — `rewardDebt` must be set on every deposit and every withdraw, at the current accumulator value.",
+    "`accSushiPerShare` is monotonically non-decreasing; any decrease would let users claim rewards twice for the same interval.",
+    "Rewards minted must equal rewards distributed: the emission for a gap must be minted (or already funded) before it is recorded in the accumulator, or the pool becomes under-collateralised.",
+    "When a pool's total supply is zero, the accumulator must not advance (or the emissions are burned to no one); `lastRewardBlock` may still advance so the empty interval is not retroactively paid out.",
+    "Rounding must always favour the pool: division by total supply truncates, and the remainder stays with the pool, never being paid out of nothing.",
+    "The scaling factor (1e12 in MasterChef, ACC_SUSHI_PRECISION in v2) must exceed the maximum ratio of reward to staked amount, or the accumulator loses precision and small stakers earn zero.",
+    "`allocPoint / totalAllocPoint` must sum to 1 across pools; changing allocation points without a mass update steals or misallocates the un-accrued interval."
+  ],
+  "participants": [
+    {"role": "Staker / farmer", "responsibility": "Deposits LP tokens or a single asset; receives a proportional share of emissions plus any secondary rewarder payouts."},
+    {"role": "Pool (per allocation point)", "responsibility": "Holds `lastRewardBlock` and `accSushiPerShare`; accrues emissions weighted by its allocation share."},
+    {"role": "MasterChef contract", "responsibility": "Mints the reward token per block, updates pools lazily, and holds all staked principal."},
+    {"role": "Rewarder (v2)", "responsibility": "A per-pool delegate contract that pays secondary (third-party) reward tokens on `onSushiReward`; MasterChef v2 added these for double incentives."},
+    {"role": "Owner / governance", "responsibility": "Adds pools, sets allocation points, and (dangerously) triggers `massUpdatePools`; the allocation-point change path is the main source of reward-accounting bugs."}
+  ],
+  "use_cases": [
+    "Incentivising liquidity provision on a DEX (the original MasterChef use).",
+    "Time-weighted token distribution for a launch, airdrop, or contributor programme without per-user loops.",
+    "Multiple incentive pools in one contract with governance-adjustable allocation weights.",
+    "Single-asset staking with an emission schedule (the same accumulator, one pool)."
+  ],
+  "benefits": [
+    "O(1) cost per interaction and per block regardless of user count — the pool scales to unbounded users.",
+    "No keeper dependency: emissions accrue lazily from the block gap, so nobody has to call distribute on a schedule.",
+    "Users are paid passively on their next interaction; no separate claim transaction is required in the MasterChef variant.",
+    "Multiple pools share one reward token with governance-adjustable weights, so incentives can be rebalanced without deploying new contracts.",
+    "The accumulator/debt scheme is simple enough to have been copied by nearly every farm since, so it is extremely well understood and audited."
+  ],
+  "tradeoffs": [
+    "Reward dilution by late entrants is prevented by `rewardDebt`, but any implementation that forgets to set `rewardDebt` on a path hands the newcomer the full historical entitlement — the single most common bug in this pattern.",
+    "Changing a pool's `allocPoint` (or adding/removing a pool) without a mass update redistributes the un-accrued interval from the old weights to the new ones, stealing rewards or misallocating them. `massUpdatePools` is O(n) and can be prohibitively gas-expensive with many pools.",
+    "Emissions are denominated in the protocol's own token, so the farm is only sustainable while the token has value; a falling token price shrinks the real reward even at a constant emission rate.",
+    "MasterChef mints on every `updatePool`, so the reward supply inflates continuously and the 'rewards' are only real while there is a market.",
+    "No unbonding or lock: a staker can deposit in one block and withdraw in the next and still capture that interval's emission (a same-block second touch accrues nothing because updatePool returns early when block.number <= lastRewardBlock), which makes the farm vulnerable to mercenary capital and Sybil splitting of emissions across many addresses.",
+    "Rewards are claimable per interaction, so a staker who never interacts accrues an ever-growing pending balance — correct, and nothing is forfeited, but it means a stale frontend or a stuck address leaves rewards unclaimed in the contract until they interact."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 9,
+    "scalability": 9,
+    "decentralization": 7,
+    "composability": 8,
+    "liquidity": 6,
+    "simplicity": 8,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Missing rewardDebt update (inflation attack): a deposit or withdraw path that updates `amount` without updating `rewardDebt` lets the user claim the accumulator's full historical value for their new balance, draining the reward pool.",
+    "Allocation-point front-running: the owner (or a compromised owner key) adds a pool or changes allocPoints without a mass update, and the interval since the last accrual is paid at the new weights, stealing the previous weights' pending rewards.",
+    "Emission/accounting mismatch: the reward is recorded in `accSushiPerShare` before it is actually minted or funded, leaving the pool owing rewards it does not hold (under-collateralisation) — visible only under high concurrency.",
+    "Rounding-to-zero for dust stakers: with a 1e12 scale and a very high reward-per-token growth, a small staker's share of the increment truncates to zero, so tiny positions earn nothing while the pool still mints.",
+    "Deposit/withdraw across adjacent blocks to farm an emission interval without bearing price risk (mercenary capital), diluting long-term stakers; a same-block round-trip accrues nothing due to the lastRewardBlock guard.",
+    "Sybil emission splitting: since emission is proportional to balance (not to address), splitting a balance across many addresses does not change the return — but if any downstream logic rewards per-address (e.g. a rewarder or a gauge), Sybil becomes profitable.",
+    "Rebasing/transfer-fee staked asset: if the staked LP token's balance in the contract drifts (rebase, fee-on-transfer), `lpSupply` used for the accumulator is wrong and emissions are misallocated."
+  ],
+  "mitigations": [
+    "Set `rewardDebt = user.amount × accSushiPerShare / PRECISION` on every deposit, withdraw, and harvest path — treat it as inseparable from updating `amount`.",
+    "Always `massUpdatePools()` before changing `allocPoint`, adding a pool, or removing a pool, and if that is too gas-expensive, forbid the change or route it through a timelock.",
+    "Mint (or verify funding of) the emission for the block gap before adding it to `accSushiPerShare`, so the pool never owes rewards it does not hold.",
+    "Skip accrual when `lpSupply == 0` but still advance `lastRewardBlock`, so empty-pool intervals are not retroactively distributed to the next depositor.",
+    "Use a high-enough precision factor (MasterChef uses 1e12) and test that the smallest realistic position still accrues a non-zero increment.",
+    "Add an unbonding period or per-interval lock for mercenary-capital mitigation where the reward is time-sensitive.",
+    "Exclude rebase/fee-on-transfer tokens from the stakable asset list, since the accumulator assumes exact balances.",
+    "For double-incentive pools (MasterChef v2), ensure the `Rewarder.onSushiReward` callback cannot reenter or double-pay, and is invoked after the primary accounting is updated."
+  ],
+  "audit_checklist": [
+    "Is `rewardDebt` updated on every path that changes `user.amount` (deposit, withdraw, harvest, emergency withdraw)?",
+    "Does `updatePool` skip accrual when `lpSupply == 0` while still advancing `lastRewardBlock`?",
+    "Is the emission minted/funded before it is added to `accSushiPerShare`?",
+    "Do `add`/`set` (allocation point changes) trigger a mass update, or can an un-accrued interval be reallocated?",
+    "Is `accSushiPerShare` monotonic (never decreases) across all code paths?",
+    "Is the precision factor (e.g. 1e12) large enough that a realistic minimum position still accrues a non-zero increment?",
+    "Does rounding always leave the remainder with the pool (never over-distributing)?",
+    "Can a Rewarder (v2) callback reenter MasterChef or pay twice, and does it run after the primary `amount`/`rewardDebt` update?",
+    "Are rebase/fee-on-transfer staked tokens excluded, and does `lpSupply` use the contract's own balance accurately?",
+    "Is there any per-address reward (e.g. a gauge or rewarder that pays per address) that would make Sybil splitting profitable?"
+  ],
+  "related_patterns": ["erc4626-vault", "native-restaking-eigenlayer", "liquid-restaking-lrt", "constant-product-amm", "cdp-maker", "over-collateralized-lending"],
+  "design_principles": [
+    "Accrue lazily from the time gap since the last update — never iterate depositors, never require a keeper.",
+    "A cumulative 'reward per share' accumulator plus a per-user 'reward debt' snapshot makes per-user rewards a subtraction of two numbers.",
+    "Reward debt must be set at the moment of deposit/withdraw so a new staker's entitlement is exactly zero at entry.",
+    "Emissions are a function of elapsed time and total staked supply, not of the number of stakers.",
+    "Skip accrual on an empty pool but still advance the clock, so empty intervals are not paid to the next depositor."
+  ],
+  "best_practices": [
+    "Copy the accumulator/rewardDebt scheme exactly; it is audited a thousand times over and any deviation is a bug.",
+    "Set rewardDebt whenever amount changes, in the same statement block, and comment it as such.",
+    "Mass-update all pools before any allocation-point change, or remove the ability to change allocation points without it.",
+    "Mint the emission before accruing it, so the reward contract's balance can back the promise.",
+    "Use MasterChef v2's `Rewarder` for secondary incentives rather than complicating the primary accumulator.",
+    "Consider an unbonding window or minimum stake duration to defend against mercenary capital farming one emission interval."
+  ],
+  "ecosystem": [
+    "SushiSwap MasterChef (the canonical implementation: accSushiPerShare, rewardDebt, allocPoint, 1e12 precision, block-based) and MasterChef v2 (adds per-pool Rewarder for double incentives, BoringMath uint128/uint64 packing of accSushiPerShare/lastRewardBlock/allocPoint, LogUpdatePool)",
+    "Synthetix StakingRewards (the sibling scheme: rewardPerTokenPaid snapshot + rewards mapping, timestamp-based, explicit getReward())",
+    "Uniswap v2/v3 and Curve gauge systems (alternative distribution: emissions by gauge weight rather than per-share accumulator)",
+    "Nearly every DeFi farm since 2020 (PancakeSwap MasterChef forks, Aave safety-module-style incentives, Compound COMP distribution)"
+  ],
+  "references": [
+    "SushiSwap, MasterChef.sol (canonical source: accSushiPerShare, rewardDebt, updatePool, pendingSushi, massUpdatePools), 2020 — https://github.com/sushiswap/masterchef/blob/master/contracts/MasterChef.sol",
+    "SushiSwap, MasterChefV2.sol (reward-bearing Rewarder double-incentives, uint64 packing, LogUpdatePool), 2021 — https://github.com/sushiswap/masterchef/blob/4153a98c34e06ee3c373fcff566d1048dcd01666/contracts/MasterChefV2.sol",
+    "Synthetix, StakingRewards.sol [UNVERIFIED — direct fetch blocked (HTTP 503/404); snapshot + rewards-mapping scheme corroborated by the RareSkills note] — https://github.com/Synthetixio/synthetix/blob/develop/contracts/StakingRewards.sol",
+    "RareSkills, The staking algorithm of SushiSwap MasterChef and Synthetix (reward-debt derivation, MasterChef vs Synthetix comparison), 2023 — https://rareskills.io/post/staking-algorithm",
+    "OpenZeppelin Forum, MasterChef accSushiPerShare (discussion of the 1e12 scaling factor), 2020 — https://forum.openzeppelin.com/t/masterchef-accsushipershare/24490"
+  ],
+  "version": "1.0.0"
+}

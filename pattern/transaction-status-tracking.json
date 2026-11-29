@@ -1,0 +1,108 @@
+{
+  "name": "transaction-status-tracking",
+  "aliases": ["tx-lifecycle", "mempool-watch", "dropped-and-replaced", "receipt-polling"],
+  "category": "lifecycle",
+  "layer": "mempool",
+  "context": "Broadcasting a transaction returns a hash and nothing else. The transaction is now in a race with every other bid in the network, and its outcome is determined entirely on-chain — the sender cannot unilaterally cancel it except by broadcasting a replacement, cannot guarantee inclusion, and in the worst case cannot even learn what happened to it. Users see 'pending' for minutes; the sender's balance looks unchanged; a second transaction with the same nonce silently supersedes the first; and the original hash becomes a permanently dead reference. Reliable status tracking is the difference between a wallet that is trustworthy and one that looks broken.",
+  "mechanism": "A transaction moves through distinct observable states. Pending: broadcast and in the mempool, not yet in a block — retrievable via `eth_getBlockByNumber(\"pending\")` or a txpool API. On L2 there are more states: Optimism distinguishes pending, sequencer-confirmed (unsafe), safe (published to L1 but not finalized), and finalized, each with its own timing and guarantee. Mined: included in a block, then either success (`status: 0x1`) or reverted (`status: 0x0`) — determined by `eth_getTransactionReceipt`. Dropped: never included, evicted for low fees, invalid nonce, or replaced. Dropped-and-replaced is the category most systems omit: the sender published a second transaction at the same nonce, a different hash won, and the original will never execute. Because a dropped transaction returns the sender's funds and gas as if it never happened, but a reverted one burns gas, the two must be distinguished before retrying.",
+  "invariants": [
+    "A transaction's terminal state must be determinable — the system must converge to mined-success, mined-reverted, or dropped.",
+    "Every broadcast hash must be recorded; a replacement creates a new hash and the old one must be marked superseded, not left as 'pending'.",
+    "Nonce state must be tracked explicitly: a gap or a consumed nonce changes what the next transaction should do.",
+    "Confirmation depth thresholds MUST be explicit per operation, not a single global 'final' boolean.",
+    "A dropped transaction MUST NOT be retried blindly — resending without a nonce/fee review can duplicate effects."
+  ],
+  "participants": [
+    {"role": "Sender / wallet", "responsibility": "Broadcasts, records every hash, and decides whether and how to retry."},
+    {"role": "RPC provider", "responsibility": "Surfaces pending pool state and receipt state; may be behind the chain head."},
+    {"role": "Mempool", "responsibility": "Holds unconfirmed transactions until included or evicted."},
+    {"role": "Builder / sequencer", "responsibility": "Includes transactions and publishes the block."},
+    {"role": "Indexer / mempool watcher", "responsibility": "Reconstructs status, including the dropped-and-replaced relationship between hashes."}
+  ],
+  "use_cases": [
+    "Wallet transaction lists showing pending, confirmed, failed, and dropped states",
+    "Backends waiting for an operation to be safe before taking the next step",
+    "Detecting that a submitted transaction was superseded by a replacement",
+    "Deciding when an operation is safe to finalise (bridge, escrow, exchange credit)",
+    "Retry logic distinguishing 'dropped, retry' from 'reverted, fix the call'"
+  ],
+  "benefits": [
+    "Users see a truthful outcome rather than an indefinite 'pending'.",
+    "Operators can distinguish a retryable drop from a terminal revert and act correctly.",
+    "Dropped-and-replaced detection prevents chasing a transaction hash that will never be mined.",
+    "Explicit confirmation thresholds let risk-bearing actions (crediting a deposit) wait for the right level of finality.",
+    "Works uniformly across L1 and L2 when the state model is explicit, as in Optimism's pending/unsafe/safe/finalized ladder."
+  ],
+  "tradeoffs": [
+    "No single RPC gives a complete view; pending pool state is node-local, so different providers disagree about what is 'pending'.",
+    "Confirmation depth is probabilistic and chain-specific; a hard 'final' flag is a policy choice, not a protocol fact.",
+    "Replacement detection requires correlating by `(sender, nonce)` across hashes, which is not exposed by most RPCs directly.",
+    "L2 introduces an additional ladder — 'safe' on an L2 is not 'final' on L1, and applications that conflate them take on reorg risk.",
+    "Frequent polling costs money and rate limits at scale; webhook-based notifications (Alchemy Notify) are better but add a provider dependency.",
+    "Dropped transactions are indistinguishable from ones still in flight without a timeout heuristic, so the UI can flip states."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 5,
+    "scalability": 6,
+    "decentralization": 8,
+    "composability": 7,
+    "liquidity": 4,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Retrying a dropped transaction with a new nonce while the original is actually still pending, causing a double execution of a non-idempotent operation.",
+    "Treating 'no receipt yet' as 'failed' and resubmitting, producing duplicate transfers or double withdrawals.",
+    "Crediting a deposit at L2 'sequencer-confirmed' (unsafe) status, then the block never reaches L1.",
+    "Chasing a superseded hash and concluding a transaction was dropped when a replacement actually succeeded.",
+    "Rate-limit exhaustion on the RPC provider from aggressive polling loops, which itself causes apparent drops."
+  ],
+  "mitigations": [
+    "Key everything by `(sender, nonce)` in addition to the hash, so a replacement supersedes rather than coexists.",
+    "Make operations idempotent where possible, or attach a unique operation id so a duplicate submission is detectable.",
+    "Adopt explicit per-chain confirmation policies: e.g. 12 blocks on Ethereum, `safe` on an OP Stack chain, and a longer window for large-value credits.",
+    "Use webhook notifications instead of polling loops, and back off on rate limits.",
+    "Treat 'pending' and 'dropped' as different states with different transitions; never collapse them.",
+    "On L2, surface 'sequencer confirmed' and 'safe' distinctly to users rather than showing 'confirmed'."
+  ],
+  "audit_checklist": [
+    "Is every broadcast hash recorded and correlated by sender and nonce?",
+    "Does the state machine distinguish pending, mined-success, mined-reverted, dropped, and dropped-and-replaced?",
+    "Is a replacement correctly superseding the original rather than appearing as two independent transactions?",
+    "Are non-idempotent operations protected against duplicate submission?",
+    "Is the confirmation threshold explicit per operation type and per chain?",
+    "On L2, are sequencer-confirmed / safe / finalized surfaced as distinct states?",
+    "Is polling rate-limited, and is there a webhook path for high-volume backends?",
+    "Does the UI avoid claiming 'failed' merely because no receipt has appeared?"
+  ],
+  "related_patterns": ["transaction-replacement", "user-operations-erc4337", "timelock", "pull-over-push"],
+  "design_principles": [
+    "A transaction's identity in the mempool is `(sender, nonce)`; the hash is a label for one attempt.",
+    "Retry only what is retryable — a revert is terminal, a drop is not.",
+    "Finality is a policy with a threshold, not a boolean the chain hands you.",
+    "Surface the ladder honestly; collapsing 'unsafe' into 'confirmed' moves risk onto the user."
+  ],
+  "best_practices": [
+    "Use `eth_getTransactionReceipt` for mined state and check `status` — `0x1` success, `0x0` reverted.",
+    "Use `eth_getBlockByNumber(\"pending\")` or a dedicated mempool API for pending state, and accept that it is node-local.",
+    "On OP Stack chains, use `eth_getBlockByNumber` with `safe` and `finalized` block tags rather than `latest`.",
+    "Use Alchemy Notify-style webhooks for backend monitoring instead of tight polling loops.",
+    "Design every critical action to be safe under duplication — idempotency keys, unique nonces, or state checks.",
+    "Show dropped-and-replaced distinctly in the UI so users know which hash to follow."
+  ],
+  "ecosystem": [
+    "Ethereum JSON-RPC (`eth_getTransactionReceipt`, `eth_getBlockByNumber` with pending/safe/finalized tags)",
+    "Optimism/OP Stack status ladder: pending, sequencer confirmed (unsafe), safe, finalized",
+    "Alchemy Mempool Watcher and Notify webhooks for dropped-and-replaced tracking",
+    "go-ethereum txpool as the source of pending/queued/nonce-gap state",
+    "ERC-4337 `eth_getUserOperationReceipt` as the equivalent lifecycle for UserOperations"
+  ],
+  "references": [
+    "Alchemy, Ethereum Transactions: Pending, Mined, Dropped & Replaced — https://www.alchemy.com/docs/ethereum-transactions-pending-mined-dropped-replaced",
+    "Optimism, Transaction Statuses documentation, 2025 — https://docs.optimism.io/app-developers/guides/transactions/statuses",
+    "Tatum, Understanding Unconfirmed, Pending, Dropped, and Failed Blockchain Transactions — https://docs.tatum.io/docs/unconfirmed-and-dropped-transactions",
+    "BlueWallet, Transaction status screen documentation, 2026 — https://bluewallet.io/docs/transaction-status/"
+  ],
+  "version": "1.0.0"
+}

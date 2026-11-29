@@ -1,0 +1,100 @@
+{
+  "name": "clone-factory-eip1167",
+  "aliases": ["minimal-proxy", "clone", "erc1167-clone", "clone-deploy"],
+  "category": "developer-tooling",
+  "layer": "execution",
+  "context": "A protocol needs thousands of independent, separately-owned instances of the same logic — per-user vaults, per-pool positions, per-marketplace order books — but a full CREATE deployment of each instance costs 200k+ gas and, worse, gives every instance a different, unpredictable address. ERC-1167 fixes a single canonical 45-byte runtime bytecode that copies the whole calldata, DELEGATECALLs to an implementation address baked into the bytecode, and bubbles the return data or revert reason back. Because the bytecode is a fixed constant apart from the 20-byte implementation address, the pattern becomes a deployment pattern rather than a proxy pattern: tooling can read the code at any address, see the 0x363d3d373d3d3d363d73 prefix, extract the implementation, and treat the clone's behaviour as that of a source-audited contract. OpenZeppelin's `Clones` library gives factories the helpers to deploy, initialize and salt-predict clones in one transaction.",
+  "mechanism": "The canonical runtime is `363d3d373d3d3d363d73<20-byte impl>5af43d82803e903d91602b57fd5bf3` (45 bytes). It duplicates calldata into memory, pushes the implementation address, forwards all available gas via DELEGATECALL, copies returndata back and returns it, or reverts with the bubbled payload if the call failed. The factory contract holds the implementation once and creates instances with either CREATE or, for deterministic deployment, CREATE2 (whose address then depends only on factory address, salt and the clone bytecode hash). Two variants exist in OpenZeppelin: plain `clone(implementation)`, and `cloneWithImmutableArgs(implementation, args)`, which appends constructor arguments after the proxy code so per-instance configuration (owner, salt, bounds) is baked into the instance's own code and read back on-chain via `Clones.fetchCloneArgs(instance)` — avoiding an initializer call entirely. Because EIP-161 requires a non-zero nonce, a clone address can never be redeployed; the implementation address is written at construction time and is not upgradeable, which is exactly the point: the representation is 'this is the audited implementation' rather than 'this is a proxy whose implementation may change tomorrow'.",
+  "invariants": [
+    "The implementation address is immutable for the life of the clone; the EIP explicitly declines to support upgradability.",
+    "A clone's storage is its own — DELEGATECALL preserves the caller's storage layout, so the implementation must never assume it is the sole user of a layout or must use namespaced/ERC-7201 storage.",
+    "Deployment and initialization must be atomic (factory performs both in one transaction), otherwise an uninitialized clone can be initialized by a third party.",
+    "Every clone address holds a non-zero nonce for its lifetime, so it can never be recreated or self-destructed-and-redeployed at the same address.",
+    "`Clones` never checks that the implementation has code: a clone pointing at a codeless address silently succeeds on initialize calls that have no effect."
+  ],
+  "participants": [
+    {"role": "Implementation contract", "responsibility": "Holds the actual logic once; every clone delegates to it. Must be initializer-safe and storage-layout-safe for arbitrary callers."},
+    {"role": "Clone factory", "responsibility": "Deploys clones via CREATE/CREATE2, optionally atomically calling initialize or embedding immutable args, and exposes address prediction."},
+    {"role": "Instance owner", "responsibility": "The per-clone principal — every clone typically has its own owner storage slot distinct from other clones."},
+    {"role": "Indexer / block explorer", "responsibility": "Reads the 45-byte code, extracts the implementation address and attributes the audited source."}
+  ],
+  "use_cases": [
+    "Per-user smart vaults and isolated sub-accounts (Yearn v3 vaults, Beefy vaults)",
+    "Per-market-position or per-pool instances in lending/AMM protocols",
+    "Permissionless NFT-drop style factories where thousands of instances share one audited implementation",
+    "Token wrapper or escrow contracts that must be non-transferable and non-upgradeable per instance"
+  ],
+  "benefits": [
+    "Deployment cost falls from ~200,000 gas for a fresh contract to roughly 40,000–60,000 for the CREATE2 clone plus init, which is what makes per-user/per-pool instances economic.",
+    "A single audit and a single verified source covers every instance — the code at every clone address is byte-identical modulo the implementation pointer.",
+    "Address prediction is free: CREATE2 with a salt gives a stable, computable address per user before deployment.",
+    "Immutable per-instance configuration avoids the initializer front-running class of bug entirely when using the immutable-args variant.",
+    "Behaviour matches DELEGATECALL proxies, so libraries and tooling that understand proxies understand clones."
+  ],
+  "tradeoffs": [
+    "Each clone pays a DELEGATECALL hop on every call — measurably slower and more gas than calling a directly deployed contract, and the EIP-150 63/64 gas-forwarding rule bites on deep call stacks.",
+    "No upgrade path. A bug in the implementation is permanent for every instance alive at that moment, so clone patterns trade agility for verifiability.",
+    "Per-instance values cannot live in implementation immutables: immutables are baked into the implementation's own code and read identically by every clone, so per-clone configuration needs storage initializers or the immutable-args variant.",
+    "Because all instances share one implementation, a single storage-layout mistake or an uninitialized instance is a protocol-wide vulnerability.",
+    "The 45-byte code does not fit the ERC-1967 slots, so standard proxy explorers show 'minimal proxy' and tooling must special-case it.",
+    "Immutable args are capped by EIP-170: total code must stay under 24,576 bytes, leaving 24,531 bytes for args."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 9,
+    "scalability": 8,
+    "decentralization": 8,
+    "composability": 8,
+    "liquidity": 4,
+    "simplicity": 7,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Uninitialized-clone takeover: a factory that deploys and initializes in separate calls (or an implementation whose initializer can be called twice) lets an attacker call initialize and seize the instance. OpenZeppelin explicitly warns that `Clones` does not verify the implementation has code, so an initialization call can succeed while doing nothing.",
+    "Uninitialized implementation contract: the logic contract itself is a live address, so if its initializer is callable anyone can initialize the template directly — OpenZeppelin recommends calling `_disableInitializers()` in the implementation's constructor.",
+    "Deterministic-deployment squatting: anyone can front-run a `cloneDeterministic` call with the same salt, deploying the clone first to block the victim's deployment or — if initialization is not atomic — to seize the instance.",
+    "Selector shadowing: the clone forwards every selector including the fallback, so any function the implementation does not guard is reachable through every instance."
+  ],
+  "mitigations": [
+    "Always deploy and initialize in the same transaction (`cloneDeterministic` then `initialize` inside the factory, or use `cloneDeterministicWithImmutableArgs`).",
+    "Make the implementation's initializer `initializer`-guarded / one-shot (OpenZeppelin `Initializable`) so a second call reverts even if the clone was left uninitialized.",
+    "Check `implementation.code.length > 0` before deploying if the factory accepts an arbitrary implementation address.",
+    "Use ERC-7201 namespaced storage in the implementation so its layout stays upgrade-safe and cannot collide with reserved slots; clone instances are already storage-isolated from each other by DELEGATECALL semantics.",
+    "Verify each clone address with the known 45-byte prefix before calling `fetchCloneArgs` — it is undefined behaviour on non-clones."
+  ],
+  "audit_checklist": [
+    "Is every external path to a fresh clone atomic with its initialization?",
+    "Does the implementation forbid re-initialization (initializer modifier set, not just an `initialized` boolean)?",
+    "Is per-instance configuration passed via an initializer or immutable args rather than implementation immutables (which are shared identically by all clones)?",
+    "Is the implementation address immutable and non-upgradeable by design (and does any documentation claim otherwise)?",
+    "Does the factory check the deployed instance address is non-zero and bubble the revert reason from a failed initialize call?",
+    "If immutable args are used, is total code length under the EIP-170 limit?"
+  ],
+  "related_patterns": ["create2-deterministic", "multi-chain-deployment", "erc6551-tba", "erc4337", "multisig"],
+  "design_principles": [
+    "Immutability is the security property, not a limitation — a fixed implementation pointer is what makes an audit transferable to every instance.",
+    "Bytecode as a declaration: the canonical 45 bytes make the pattern machine-detectable, so explorers and indexers never need a registry.",
+    "Cheap identity, expensive logic — pay once for the implementation, pay per-instance only for the address.",
+    "Configuration should not need a mutable slot when it can be baked into the instance's own code."
+  ],
+  "best_practices": [
+    "Use `Clones.cloneDeterministic` and `predictDeterministicAddress` rather than hand-rolled assembly, so the salt namespacing and value-forwarding behaviour is consistent.",
+    "Prefer `cloneDeterministicWithImmutableArgs` for per-instance configuration (owner, bounds, fees) — it removes the initializer race entirely.",
+    "Never name the pattern 'proxy' in user-facing docs without noting that the implementation cannot be changed.",
+    "Namespace CREATE2 salts per chain (e.g. mix in the chain id) when the same factory deploys on multiple chains, so clones cannot collide with different implementations at the same address.",
+    "Test with `vm.expectRevert` on double-initialize and on cross-instance storage reads."
+  ],
+  "ecosystem": [
+    "ERC-1167 (Ethereum Improvement Proposals no. 1167, Final)",
+    "OpenZeppelin Contracts `Clones` library (clone / cloneDeterministic / cloneWithImmutableArgs / fetchCloneArgs)",
+    "Solady `LibClone` (gas-optimized clone variants: standard minimal proxy, PUSH0 variant, clones-with-immutable-args)",
+    "optionality/clone-factory reference implementation named in the EIP",
+    "EIP-170 runtime code size limit constraining immutable-args clones"
+  ],
+  "references": [
+    "Peter Murray, Nate Welch, Joe Messerman, ERC-1167: Minimal Proxy Contract, 2018 — https://eips.ethereum.org/EIPS/eip-1167",
+    "OpenZeppelin, contracts/proxy/Clones.sol, v5.6.1 — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v5.6.1/contracts/proxy/Clones.sol",
+    "OpenZeppelin, Proxy API Reference (Clones, ERC-1167 standard background), 2025 — https://docs.openzeppelin.com/contracts/5.x/api/proxy"
+  ],
+  "version": "1.0.0"
+}

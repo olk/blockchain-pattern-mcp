@@ -1,0 +1,118 @@
+{
+  "name": "native-restaking-eigenlayer",
+  "aliases": ["restaking", "avs", "actively-validated-service", "shared-security"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "Native restaking repurposes staked ETH (or an LST) as economic security for services that have nothing to do with Ethereum consensus. An Ethereum validator points its *withdrawal credentials* at EigenLayer contracts; its stake is now slashable by Actively Validated Services (AVSes) — rollups, bridges, co-processors, oracles — that the operator has registered for. The design problem EigenLayer actually solved is not 'staking on more chains'; it is *how to make slashing work at all* when the fault is objectively attributable and provable on-chain. Because restaking splits one pool of capital across many independent security obligations, the protocol's central risk is that a bad AVS or a compromised operator can drain delegated funds that look diversified. EigenLayer's answer is a set of structural constraints — objective-attributable-only slashing, a single ServiceManager interaction point per AVS, an explicit opt-in that gives the AVS permission to slash, and a withdrawal delay as the vulnerability-disclosure backstop.",
+  "mechanism": "Core contracts divide responsibilities sharply. The `StrategyManager` is the entry and exit point for every supported token and holds the actual restaked assets in per-token strategy contracts (`StrategyBase` via the StrategyFactory for most tokens; legacy `StrategyBaseTVLLimits` for certain LSTs), which award depositors **shares** rather than balances — so slashing is applied by reducing share value, not by moving tokens. The `DelegationManager` sits between everything and the user: users register as operators, delegate staked balance to an operator (all-or-nothing, one operator at a time), undelegate to queue a withdrawal, and complete it through the withdrawal delay. Slashing is the interesting direction: the `AllocationManager` (which replaced `AVSDirectory` at the slashing release) introduces **operator sets**. An operator opts into an operator set and allocates a *proportion* of its delegated stake as **slashable** to it — so 50% of delegated stETH can be slashable by AVS-A while the rest is not. The AVS's designated slasher calls `slashOperator`; shares are marked burnable or redistributable in the StrategyManager, and a two-step process (mark, then a permissionless `clearBurnOrRedistributableShares` — burned to the burn address or transferred to the operator set's immutable redistribution recipient) means slashing can never fail on a transfer error. Since ELIP-016, clearing is gated by a 7-day slash resolution delay and can be paused by the pauser multisig. A normal staker's flow is: deposit (StrategyManager or EigenPodManager) → delegate (DelegationManager, all-or-nothing) → operator opts into AVS operator sets → stake becomes slashable by those AVSes → queue withdrawal → wait out the delay → complete as shares or tokens.",
+  "invariants": [
+    "Slashing must never be able to fail: shares are marked burnable/redistributable first, then cleared permissionlessly after the 7-day slash resolution delay, so a slashing transaction cannot revert on a transfer and be griefed away.",
+    "Delegation is all-or-nothing and to a single operator: a staker's entire available balance is delegated to exactly one operator, and new deposits auto-delegate to that same operator.",
+    "An operator can only make its delegated stake slashable by a service it has explicitly opted into, and only up to the proportion it has allocated to that operator set.",
+    "AVSs should slash only for objectively-attributable, on-chain-checkable behaviour — EigenLayer's stated design constraint, and the reason operators accept the risk.",
+    "The withdrawal delay is a security backstop, not a UX detail: it exists so a disclosed vulnerability can be patched before funds leave.",
+    "A redistribution recipient is immutable per operator set, fixed at creation — an AVS cannot swap it after the fact. EIGEN and native ETH strategies cannot be configured in redistributing operator sets."
+  ],
+  "participants": [
+    {"role": "Restaker / staker", "responsibility": "Deposits ETH or an LST, delegates to one operator (all-or-nothing), and bears the slashing risk of whatever that operator opts into."},
+    {"role": "Operator", "responsibility": "Registers in EigenLayer, runs AVS software, opts into operator sets, allocates a slice of delegated stake as slashable to each, and may itself be a staker."},
+    {"role": "AVS (ServiceManager)", "responsibility": "Defines operator sets and slashing conditions, verifies tasks, registers/deregisters operators, and is the single interaction point with EigenLayer core."},
+    {"role": "DelegationManager", "responsibility": "Owns delegation, operator registration, share accounting across strategies, and the withdrawal queue and delay."},
+    {"role": "StrategyManager / Strategy contracts", "responsibility": "Custody of restaked assets, share issuance, and the two-step burn-or-redistribute slashing accounting."},
+    {"role": "EigenPodManager", "responsibility": "Handles native beacon-chain ETH restaking: withdrawal credentials, checkpoints, consensus/execution yield as shares."},
+    {"role": "Dispute / veto committee", "responsibility": "For certain slashing paths, a committee can veto or resolve disputes before funds are destroyed."}
+  ],
+  "use_cases": [
+    "A rollup or bridge securing itself with restaked ETH rather than launching its own token.",
+    "A co-processor, oracle, or data-availability layer that needs economic security from a large, liquid stake.",
+    "Shared-security systems that let many services consume one pool of restaked capital.",
+    "Slashing for objectively-provable faults (double-signing, proofs-of-custody, signing an invalid block) where a dispute process is unnecessary."
+  ],
+  "benefits": [
+    "Reuses existing staked ETH as security for many services — capital efficiency far beyond launching a new token per service.",
+    "Slashing is genuinely enforceable on-chain for objectively-attributable faults, which is the precondition for operators to accept the risk.",
+    "Operator sets and per-set allocation let an operator choose its risk: delegate 50% of stake as slashable to AVS-A while keeping the rest safe.",
+    "The two-step mark-then-clear slashing accounting means slashing can never fail, eliminating a griefing vector.",
+    "Optional redistribution (vs burn) lets the ecosystem decide whether slashed value is destroyed or recirculated.",
+    "Withdrawal delay as a standing vulnerability-disclosure window is a security property most restaking designs omit.",
+    "Liquid restaking (LRTs) lets non-operators participate without running a validator."
+  ],
+  "tradeoffs": [
+    "Correlated slashing across services: the same operator/validator-client fault can slash multiple AVSes at once, and the independence assumption many designs use is wrong in practice.",
+    "Redistributable operator sets carry real AVS/operator risk: if an AVS's slashing is corrupted, or an operator is compromised and stands up a malicious AVS, delegated funds can be drained (ELIP-006/ELIP-016 name exactly this scenario; ELIP-016 adds a 7-day slash resolution delay plus a pauser-multisig halt as backstop, with no in-protocol way to revert an erroneous slash).",
+    "Delegation is all-or-nothing to a single operator — a restaker cannot spread stake across operators for risk diversification, which concentrates blast radius.",
+    "The withdrawal delay (14 days minimum for LSTs per MIN_WITHDRAWAL_DELAY_BLOCKS, longer for native ETH unbonding) means restaked capital is not liquid, and it is a structural gate on any LRT built on top.",
+    "Objective-attributable-only slashing limits what AVSes can build: subjective faults need a dispute/veto process that is itself a source of trust and delay.",
+    "Operator sets and allocation add significant complexity to the core contracts (the AllocationManager superseded the simpler AVSDirectory), and the slashing logic is the highest-stakes code in the stack.",
+    "Restakers must actively monitor their operator's allocations and opt-ins — a staker's risk changes without any action on their part when the operator joins a new operator set.",
+    "Native restaking requires operating a validator (or trusting an operator/LRT), reintroducing operational and key-management risk that liquid staking was meant to remove."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 9,
+    "scalability": 7,
+    "decentralization": 7,
+    "composability": 7,
+    "liquidity": 4,
+    "simplicity": 4,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Correlated / double slashing across AVSes: a shared validator-client bug or a single exploit triggers slashing on several operator sets at once — the compound-loss tail no per-AVS risk model prices.",
+    "Malicious or compromised AVS slashing: if an AVS's governance or slashing function is corrupted, it can slash honest operators and drain delegated funds.",
+    "Compromised operator standing up a malicious AVS: an attacker who controls an operator can register it into a fraudulent operator set and slash the stake delegated to it — EigenLayer's own docs name this scenario.",
+    "Allocation footgun: an operator allocating 100% of delegated stake as slashable to a weak AVS, with restakers unaware, converts a safe delegation into a fully-slashable one.",
+    "Withdrawal-delay griefing: queueing exits around a disclosed vulnerability or during volatility to delay legitimate withdrawals and widen the market/backing gap.",
+    "Strategy share-accounting bug: because slashing reduces share value (not balances) via the deposit-scaling-factor/slashing-factor model, any error in share conversion misprices every depositor's claim after a partial slash.",
+    "EigenPod / native-ETH path complexity: native restaking requires validator withdrawal credentials pointed at EigenLayer and beacon-chain checkpoints, adding a second, less-trodden path with its own key-management and slashing bugs."
+  ],
+  "mitigations": [
+    "Restrict AVS slashing to objectively-attributable, on-chain-checkable behaviour, and route anything else through a dispute/veto committee.",
+    "Require each AVS to interact with EigenLayer through a single ServiceManager (documented recommendation) to keep the withdrawal-stake burden on stakers tractable.",
+    "Use the mark-then-clear two-step slashing so slashing can never fail on a transfer, eliminating griefed-away slashing; clearing is gated by the 7-day slash resolution delay (ELIP-016) and a pauser-multisig halt.",
+    "Make the redistribution recipient immutable per operator set at creation.",
+    "Bound per-operator-set slashable allocation and cap maximum slashable fraction, so one AVS cannot wipe an operator's whole position.",
+    "Keep the withdrawal delay as a standing vulnerability-disclosure window and document its duration per strategy.",
+    "Expose operator allocations/opt-ins transparently (on-chain) and require restakers to monitor; LRTs built on top must inherit and surface this risk.",
+    "Stress-test correlated multi-AVS slashing, not independent per-AVS slashing, when sizing operator bonds and reserves."
+  ],
+  "audit_checklist": [
+    "Does an operator have to explicitly opt into each operator set and allocate a bounded, on-chain-visible slashable fraction before its stake is slashable?",
+    "Is slashing applied to shares (StrategyManager) rather than by moving balances, and is the share-conversion math correct after a partial slash?",
+    "Can a slashing call ever revert on a transfer, and is the mark-then-clear two-step used so the clear is permissionless?",
+    "Is the redistribution recipient immutable once the operator set is created?",
+    "Is delegation strictly all-or-nothing to a single operator, and do new deposits auto-delegate to the same operator?",
+    "Is the withdrawal delay enforced and its duration documented per strategy (LST vs native ETH vs EIGEN)?",
+    "Can any AVS interaction path bypass the single ServiceManager, or grant slashing permission without an explicit opt-in?",
+    "Are per-operator-set slash caps (if any) enforced, and can one AVS slash exceed the operator's bond plus its allocated fraction?",
+    "Is there a dispute/veto path for non-objective slashing, and is it time-bounded so funds cannot be frozen indefinitely?"
+  ],
+  "related_patterns": ["liquid-restaking-lrt", "erc4626-vault", "staking-rewards", "cdp-maker", "over-collateralized-lending"],
+  "design_principles": [
+    "Slash for objectively-attributable, provable behaviour only — subjective slashing is not risk-modellable and operators will refuse it.",
+    "One ServiceManager per AVS as the single interaction point with core, to keep staker withdrawal accounting tractable.",
+    "Make slashing unfailable: mark burnable/redistributable, then clear permissionlessly, so transfer errors cannot grief a slash.",
+    "Opt-in and allocation are the risk controls: an operator chooses what its stake is slashable by; stakers must be able to see it.",
+    "The withdrawal delay is a security feature for vulnerability disclosure, not a friction tax.",
+    "Slashing reduces share value, not balances — so share math is the correctness-critical surface after any slash."
+  ],
+  "best_practices": [
+    "For AVSs: register operators through one ServiceManager, require opt-in before allocation, and use the mark-then-clear slash path.",
+    "For restakers/operators: keep delegated stake allocated to operator sets you can defend, monitor allocations, and understand that joining an operator set changes your risk without action.",
+    "For protocol designers: cap per-AVS slashable fraction, fund operator bonds, and stress-test correlated multi-AVS slashing.",
+    "For integrators (including LRTs): surface operator-set allocations and the withdrawal delay as explicit risk parameters, and never assume restaked stake is liquid."
+  ],
+  "ecosystem": [
+    "EigenLayer core (StrategyManager, DelegationManager, AllocationManager, EigenPodManager, StrategyBaseTVLLimits) as the reference implementation",
+    "EigenLayer middleware (ServiceManager, StakeRegistry, BLSApkRegistry, RegistryCoordinator, SlashingRegistryCoordinator, quorums)",
+    "Actively Validated Services (AVSes) consuming restaked security (rollups, bridges, co-processors, oracles)",
+    "Liquid restaking tokens (Ether.fi eETH/weETH, Renzo ezETH, Puffer pufETH, Kelp rsETH) as the liquid access layer on top of native restaking"
+  ],
+  "references": [
+    "Layr-Labs, eigenlayer-contracts Core Documentation (StrategyManager, DelegationManager, AllocationManager, operator sets, withdrawal flow), 2024 — https://github.com/Layr-Labs/eigenlayer-contracts/blob/main/docs/README.md",
+    "Eigen Cloud, Restaking Overview (Liquid vs Native, delegation rules, slashing, redistribution, withdrawal delay), 2025 — https://docs.eigencloud.xyz/products/eigenlayer/restakers/concepts/overview",
+    "Layr-Labs, AVS Guide (objective-attributable-only slashing, single ServiceManager, optIntoSlashing, freezeOperator, disputes), 2023 — https://github.com/Layr-Labs/eigenlayer-contracts/blob/d3730b5dd1b94d5e676e0c7a00a031574263c2c3/docs/experimental/AVS-Guide.md",
+    "Layr-Labs, eigenlayer-middleware Documentation (quorums, strategies, RegistryCoordinator, SlashingRegistryCoordinator, BLSSignatureChecker), 2023 — https://github.com/Layr-Labs/eigenlayer-middleware/tree/dev/docs"
+  ],
+  "version": "1.0.0"
+}

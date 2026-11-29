@@ -1,0 +1,101 @@
+{
+  "name": "hybrid-stablecoin-frax",
+  "aliases": ["fractional-algorithmic-stablecoin", "amo-stablecoin", "partially-collateralized-stablecoin"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "Frax answered the question pure algorithmic stablecoins (UST, IRON) kept answering badly: can you get capital efficiency without accepting under-collateralisation? The answer was fractional collateralisation — start at 100% collateralised, and only allow algorithmic (unbacked) issuance once the collateral ratio falls below 100%, then use algorithmic growth to buy collateral back and recollateralise. The crucial architectural decision was to keep the algorithmic mechanism small and boxed: AMO contracts ('Algorithmic Market Operations') perform open-market operations autonomously *as long as they do not push the price off peg*, each classified as decollateralize (lowers CR) / market operation (CR-neutral) / recollateralize (raises CR). Frax V1 is itself the base case of this framework — one giant AMO that expands supply when above peg and recollateralises when below. V2 generalised it into a 'Turing-complete design space of stability mechanisms'. V3 then conceded the argument entirely and abandoned fractionalisation: FIP-188 moved to full exogenous collateralisation targeting >=100% CR at all times, made FRAX non-redeemable, and drove peg stability from USD oracles and governance rather than from redemption arbitrage. That trajectory is the pattern's most instructive fact.",
+  "mechanism": "Two tokens with deliberately different jobs. FRAX is the stablecoin; FXS is the share/governance token that absorbs the volatility from algorithmic expansion and recollateralisation. Minting and redemption are split into three gas-optimised phases selected by the current collateral ratio: `mint1t1FRAX` (CR = 100%), `mintFractionalFRAX` (between 99.99% and 0.01%... more precisely, the fractional band), and `mintAlgorithmicFRAX` (CR = 0% — unbacked, minting FRAX from FXS alone), each mirrored by `redeem1t1`, `redeemFractional`, `redeemAlgorithmic`. Redemptions are deliberately two-step — `collectRedemption()` after the redemption — explicitly to prevent a flash loan from pulling FRAX/collateral out, trading against an AMM to move the price, and re-minting back in the same transaction. `recollateralizeFrax` pays anyone who adds collateral, a hardcoded arb that pays the depositor FXS plus 0.75%. AMOs sit on top: the (now deprecated) Curve AMO deployed FRAX and USDC into FRAX3CRV and recomputed its CR contribution by simulating the worst case where FRAX trades down to the CR and arbitrageurs pick off the pool; the Aave AMO supplies minted FRAX into Aave v3 pools; the Fraxlend AMO lends newly created FRAX; the Fraxswap TWAMM AMO executes large orders over time via time-weighted market maker orders. Each AMO's recollateralise trigger is a CR band (recollateralise when FRAX drops more than 1 cent below $1), not a discretionary governance signal.",
+  "invariants": [
+    "The algorithmic mint/redeem path must only be reachable when the collateral ratio permits it — algorithmic issuance with CR > 0 is unbacked FRAX and destroys the peg guarantee.",
+    "Redemption must be two-step (redeem → collect) so a same-transaction flash-loan round trip cannot extract value from the pool.",
+    "Every AMO must be unable to push FRAX below its peg by design; the AMO framework's whole claim is that monetary operations are bounded by the CR band.",
+    "The protocol's accounting of the CR an AMO has access to must be the *conservative* figure — collateral it could withdraw if FRAX fell to the CR — not the optimistic live balance.",
+    "Recollateralisation must be profitable for an arbitrary third party (the hardcoded +0.75% arb) so the protocol does not depend on its own operators to heal the CR."
+  ],
+  "participants": [
+    {"role": "Holder of FRAX", "responsibility": "Holds the dollar-stable; from V3 onward has no redemption right — holding FRAX does not guarantee redeemability at any instrument at any time."},
+    {"role": "FXS holder", "responsibility": "Absorbs volatility, participates in recollateralisation arbitrage, and governs the AMOs and risk parameters through frxGov + Snapshot."},
+    {"role": "AMO contract", "responsibility": "Runs an autonomous monetary policy (deploy into Curve/Aave/Fraxlend/TWAMM) bounded by the CR band; cannot mint arbitrarily without collateral."},
+    {"role": "Frax Pool", "responsibility": "Permissioned from governance; holds the collateral type, mints/redeems FRAX and FXS through the three-phase functions, enforces pool ceilings."},
+    {"role": "Curve/Aave/Fraxlend counterparties", "responsibility": "Provide the external yield and liquidity that makes recollateralisation cheaper than algorithmic issuance."}
+  ],
+  "benefits": [
+    "Higher capital efficiency than pure over-collateralisation at the same time, without accepting Terra's under-collateralisation risk.",
+    "The algorithmic mechanism is modular and each AMO is independently auditable and replaceable.",
+    "Each AMO is a 'mechanism-in-a-box': anyone can propose and build an AMO that adheres to the three properties and be deployed by governance.",
+    "The FXS/FRAX split gives the volatile share token a real job (absorbing variance) rather than making it a pure beneficiary of minting.",
+    "By V3, FRAX is a genuinely exogenous-collateralised stable — the design shows how the ecosystem learned from UST's failure."
+  ],
+  "tradeoffs": [
+    "The whole construction is still partly reflexive: FRAX price is set by arbitrage against collateral plus algorithmic supply, so it retains a UST-like failure surface in the fractional/algorithmic band.",
+    "The two-token design is cognitively and compositionally heavy: FRAX and FXS must be priced independently, and protocols integrating FRAX must decide which one to hold.",
+    "V3's move to non-redeemable FRAX removed the redemption arbitrageur entirely, replacing an algorithmic peg with a USD-oracle peg — trading one risk for centralised/regulatory exposure.",
+    "AMOs are autonomous contracts with real money and real market impact; a misconfigured AMO can move hundreds of millions of dollars without a governance vote in the loop.",
+    "The Curve AMO's CR contribution is deliberately conservative (assume FRAX falls to the CR and arbitrageurs drain the pool), which understates available collateral and forces the protocol to operate with less capacity than it has.",
+    "From V3, governance approved real-world assets (T-bills, reverse repos) as collateral, reintroducing off-chain and jurisdictional dependencies the algorithmic design was meant to avoid."
+  ],
+  "quality_attributes": {
+    "security": 5,
+    "cost_efficiency": 7,
+    "scalability": 6,
+    "decentralization": 6,
+    "composability": 7,
+    "liquidity": 7,
+    "simplicity": 3,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Algorithmic-mint bank run: in the fractional/algorithmic band, an attacker redeems FRAX for FXS and floods FXS, crashing FXS while draining the collateral pool — the reflexive loop that killed pure algos.",
+    "Flash-loan mint/redeem round trip: if redemption were single-step, an attacker could flash-borrow FRAX, redeem for collateral at a favourable rate, trade to move the price, and re-mint — the two-step redeem→collect split exists specifically to close this.",
+    "AMO-induced depeg: an AMO deploying large amounts of FRAX into a Curve pool (or withdrawing into it) can move the market price and either tighten or break the peg depending on direction and sizing.",
+    "Reusing the AMO's optimistic CR accounting: if the protocol counts FRAX deposited into its own Curve pool at face value while arbitrageurs can drain it when FRAX approaches the CR, the protocol's real collateral is overstated.",
+    "Governance capture of AMO/risk parameters (frxGov + Snapshot, RWA allowlists) turning a 'stable' into a governed instrument.",
+    "Oracle/peg break via the IORB-linked rebalancing: as the IORB rate changes, AMOs shift between T-bills and on-chain DeFi; a bad rate or a bad rebalance moves the balance sheet."
+  ],
+  "mitigations": [
+    "Split redemption into `redeem*` then `collectRedemption()` so no flash loan can complete the extract-and-re-mint loop in one transaction.",
+    "Gate the algorithmic mint/redeem path strictly on the collateral ratio (only valid at CR = 0%), as the Frax Pools do.",
+    "Make recollateralisation a public, incentivised arb (`recollateralizeFrax` pays FXS + 0.75%) so healing does not depend on operators.",
+    "Conservatively account each AMO's collateral (assume FRAX falls to the CR and the pool is arbitraged away) rather than trusting the live balance.",
+    "Bound each AMO to the three properties (decollateralize / market-op / recollateralize) and trigger recollateralisation on the CR band, not on a discretionary signal.",
+    "From V3, drive the peg from USD reference oracles and target >=100% CR, accepting centralised exposure in exchange for removing the endogenous run."
+  ],
+  "audit_checklist": [
+    "Is the algorithmic mint/redeem path reachable only when CR permits it, and is that check inside the pool rather than the caller?",
+    "Is redemption genuinely two-step (redeem → collect), and can any path complete a flash-loan round trip?",
+    "Does the protocol's CR accounting for each AMO use the conservative (worst-case) withdrawal figure?",
+    "Is each AMO's collateral real and redeemable at the assumed value, or is it LP tokens subject to arbitrage (as with FRAX3CRV)?",
+    "Can any AMO push FRAX below peg under its current parameters, and what is the empirical CR band?",
+    "Is recollateralisation executable by an arbitrary third party for profit, and is the reward correctly sized?",
+    "Do pool ceilings (max collateral per pool) bound the damage from a single collateral type's price collapse?",
+    "From V3: what fraction of collateral is exogenous (RWA, T-bills) and what are the redemption/liquidity terms and jurisdiction of each?"
+  ],
+  "related_patterns": ["algorithmic-stablecoin", "cdp-maker", "over-collateralized-lending", "stable-swap-curve", "constant-product-amm", "erc4626-vault"],
+  "design_principles": [
+    "Split the stablecoin from the volatile share token so variance has a designated absorber.",
+    "Box the risky mechanism: algorithmic supply changes are allowed only inside a bounded CR band and only via audited, replaceable modules.",
+    "Make the healing mechanism a public, profitable arbitrage so recovery does not depend on trusted operators.",
+    "Segregate redemption into two steps so atomic manipulation of the peg is impossible.",
+    "When an endogenous peg proves unworkable, migrate to exogenous collateral rather than tuning the endogenous loop (the V1→V3 arc)."
+  ],
+  "best_practices": [
+    "If building a fractional-collateralised stable, gate algorithmic issuance strictly on the CR and treat the algorithmic band as the highest-risk regime.",
+    "Implement redemption as two steps and test specifically that a flash loan cannot round-trip it.",
+    "Account AMO collateral at its worst-case withdrawable value, not its nominal value.",
+    "Design the upgrade path to full exogenous collateralisation from the start; Frax needed V3 precisely because V1/V2's reflexivity was unfixable in place."
+  ],
+  "ecosystem": [
+    "Frax Finance V1 (FXS + Frax Pools, 3-phase mint/redeem, recollateralizeFrax), V2 (AMO framework, Curve AMO), V3 (100% CR, non-redeemable, IORB oracle, Frax Bonds, Fraxtal)",
+    "Curve FRAX3CRV metapool (admin-owned by the Frax deployer, deployed by the Curve AMO)",
+    "Fraxswap TWAMM as the large-order execution venue for the AMOs",
+    "Fraxtal as the modular rollup using frxETH as gas token"
+  ],
+  "references": [
+    "Frax Finance, Algorithmic Market Operations (AMO) — the three-property framework (decollateralize / market operations / recollateralize), 2022 — https://docs.frax.finance/amo/overview",
+    "Frax Finance, The Curve AMO (conservative CR accounting, FRAX3CRV, iterate() worst-case simulation), 2022 — https://docs.frax.finance/amo/curve.md",
+    "Frax Finance, Frax V1 Frax Pools (mint1t1/mintFractional/mintAlgorithmic, two-step collectRedemption, recollateralizeFrax), 2022 — https://docs.frax.finance/frax-v1-original/frax-pools.md",
+    "Frax Finance, Frax V3 (100% CR, non-redeemable, IORB oracle, Frax Bonds, frxGov), 2024 — https://docs.frax.finance/frax-v3-100-cr-and-more/overview",
+    "Frax Finance, V3 AMOs (Aave, Curve, Fraxlend, Fraxswap TWAMM), 2024 — https://docs.frax.finance/frax-v3-100-cr-and-more/amos"
+  ],
+  "version": "1.0.0"
+}

@@ -1,0 +1,102 @@
+{
+  "name": "data-timestamping",
+  "aliases": ["trusted-timestamping", "proof-of-existence", "document-notarisation", "content-attestation"],
+  "category": "storage",
+  "layer": "storage",
+  "context": "A legal, journalistic or compliance workflow needs to prove that a specific document, database row, git commit or media file existed at a point no later than a given moment — without handing the document to a notary. The naive solution (store the file on-chain) is unusable at scale: a 10 MB PDF costs tens of thousands of dollars in calldata and stays there forever. The pattern is therefore hash-then-anchor: compute a collision-resistant digest of the data, submit only the digest to a timestamping service or blockchain, and keep the data wherever it already lives. Verification is fully offline and free of any trusted party for the blockchain-backed variant, because the proof is just 'this digest appears inside a Merkle root committed by transaction T in block B of chain C'.",
+  "mechanism": "Two dominant constructions. RFC 3161's Time-Stamp Protocol: the client hashes the datum, sends a `TimeStampReq` with the `MessageImprint` to a Time Stamp Authority, and receives a signed `TSTInfo` containing the same imprint, a `genTime`, an accuracy field and a serial number; the TSA must sign with a key used exclusively for timestamping and identified by the critical `id-kp-timeStamping` EKU. OpenTimestamps removes the trusted third party: clients submit SHA-256 digests to free calendar servers, which aggregate all pending digests for a one-second interval into a Merkle tree and anchor only the tree root in a Bitcoin transaction; the calendar returns a Merkle proof per digest, so an unlimited number of documents can be timestamped per Bitcoin block. Blocks of Merkle trees can be stacked to scale further. On Ethereum, the same construction is used ad hoc: a contract stores `keccak256(document)` and emits an event, making the anchor cheap and immediately queryable, at the cost of a weaker trust model than Bitcoin's.",
+  "invariants": [
+    "The stamp commits to a digest, never to the data — the service must not be able to read, retain or leak the document.",
+    "Verification requires no third party: given the data and the proof, anyone can recompute the digest and walk the Merkle path to the anchored root.",
+    "The anchored time is a lower bound only — a stamp proves existence before time T, never that the work continued after T or that no earlier copy existed.",
+    "The timestamp is independent of the storage location: moving, re-hosting or deleting the file does not invalidate the proof.",
+    "Anchoring must be to an append-only, economically secured ledger; otherwise an operator can rewrite history."
+  ],
+  "participants": [
+    {"role": "Data producer", "responsibility": "Computes the digest locally so the document never leaves its custody, and stores the proof file next to the data."},
+    {"role": "Timestamping authority / calendar server", "responsibility": "Aggregates digests, anchors the Merkle root, and returns per-digest proofs — trustless in the OpenTimestamps design."},
+    {"role": "Blockchain (Bitcoin / Ethereum)", "responsibility": "Provides the append-only ordering and the economic cost that makes rewriting the anchor expensive."},
+    {"role": "Verifier", "responsibility": "Recomputes the digest and checks the proof without contacting the issuer."}
+  ],
+  "use_cases": [
+    "Legal document notarisation and contract pre-signing evidence",
+    "Provenance of photos and video (ProofMode-style capture with an embedded anchor)",
+    "Archival integrity: proving an archive snapshot has not been altered",
+    "Code and git-signature timestamping for supply-chain audit trails",
+    "NFT metadata snapshots frozen at mint time"
+  ],
+  "benefits": [
+    "Cost and privacy are decoupled from the data: anchoring a 10 MB document costs the same as anchoring a 10 KB one.",
+    "Verification is free, offline and trustless — no subscription, no CA, no account.",
+    "The proof is transportable: the file plus its `.ots`/token is a self-contained artifact valid forever.",
+    "Independent of hosting — a document can be moved between CDNs without losing its timestamp."
+  ],
+  "tradeoffs": [
+    "Bitcoin anchoring is slow but cheap per stamp: OpenTimestamps returns an incomplete proof immediately and must be upgraded when the anchor lands, so a proof is not independently verifiable until then.",
+    "Trust model differs by variant: RFC 3161 reintroduces a trusted third party (the TSA) that OpenTimestamps specifically removes.",
+    "Block time bounds precision — Bitcoin timestamps are good to hours at best, RFC 3161 tokens carry an explicit `accuracy` field, and Ethereum block timestamps are validator-influenced.",
+    "A digest proves existence, not authorship, integrity of an edit history, or that the signer was who you think — you still need a signature over the digest.",
+    "Anchoring on a smart contract costs gas that scales with the number of digests per transaction unless you Merkle-aggregate them yourself.",
+    "Content-addressed storage providers are a separate failure mode: pinning can lapse, so a timestamp that proves existence says nothing about retrievability."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 9,
+    "scalability": 8,
+    "decentralization": 7,
+    "composability": 6,
+    "liquidity": 2,
+    "simplicity": 7,
+    "privacy": 9
+  },
+  "known_attacks": [
+    "Hash-function weakness: timestamping a digest only inherits the digest's collision resistance — SHA-1/MD5 imprints are accepted by some services but should not be relied on.",
+    "Stale anchor / false sense of recency: a proof proves existence before T, so a document can be presented as 'timestamped today' when the stamp is years old.",
+    "Verifier substitution: a tool that fetches the verification result from a remote API rather than recomputing locally reintroduces the trust the protocol removed.",
+    "Censorship / chain reorganisation: a weak or short-lived chain can have its early history rewritten, invalidating anchors on that chain.",
+    "Leakage via calendar server: a 'free' timestamping service that sees your digest can attempt to correlate it with public content."
+  ],
+  "mitigations": [
+    "Hash locally with SHA-256 (or keccak256 for an on-chain anchor) and never upload the document.",
+    "Anchor to a chain whose history is economically expensive to rewrite, and record the chain and block height inside the proof.",
+    "Keep the proof file with the data and re-verify periodically; an upgraded/settled proof is materially stronger than an incomplete one.",
+    "Sign the digest as well as stamping it, so the proof binds a named signer to the timestamp.",
+    "Pin the content in durable storage as well: retrievability and existence are different guarantees."
+  ],
+  "audit_checklist": [
+    "Does the anchoring client compute the digest locally, or does it upload the payload to a third party?",
+    "Is the chain / block identifier recorded in the proof and re-checked during verification?",
+    "Does verification recompute the digest and walk the full Merkle path, rather than trusting a server response?",
+    "Is the timestamp being presented as evidence of origin or authorship when it only proves existence before a time?",
+    "Is the hash function recorded and still considered collision-resistant?",
+    "For batch anchoring, is each digest's proof independently verifiable without trusting the batch operator?"
+  ],
+  "related_patterns": ["ipfs-gateway-fallback", "on-chain-metadata", "merkle-whitelist", "arweave-permanent"],
+  "design_principles": [
+    "Commit to a digest, never to the payload — proof of existence without disclosure.",
+    "Verification must require no authority; trust belongs in the ordering, not in the issuer.",
+    "Proof and artefact are separable: the timestamp is metadata about data, not custody of data.",
+    "Precision is a property of the anchor, not of the claim — always state what the timestamp bounds."
+  ],
+  "best_practices": [
+    "Use OpenTimestamps for permissionless anchoring; use RFC 3161 only when a regulator requires a named authority.",
+    "Stamp the digest of a Merkle root when you need to anchor many documents cheaply, and distribute the per-document proofs.",
+    "Record the anchor's block height and re-run verification after the chain has finalised that height.",
+    "Combine with a code-signing scheme so the timestamp binds an identity, not just a byte string.",
+    "Publish the stamping script alongside the artefacts so third parties can reproduce the proof."
+  ],
+  "ecosystem": [
+    "RFC 3161 Internet X.509 Public Key Infrastructure Time-Stamp Protocol (IETF, 2001)",
+    "OpenTimestamps (opentimestamps.org): client, calendar server, aggregation and Bitcoin anchoring",
+    "OpenSSL `ts` command line for RFC 3161 stamping",
+    "Ethereum contracts that store a document digest and emit an event as a lightweight anchor",
+    "ProofMode and Starling Lab guidance on trusted timestamping practice"
+  ],
+  "references": [
+    "C. Adams, P. Cain, D. Pinkas, R. Zuccherato, RFC 3161: Internet X.509 Public Key Infrastructure Time-Stamp Protocol (TSP), 2001 — https://datatracker.ietf.org/doc/html/rfc3161",
+    "OpenTimestamps, Scalable Trust-Minimized Distributed Timestamping with Bitcoin, 2016 — https://opentimestamps.org/",
+    "Peter Todd, OpenTimestamps: Scalable, Trust-Minimized, Distributed Timestamping with Bitcoin, 2016 — https://petertodd.org/2016/opentimestamps-announcement",
+    "Starling Lab, Time for Trusted Timestamping, 2024 — https://www.starlinglab.org/news-and-events/time-for-trusted-timestamping/"
+  ],
+  "version": "1.0.0"
+}

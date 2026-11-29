@@ -1,0 +1,139 @@
+{
+  "name": "optimistic-bridge",
+  "aliases": ["fault-proof-bridge", "challenge-window-bridge", "standard-bridge", "withdrawal-bridge", "delay-and-dispute-bridge"],
+  "category": "bridge",
+  "layer": "bridge",
+  "context": "An optimistic rollup lets the base layer accept a state commitment it cannot cheaply check, so it must be able to un-accept one later. The bridge inherits that bargain directly, and every property of an optimistic bridge — including the one users complain about — falls out of it. A withdrawal does not move tokens on the settlement chain; it *claims* that a message was recorded on L2, and that claim has to pass through a dispute window before it can execute. Arbitrum's is `confirmPeriodBlocks = 45818`, about 6.4 days, and its lifecycle is a documented five-stage state machine (Initiated → Batched → Asserted → Confirmed → Executed) whose distinguishing property is stated bluntly in the docs: execution is manual. Optimism's `FINALIZATION_PERIOD` is 604,800 seconds — seven days — measured between *proving* a withdrawal and *finalizing* it, and the OP Stack adds three independent conditions rather than one (the proof must post-date the dispute game's creation, the proof itself must have aged past a proof-maturity delay measured from the proving transaction, and the game must have resolved in the proposal's favour and cleared the dispute-game finality delay). The security value of the window is precisely stated by Optimism's own finality documentation: it affects withdrawals through the Standard Bridge and does *not* affect transaction finality on the L2 — challenges remove bad claims without reorganising the chain. And the honest corollary is that 'instant' withdrawals are a different mechanism: the docs note that third-party fast-withdrawal services do not shorten the challenge period, they front it with liquidity, relayers and market makers, which moves the trust rather than removing the delay.",
+  "mechanism": "Three transactions, separated by waiting rather than by work. **Initiate (L2).** The user calls the gateway's withdrawal function; the L2ToL1MessagePasser predeploy — 'a very simple contract that stores the hash of the withdrawal data' — records the message hash. Tokens are burned or escrowed on L2 at this point. **Prove (L1).** A relayer, who need not be the account that initiated the withdrawal, submits the withdrawal data, an inclusion proof that the message hash is in the L2ToL1MessagePasser storage, and a block number for which an L2 output root exists; the OP Stack version needs an output index, an `outputRootProof` of four bytes32 values, and the `withdrawalProof` — `l2OutputIndex` against the L2OutputOracle in the original interface, `_disputeGameIndex` against the DisputeGameFactory on current fault-proof chains. The OptimismPortal fetches that root (via `getL2Output()` in the original interface, via the dispute game's root claim checked through the AnchorStateRegistry on fault-proof chains) and does the rest of verification internally; if verification fails the call reverts, otherwise the hash is recorded so it cannot be re-proven — with the documented exception that a withdrawal *can* be proven again if the corresponding output root changes. **Finalize (L1).** After the challenge period a relayer submits a finalizing transaction; the portal verifies that the withdrawal has both been proven and has passed the window, reverts otherwise, and on success forwards the call and records the hash so it cannot be replayed. Arbitrum splits prove and execute across two actors: the Rollup contract registers the assertion's send root on confirmation (`SendRootUpdated`), and someone then calls `Outbox.executeTransaction()` with a Merkle proof obtained from the child chain node via `NodeInterface.constructOutboxProof(batchNumber, indexInBatch)`. The Merkle path differs by implementation — Optimism uses a Merkle-Patricia trie root committing to the message passer's storage — but the shape is the same: a preimage claim against a committed state root, gated by a dispute window.",
+  "invariants": [
+    "A withdrawal message hash may be executed at most once; the finalize step must record it to prevent replay",
+    "The delay between proving and finalizing must be enforced on the settlement chain, not on the rollup, or a submission chain compromise shortens the window",
+    "Proving must be permitted against any historical output root that has not been invalidated — otherwise a temporary root unavailability is permanent fund loss",
+    "If an output root is invalidated, the chain does not reorganise; only the claims proven against it must be re-proven against a valid root",
+    "The window length is a security parameter: shortening it shrinks the interval in which a fraud proof can be submitted",
+    "The message hash must commit to the full withdrawal payload (target, value, data), not just an identifier, or the replay target is attacker-chosen",
+    "Prove and finalize must be permissionless and independent, or a single censorable actor becomes a liveness dependency for all withdrawals"
+  ],
+  "participants": [
+    {"role": "User", "responsibility": "Initiates the withdrawal on L2; must return later to execute, because execution does not happen automatically."},
+    {"role": "Gateway (e.g. L2StandardBridge)", "responsibility": "Escrows or burns on the way out and releases on the way in; the token-side half of the pattern."},
+    {"role": "Message passer predeploy", "responsibility": "Stores the hash of withdrawal data; the canonical place a prover points an inclusion proof at."},
+    {"role": "Prover / relayer", "responsibility": "Submits the proof; need not be the initiator, which is what lets anyone help a stuck withdrawal."},
+    {"role": "Portal / outbox (L1)", "responsibility": "Verifies inclusion against a committed output root, enforces the window, and forwards the call exactly once."},
+    {"role": "Challenger", "responsibility": "Disputes an invalid output root during the window; their absence is what makes the mechanism optimistic."},
+    {"role": "Fast-withdrawal provider", "responsibility": "Fronts liquidity so users need not wait — a different trust model layered on top, not a shorter window."}
+  ],
+  "use_cases": [
+    "The canonical exit path from an optimistic rollup, where deposits are fast and withdrawals pay for the dispute window",
+    "Withdrawing ERC-20s or ETH to the settlement chain with the full security of the base layer's consensus",
+    "Cross-domain messaging from an L2 contract to an L1 contract, using the same prove/finalize machinery with arbitrary calldata",
+    "Chains on the OP Stack sharing one bridge design across multiple L2s, where the standard is the interoperability unit",
+    "Protocols that must plan for multi-day settlement — treasury operations, listings, and anything with a withdrawal SLA"
+  ],
+  "avoid_when": [
+    "The use case needs funds on the settlement chain within minutes and no counterparty will front liquidity — this is a fast-withdrawal problem, not a bridge-design problem",
+    "Custom chains configure their own `confirmPeriodBlocks`, and every leg of a multi-hop route has its own window, so the worst case compounds (Arbitrum's docs put default two-leg routes at roughly two weeks)",
+    "The bridge must also give L2 transaction finality — it does not; challenges remove bad claims, not chain reorgs",
+    "You can tolerate the risk of an invalid output root being finalised, which the whole window exists to prevent",
+    "Users cannot be expected to return to execute; nothing executes automatically and the funds sit unclaimed"
+  ],
+  "anti_patterns": [
+    "Treating the 7-day window as finality delay for the L2, which Optimism's own documentation explicitly corrects",
+    "Assuming a fast-withdrawal provider shortens the challenge period, when it only fronts liquidity and relayers",
+    "Designing UX that promises 'sent' at finalization without telling the user a separate execution transaction remains",
+    "Letting an invalidated output root permanently strand a proven withdrawal instead of allowing re-proof against a valid root",
+    "Using one challenge period across every custom chain by copying the mainnet value, when each chain chooses its own confirmPeriodBlocks",
+    "Excluding gas from the budget for the third transaction, so a user funds initiate and prove and is then stuck at finalize",
+    "Treating challenged-assertion handling as an edge case — a challenge adds the resolution time plus a grace period (14,400 parent-chain blocks, about 48 hours, on Arbitrum One)"
+  ],
+  "known_attacks": [
+    "Invalid output root finalisation: a fraudulent state root is proposed and, if unchallenged through the window, becomes final and the fraudulent withdrawals execute",
+    "Censorship during the window: an adversary who can suppress challenge transactions (e.g. via L1 censorship or by crowding out the fraud-proof submission) lets a fraudulent root survive to finality",
+    "Withdrawal front-running / claim hijack: a third party notices a pending withdrawal and submits the finalizing transaction, redirecting funds if the message hash does not fully commit to the recipient",
+    "Proof spam and griefing cost: proving is cheap and permissionless, so proofs can be submitted for invalid or irrelevant messages to consume settlement-chain capacity",
+    "Stale-root denial: if the required output root is unavailable or later invalidated, funds are unclaimable until a valid root covers them",
+    "Fast-withdrawal provider default or insolvency: users fronted liquidity have taken on a counterparty risk the canonical bridge does not have",
+    "Message-passing reentrancy at finalize: forwarding arbitrary calldata to an L1 target means the target's assumptions about caller and value must hold"
+  ],
+  "mitigations": [
+    "Commit the full withdrawal payload (target, value, data) into the message hash so a claim cannot be redirected",
+    "Record the message hash at finalize to prevent replay, and at prove to avoid redundant proofs",
+    "Allow re-proving against any non-invalidated output root so a bad root is a delay, not a loss",
+    "Run an independent watcher that submits challenges; the optimistic property depends on someone actually watching",
+    "Budget three transactions (initiate, prove, finalize) plus gas on both chains in any user-facing flow",
+    "State the challenge period explicitly per chain and per hop; do not advertise mainnet values for custom chains",
+    "Present fast withdrawals as a separate, counterparty-backed product with its own risk disclosure"
+  ],
+  "audit_checklist": [
+    "Is the challenge period enforced on the settlement chain and measured between prove and finalize?",
+    "Is the message hash a commitment to target, value and data — not just an identifier?",
+    "Can the same withdrawal be finalized twice, or proven redundantly without effect?",
+    "What happens to a proven withdrawal if its output root is later invalidated?",
+    "Are prove and finalize both permissionless and independent of the initiator?",
+    "Is the documented window the actual configured `confirmPeriodBlocks` / `FINALIZATION_PERIOD` for this chain?",
+    "Does the user flow fund all three transactions plus gas on both chains?",
+    "Does anything in the flow conflate withdrawal delay with L2 transaction finality?",
+    "Are arbitrary-calldata forwards at finalize guarded against reentrancy and unexpected caller/value?"
+  ],
+  "related_patterns": ["optimistic-rollup", "zk-rollup", "plasma", "validium", "layerzero-omnichain", "wormhole-messaging"],
+  "design_principles": [
+    "The settlement layer need not re-execute; it needs only be able to reject, which is what the window buys",
+    "Prove and finalize are separate transactions because the delay between them is the security mechanism",
+    "A claim is a preimage against a committed state root — the root is the trust anchor, not the operator",
+    "Optimism is a bet on challengers; design the monitoring and the incentive, not only the window",
+    "Performing the claim is a separate action from proving it, so the UX must own the second step",
+    "Removing latency means adding a counterparty, not removing a window"
+  ],
+  "best_practices": [
+    "Document the real per-chain challenge period and multiply it out for multi-hop routes",
+    "Make proving and finalizing independently permissionless so a stuck withdrawal is not a support ticket",
+    "Allow re-proofing against any valid output root",
+    "Test the challenged path (challenge → resolution → grace period) as a first-class case, not an exception",
+    "Keep the message hash a full commitment and verify the forwarded payload at finalize",
+    "Budget three transactions and two chains' gas in any integration",
+    "Disclose fast-withdrawal providers as a distinct trust assumption",
+    "Explain that challenges remove claims, not chain history"
+  ],
+  "ecosystem": [
+    "Arbitrum Nitro / BoLD — Rollup, Outbox and NodeInterface.constructOutboxProof",
+    "OP Stack / OptimismPortal, L2OutputOracle, DisputeGameFactory, L2ToL1MessagePasser, L2StandardBridge (0x4200...0010)",
+    "Base — OP Stack standard bridge"
+  ],
+  "benefits": [
+    "Withdrawals are secured by the settlement chain's consensus rather than by a bridge operator or a validator quorum",
+    "Deposits stay fast: only the exit direction pays the dispute cost, which is what makes optimistic rollups usable",
+    "Permissionless proving and finalising mean no single relayer can censor or stall a withdrawal",
+    "No on-chain re-execution in the happy path, so the window costs latency rather than settlement-chain computation",
+    "The same machinery carries arbitrary cross-domain messages, not only token transfers",
+    "An invalidated root strands claims for a period rather than losing them, because re-proofing is permitted"
+  ],
+  "tradeoffs": [
+    "Seven days (or 6.4, or a custom chain's value) between initiate and executable funds — the pattern's defining cost",
+    "Execution is manual and not automatic, which is the single most common source of user confusion and support load",
+    "The security of the whole exit path depends on someone actually challenging during the window",
+    "A challenge extends the timeline by the resolution time plus a grace period (about 48 hours on Arbitrum One)",
+    "Multi-hop routes compound: each leg has its own window, so default settings put a two-leg route at roughly two weeks",
+    "Fast withdrawals reintroduce exactly the counterparty trust the canonical bridge avoids",
+    "Three transactions across two chains is a meaningfully worse failure mode than one transaction"
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 6,
+    "scalability": 7,
+    "decentralization": 8,
+    "composability": 7,
+    "liquidity": 5,
+    "simplicity": 5,
+    "privacy": 5
+  },
+  "references": [
+    "OP Stack Specification, Withdrawals — the L2ToL1MessagePasser storing the hash of withdrawal data, the prove/finalize flow, l2OutputIndex / outputRootProof / withdrawalProof, the 7 day challenge period and the re-proving rule when an output root changes, https://specs.optimism.io/protocol/withdrawals.html",
+    "ethereum-optimism/optimism, specs/withdrawals.md — FINALIZATION_PERIOD 604800 seconds, 'the hash is recorded to prevent it from being re-proven', 'the relayer doesn't need to be the same entity which initiated the withdrawal on L2', https://github.com/ethereum-optimism/optimism/blob/129032f15b76b0d2a940443a39433de931a97a44/specs/withdrawals.md",
+    "Optimism Documentation, Withdrawal flow — the three-transaction sequence and the three independent finalization conditions (proof post-dates game creation, proof maturity delay measured from the proving transaction, game resolved in the proposal's favour and cleared the finality delay), https://docs.optimism.io/op-stack/bridging/withdrawal-flow",
+    "Optimism Documentation, Transaction finality — the explicit correction that the 7-day delay affects only Standard Bridge withdrawals and not L2 transaction finality, and that challenges remove bad claims without affecting the bridge or the chain, https://docs.optimism.io/op-stack/transactions/transaction-finality",
+    "Arbitrum Docs, Withdraw tokens to parent chain — the 6.4 day wait, constructOutboxProof(batchNumber, indexInBatch), the four-step flow of burn/escrow, message creation, challenge period, and outbox execution, https://docs.arbitrum.io/arbitrum-essentials/bridging/withdraw/tokens",
+    "Arbitrum Docs, Monitor withdrawals programmatically — the five-stage lifecycle (Initiated/Batched/Asserted/Confirmed/Executed), 'Execution is manual', confirmPeriodBlocks 45818 ≈ 6.4 days on Arbitrum One, the 14,400-block (~48h) grace period after a challenge, ~15 minutes with unanimous-committee fast withdrawals, and per-leg challenge periods giving roughly two weeks end to end, https://docs.arbitrum.io/arbitrum-bridge/withdrawal-monitoring",
+    "Base Documentation, Withdrawals — the three stages, the dispute-game-indexed prove interface on fault-proof chains, the note that an invalid output root does not reorg the chain but blocks finalization until re-proof, and that fast-withdrawal services use liquidity/relayers/market makers rather than shortening the window, https://docs.base.org/specifications/base-protocol/bridging/withdrawals"
+  ],
+  "version": "1.0.0"
+}

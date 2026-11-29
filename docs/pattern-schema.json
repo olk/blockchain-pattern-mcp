@@ -1,0 +1,229 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "blockchain-pattern-schema",
+  "title": "BlockchainPattern",
+  "description": "Schema for blockchain interaction pattern definitions consumed by AI coding agents. Each file describes one pattern: when it applies, how the on-chain mechanism works, which safety invariants must hold, who participates, the adversarial surface (attacks/mitigations), and how to audit it. Related names resolve to sibling files in pattern/ (filename without extension == name).",
+  "type": "object",
+  "required": [
+    "name",
+    "aliases",
+    "category",
+    "layer",
+    "context",
+    "mechanism",
+    "invariants",
+    "participants",
+    "benefits",
+    "tradeoffs",
+    "quality_attributes",
+    "known_attacks",
+    "mitigations",
+    "audit_checklist",
+    "related_patterns",
+    "design_principles",
+    "best_practices",
+    "ecosystem",
+    "references",
+    "version"
+  ],
+  "additionalProperties": false,
+  "properties": {
+    "name": {
+      "type": "string",
+      "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$",
+      "description": "Pattern name (kebab-case). MUST equal the filename without extension."
+    },
+    "aliases": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Alternative names an agent or user might search for."
+    },
+    "category": {
+      "type": "string",
+      "enum": [
+        "account-abstraction",
+        "bridge",
+        "defi-primitive",
+        "defi-trading",
+        "developer-tooling",
+        "governance",
+        "identity",
+        "l2-scaling",
+        "lifecycle",
+        "mev",
+        "nft",
+        "oracle",
+        "privacy",
+        "security",
+        "storage",
+        "token-standard"
+      ],
+      "description": "Primary problem domain. Closed enum: only values attested in the corpus."
+    },
+    "layer": {
+      "type": "string",
+      "enum": [
+        "bridge",
+        "consensus",
+        "data-availability",
+        "defi-primitive",
+        "defi-trading",
+        "execution",
+        "governance",
+        "identity",
+        "mev",
+        "mempool",
+        "networking",
+        "nft",
+        "oracle",
+        "privacy",
+        "scaling-l2",
+        "security",
+        "storage",
+        "token-standard",
+        "tooling",
+        "wallet"
+      ],
+      "description": "Chain-stack layer where the pattern operates. Closed enum: only values attested in the corpus."
+    },
+    "context": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Problem context: when this pattern applies and what on-chain situation it addresses."
+    },
+    "mechanism": {
+      "type": "string",
+      "minLength": 1,
+      "description": "How the pattern works on-chain: contracts, calls, state transitions, protocol steps."
+    },
+    "invariants": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Safety properties that MUST hold whenever this pattern is used."
+    },
+    "participants": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["role", "responsibility"],
+        "additionalProperties": false,
+        "properties": {
+          "role": { "type": "string", "minLength": 1 },
+          "responsibility": { "type": "string", "minLength": 1 }
+        }
+      },
+      "description": "Actors (contracts, accounts, off-chain agents) and what each is responsible for."
+    },
+    "use_cases": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Concrete situations where an agent should reach for this pattern. Optional: absent in a few records."
+    },
+    "avoid_when": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Situations where this pattern MUST NOT be used. Optional: present only where the corpus states explicit exclusions."
+    },
+    "anti_patterns": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Common misuses that look correct but break safety. Optional: present only where the corpus documents them."
+    },
+    "benefits": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "What this pattern gains over the alternatives."
+    },
+    "tradeoffs": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Costs, risks, and disadvantages the agent must weigh."
+    },
+    "quality_attributes": {
+      "type": "object",
+      "required": [
+        "security",
+        "cost_efficiency",
+        "scalability",
+        "decentralization",
+        "composability",
+        "liquidity",
+        "simplicity",
+        "privacy"
+      ],
+      "additionalProperties": false,
+      "properties": {
+        "security": { "type": "number", "minimum": 1, "maximum": 10 },
+        "cost_efficiency": { "type": "number", "minimum": 1, "maximum": 10 },
+        "scalability": { "type": "number", "minimum": 1, "maximum": 10 },
+        "decentralization": { "type": "number", "minimum": 1, "maximum": 10 },
+        "composability": { "type": "number", "minimum": 1, "maximum": 10 },
+        "liquidity": { "type": "number", "minimum": 1, "maximum": 10 },
+        "simplicity": { "type": "number", "minimum": 1, "maximum": 10 },
+        "privacy": { "type": "number", "minimum": 1, "maximum": 10 }
+      },
+      "description": "1-10 scores (higher is better) for the fixed blockchain quality dimensions."
+    },
+    "known_attacks": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Documented attack vectors against this pattern."
+    },
+    "mitigations": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Defenses paired against the known attacks."
+    },
+    "audit_checklist": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Concrete checks a reviewer must verify before shipping code using this pattern."
+    },
+    "related_patterns": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Sibling pattern names (each MUST match a file in pattern/). Follow these when the current pattern is insufficient."
+    },
+    "design_principles": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Core principles to preserve when implementing this pattern."
+    },
+    "best_practices": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Recommended implementation practices."
+    },
+    "ecosystem": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Protocols, contracts, and tooling where this pattern appears in production."
+    },
+    "references": {
+      "type": "array",
+      "items": { "type": "string", "minLength": 1 },
+      "minItems": 1,
+      "description": "Citations (author, title, year — URL). Free-form strings, not structured objects."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9]+\\.[0-9]+\\.[0-9]+$",
+      "description": "Record version (semver)."
+    }
+  }
+}

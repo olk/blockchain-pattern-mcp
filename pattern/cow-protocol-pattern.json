@@ -1,0 +1,112 @@
+{
+  "name": "cow-protocol-pattern",
+  "aliases": ["batch-auction", "gpv2-settlement", "cow-swap", "uniform-clearing-price-auction"],
+  "category": "defi-trading",
+  "layer": "defi-trading",
+  "context": "CoW Protocol (formerly Gnosis Protocol, contract GPv2) replaces the AMM's 'first come, first served' curve with a periodic batch auction. Users sign EIP-712 limit orders off-chain; the protocol aggregates them into a batch, closes the batch, and auctions the right to settle it. Solvers compete by submitting settlement solutions, and the protocol picks the combination maximising total user surplus. The result is that all orders trading the same token pair in the same direction settle at the same clearing price — the defining property of the protocol — so the *ordering* of transactions inside the block stops mattering. That is the MEV argument in one sentence: under a batch auction with uniform directional clearing prices, a searcher cannot do better by reordering, because the price a user gets does not depend on position in the block. The design deliberately abandons the AMM curve for the batch and instead leans on external liquidity (AMMs, CEXs, private inventory) plus solver competition.",
+  "mechanism": "A settlement is four parallel arrays: traded tokens with clearing prices, trades to execute, and three buckets of interactions. `GPv2Order.Data` (sellToken, buyToken, receiver, sellAmount, buyAmount, validTo, appData, feeAmount, kind, partiallyFillable, sellTokenBalance, buyTokenBalance) is what the user signs, and its digest via EIP-712 is the only authorisation the settlement contract ever sees. `settle()` is `nonReentrant onlySolver`: the solver never receives an ERC-20 approval from the user — token movement goes through the vault relayer's allowances, and the settlement contract verifies the signature and enforces the limit price and quantity. Winning is a Fair Combinatorial Auction (CIP-67): the protocol first computes the best *non-batched* bid per directed token pair, filters out any batched bid that scores worse than that reference on any pair it touches, then selects the surviving set of bids subject to the constraint that all orders on the same directed pair end up in the same winning bid. Reward is second-price. Uniform Directional Clearing Prices (UDCP) is enforced per solution — with one documented exception, orders carrying hooks, where the extra gas cost must be accounted for. Solvers post a bond to be allowlisted, because they have transient control of user funds and could otherwise steal them.",
+  "invariants": [
+    "Every order in a settlement must satisfy its own limit price; the settlement contract checks the signature and the constraint, never the solver's good intentions.",
+    "All orders for the same directed token pair within one settlement must receive the same clearing price (UDCP), modulo the documented hooks exception.",
+    "A batched solution must not score worse on any directed pair than the best non-batched reference bid — otherwise it is filtered out.",
+    "Each order's executed amount must never exceed what the solver bid and won, enforced against the auction result, not merely reported.",
+    "Pre-hooks must execute before user funds are pulled in; post-hooks after proceeds are pushed out.",
+    "Settlement must not revert due to a solver's non-payment — non-repaying solvers are denylisted or slashed, not silently absorbed by the protocol.",
+    "Only allowlisted (bonded) solvers may call `settle()`."
+  ],
+  "participants": [
+    {"role": "User (order signer)", "responsibility": "Signs a limit order (sell/buy amount, limit price, validTo) and grants the vault relayer an ERC-20 allowance; pays no gas, and pays nothing on a failed auction."},
+    {"role": "Solver", "responsibility": "Constructs valid settlement solutions, sources liquidity (own inventory, AMMs, CEX), and competes on price. Bonded and allowlisted."},
+    {"role": "Settlement contract (GPv2Settlement)", "responsibility": "Permissionless-to-verify but allowlisted-to-call; verifies signatures, enforces limit prices, releases user funds, collects protocol fees into internal buffers."},
+    {"role": "Vault relayer", "responsibility": "Holds the user's ERC-20 approvals and performs the actual transfers, so the user never approves the solver directly."},
+    {"role": "Orderbook / batch builder (autopilot)", "responsibility": "Collects signed orders off-chain, builds batches, closes them, and broadcasts the batch instance to solvers."}
+  ],
+  "use_cases": [
+    "Fair DEX execution where MEV extraction is the dominant cost — CoW trades batch-by-batch rather than row-by-row.",
+    "Limit orders with price improvement: the clearing price can be better than the limit the user signed.",
+    "Large or illiquid trades that no single AMM can fill at a good price, resolved by a solver with CEX access and inventory.",
+    "Protocol-integrated swaps where a hook (pre/post) wraps the execution — e.g. executing a DAO action with the swap."
+  ],
+  "benefits": [
+    "Uniform clearing prices make transaction order irrelevant within a batch, structurally undermining sandwich and frontrunning extraction.",
+    "Solvers compete across AMMs, CEXs and private inventory, so the effective price can beat any single venue's quote.",
+    "The user signs a limit price, not a route — no slippage parameter to get wrong, no failed on-chain transaction, and no gas cost on a failed swap.",
+    "Feasibility is independent of on-chain liquidity depth: a solver can source liquidity off-chain and settle on-chain only the net.",
+    "Partial fillability is expressible on the order itself (`partiallyFillable`), unlike a typical on-chain AMM path.",
+    "Protocol fees are taken per-trade inside the settlement, not baked into the execution price."
+  ],
+  "tradeoffs": [
+    "Latency: orders must wait for the batch to close. The user accepts settlement delay in exchange for the fair price.",
+    "Solver centralisation is a liveness risk — the protocol only works as well as its bonded, allowlisted solver set, and a small solver set weakens the competition the design depends on.",
+    "The batch is only as good as its composition; a batch with one order degenerates into a single-user RFQ with no competition.",
+    "On-chain gas cost per trade is higher than a plain AMM swap because settlement carries order verification, fee accounting and interaction dispatch.",
+    "The solver temporarily controls user funds during settlement — the bond and allowlist are the mitigation, which means trust is not eliminated, only priced.",
+    "Hooks and integrations add their own failure modes: a batched settlement where one order's hook reverts can cause partial fills and requires careful dispatcher design."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 7,
+    "scalability": 6,
+    "decentralization": 6,
+    "composability": 8,
+    "liquidity": 8,
+    "simplicity": 4,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Solver griefing / front-running the auction: a solver seeing a batch early could pre-position external liquidity. Mitigated by the uniform price and the fair combinatorial auction, but a solver with a large external position can still shape which orders clear.",
+    "Unfair batched bids (CIP-11): a solver batching orders across pairs to shift surplus between them, draining one order to enrich another in the same batch. Mitigated by local token conservation checks and the reference-outcome filter.",
+    "Excessive surplus shift / illegal surplus: because batching lets surplus move between orders sharing a token, a solver can skim. The protocol monitors settlements off-chain and penalises non-trivial shifts.",
+    "Hook-based reentrancy or mis-ordering: if a post-hook runs before proceeds are pushed, or a pre-hook runs after funds are pulled, the user's position is exposed. The rules (pre-hook before pull-in, post-hook after push-out) are the specific defence.",
+    "Settlement failure by a malicious solver: a solver who submits a valid-looking settlement that reverts mid-batch (e.g. via a token hook) wastes the block and the batch, with no on-chain recourse for the user.",
+    "Denylisting abuse: the circuit-breaker denylists solvers whose settlements are invalid; a false positive removes liquidity from the auction."
+  ],
+  "mitigations": [
+    "Enforce uniform directional clearing prices (UDCP) per solution so no order in a batch gets a worse price from being batched.",
+    "Filter batched bids against the best non-batched reference outcome per directed pair (the Fair Combinatorial Auction, CIP-67).",
+    "Bond and allowlist solvers; the bond prices the temporary custody of user funds during settlement.",
+    "Verify each order's EIP-712 signature and enforce its limit price and executed amount on-chain in `settle()` — the solver's bid is never trusted for the constraint.",
+    "Use `nonReentrant` on `settle()` and enforce pre-hook / pull-in / push-out / post-hook ordering explicitly.",
+    "Monitor every settlement off-chain against baseline liquidity (EBBO) and penalise or denylist solvers that provision unfair solutions.",
+    "Support partially fillable orders so a solver that cannot fill in full can still fill what it can."
+  ],
+  "audit_checklist": [
+    "Does `settle()` verify every order's signature, limit price, and executed amount against the auction's winning solution?",
+    "Is `settle()` both `nonReentrant` and restricted to allowlisted (bonded) solvers?",
+    "Is UDCP enforced across all orders for the same directed pair, and is the hooks exception narrowly scoped?",
+    "Are pre-hooks executed before user funds are pulled and post-hooks after proceeds are pushed out?",
+    "Does a partially-filled order correctly settle (only the filled portion transfers)?",
+    "What is the concrete liveness assumption — how many active, bonded solvers must be online for the protocol to clear batches competitively?",
+    "Is protocol fee taken per trade into internal buffers and withdrawn separately, so a failed settlement cannot strand or overdraw funds?",
+    "If the auction selection logic is on-chain, is the combinatorial optimisation bounded (iteration/complexity) so a batch cannot DoS execution?"
+  ],
+  "related_patterns": ["uniswapx-pattern", "intent-solver-pattern", "constant-product-amm", "flash-loan", "over-collateralized-lending"],
+  "design_principles": [
+    "Let users specify a price (limit order), not a route — the route is the solver's problem, not the user's.",
+    "Make block-internal ordering irrelevant (uniform clearing prices) so MEV has no surface to attack.",
+    "Competition among bonded solvers, not a single algorithm, is the price-discovery mechanism.",
+    "Authorise funds to a relayer contract, never to individual solvers, so no solver needs a direct user allowance.",
+    "Partial fills are a first-class order property, not an edge case."
+  ],
+  "best_practices": [
+    "Design the order struct and its EIP-712 digest to be the single source of truth; the settlement contract should only verify a signature against a limit, not re-derive intent.",
+    "Batch by (directed) token pair so UDCP is well-defined and the combinatorial auction stays tractable.",
+    "Bond solvers and denylist on invalid settlement; liveness depends on an active solver set.",
+    "Off-chain monitor every settlement against baseline liquidity and flag suspicious ones (EBBO/cip-11).",
+    "For integrators, route through the CoW API for best execution but understand that settlement is asynchronous and batch-delayed."
+  ],
+  "ecosystem": [
+    "CoW Protocol (Gnosis Protocol, GPv2 settlement + vault relayer) as the canonical implementation",
+    "Gnosis Chain as the original home; deployed on Ethereum mainnet, L2s (Arbitrum, Base, Linea, Ink) and other networks (Polygon, Avalanche, BNB Chain, Plasma)",
+    "CIP-67 Fair Combinatorial Auction and CIP-11 uniform-price / surplus-shift rules as the auction's governance layer",
+    "Batch-auction and solver competition inspired by the mechanism (batch) auctions common in traditional finance"
+  ],
+  "references": [
+    "CoW Protocol Documentation, Fair Combinatorial Batch Auction (UDCP, batched-bid filtering, winner selection), 2024 — https://docs.cow.fi/cow-protocol/concepts/introduction/fair-combinatorial-auction",
+    "CoW Protocol Documentation, GPv2Settlement (settle(), order Data struct, vault relayer, nonReentrant onlySolver), 2024 — https://docs.cow.fi/cow-protocol/reference/contracts/core/settlement",
+    "CoW Protocol Documentation, Solver Competition Rules (limit price, UDCP, valid settlement, CIP-11/EBBO, denylisting), 2024 — https://docs.cow.fi/cow-protocol/reference/core/auctions/competition-rules",
+    "CoW Protocol Documentation, What is solving? (solution definition, incentive compatibility, scoring), 2024 — https://docs.cow.fi/cow-protocol/reference/core/auctions/the-problem",
+    "CoW Protocol Documentation, Solvers (bonded solvers, batch competition, COW rewards), 2024 — https://docs.cow.fi/cow-protocol/concepts/introduction/solvers"
+  ],
+  "version": "1.0.0"
+}

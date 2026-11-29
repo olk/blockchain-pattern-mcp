@@ -1,0 +1,140 @@
+{
+  "name": "onchain-ai-inference",
+  "aliases": ["verifiable-inference", "zkml", "tee-attested-inference", "onchain-model-call", "inference-precompile"],
+  "category": "oracle",
+  "layer": "oracle",
+  "context": "A smart contract that needs a model's output — to price a prediction market, gate a carbon credit, score a transaction, or drive an autonomous agent's next action — otherwise has to trust an off-chain service. This pattern puts the inference call itself behind a chain-native interface: the model runs off-chain but its output is bound to a commitment (a ZK proof, a TEE attestation, or a cryptoeconomic bond) that the contract verifies before acting. Three dominant mechanisms, selectable per call. ZKML produces a succinct proof that a committed model, on committed inputs, produced a given output, so the contract learns the answer and nothing else. TEE inference executes inside a trusted execution environment whose attestation the chain or a registry verifies. Vanilla mode provides no cryptographic guarantee and is useful only for simulation. The emerging common shape is a precompile address that any contract can call, exposing `runModelInference(request) -> output` or an LLM-specific envelope, with the model referenced by a content identifier rather than an address.",
+  "mechanism": "Registry + verifier, separated so verifiers can be upgraded independently of the model registry. The registry publishes a `modelId` bound to a `ModelCommitment` — hashes of the model's weights, its architecture, the proving circuit or AIR, and the verifying key — plus a `proofSystemId` identifying the proving system (Groth16, Plonk, STARK). The verifier exposes `verifyInference(modelId, inputCommitment, output, proof)`: it fetches the commitment, dispatches to the declared proof system, and reverts on any mismatch. Inputs are bound by domain-separated, nonceable commitments for replay protection; outputs are ABI-encoded bytes whose schema is application-defined and may itself be committed. The pattern extends to an optional persistent record: `verifyAndStoreInference` returns `inferenceId = keccak256(modelId, inputCommitment, output)` so inferences become auditable and deterministically settleable. LLM inference follows the same envelope shape with a message array, a pinned model string (e.g. `zai-org/GLM-4.7-FP8`), sampling parameters, and a conversation history that defaults to empty. A real production consumer of this shape is Prophet, which runs a resolver oracle on a decentralised GPU network, requires structured JSON output with a confidence field, refuses to post a verdict below a confidence threshold, writes the full chain-of-thought to off-chain storage, and puts only the verdict plus the content hash on-chain — so anyone can independently audit the reasoning behind a settlement.",
+  "invariants": [
+    "The contract MUST revert on every verification failure path (invalid proof, model mismatch, input-commitment mismatch, unsupported proof system, deprecated model) — success must mean validity.",
+    "The model commitment must be fetched from the registry at verification time, never trusted from calldata, or the binding to weights/circuit/verifying key is meaningless.",
+    "Input commitments MUST be domain-separated and SHOULD embed a nonce or salt wherever replay is a concern.",
+    "Output bytes are opaque; consumers MUST agree on the schema, and MUST validate it rather than parsing untrusted bytes blindly.",
+    "Only the owner may update or deprecate a model commitment, and a deprecated model must cause verification to revert.",
+    "A TEE mode's guarantee is only as strong as the attestation's binding to the exact code and data executed — an attestation for the wrong model is not a guarantee at all.",
+    "A caller must always check the error flag before decoding the payload: the chain considers a precompile call successful whenever the executor returned an ABI-encoded response, even when that response carries an error."
+  ],
+  "participants": [
+    {"role": "Model registry", "responsibility": "Publishes immutable model commitments and returns a `modelId`; separate from verifiers so either side can evolve."},
+    {"role": "Verifier", "responsibility": "Checks a proof against the registry's commitment and reverts on any mismatch; keeps no state beyond emitting events."},
+    {"role": "Prover / executor", "responsibility": "Runs the model off-chain and produces either a ZK proof, a TEE attestation, or — in vanilla mode — an unverified answer."},
+    {"role": "Calling contract", "responsibility": "Submits the input commitment and consumes the output; must handle the error envelope before decoding."},
+    {"role": "Model owner", "responsibility": "May update or deprecate commitments, and is the party whose key trust is baked into the model identity."},
+    {"role": "Auditor / challenger", "responsibility": "Re-runs the inference or verifies the proof against the committed model to detect a fraudulent settlement."}
+  ],
+  "use_cases": [
+    "AI prediction markets that must resolve a subjective event on-chain without trusting a single resolver (e.g. Prophet on 0G Compute)",
+    "Verifiable environmental and carbon credit attestation, where an on-chain claim requires proof that the model actually scored the sensor data",
+    "DeFi risk scoring and price feeds that a contract can consume directly without an intermediary oracle",
+    "On-chain autonomous agents whose next action depends on an LLM output, settled in the same transaction that requested it",
+    "Content moderation and policy enforcement where the classification output must be auditable and appealable",
+    "Simulation of model-driven logic before trust is extended, using an explicit vanilla/simulation flag on the result"
+  ],
+  "avoid_when": [
+    "Proof generation cost dominates — ZKML proving is orders of magnitude more expensive than inference itself and can dwarf the value of the decision",
+    "The contract only needs a coarse decision and a standard oracle with an economic bond is sufficient",
+    "The model is nondeterministic in a way that cannot be committed (sampling, live data, external calls), because the input commitment cannot bind what was actually used",
+    "Latency requirements rule out proving — ZKML verification on-chain can be expensive enough to require aggregation or off-chain verification with an on-chain succinct attestation",
+    "The consumer only needs the answer and nobody will ever audit the binding, in which case TEE or vanilla is the right cost point"
+  ],
+  "anti_patterns": [
+    "Trusting the model identifier from calldata instead of resolving the commitment from the registry at verification time",
+    "Publishing the model's output on-chain without any proof or attestation, which is a plain oracle wearing an ML costume",
+    "Assuming structured output is enforced — an executor passing a `json_schema` through does not locally re-validate the model's output, so `has_error == false` can still contain unparseable text",
+    "Decoding `completion_data` before checking `has_error` — a contract that assumes well-formed JSON reverts on the first upstream failure and may otherwise act on garbage",
+    "Committing only the weights and not the circuit/AIR or the verifying key, so the proof proves a different computation than the one the model performs",
+    "Using one precompile async call per transaction as if two could be batched — implementations commonly allow only one short-running async precompile call per transaction",
+    "Freezing a reasoning model's output length below its practical floor, which yields empty replies rather than an error"
+  ],
+  "known_attacks": [
+    "Model drift — the registry's commitment is updated after votes, prices, or claims were computed against the old commitment, retroactively changing what 'the model' means",
+    "Replay of a valid inference — the same (modelId, inputCommitment, output) triple is resubmitted, which matters for non-deterministic models or single-use inferences unless a nonce/salt is embedded",
+    "Adversarial inputs — crafted prompts or features that drive the model to an attacker-favourable output while still satisfying the proof",
+    "Attestation mismatch — a TEE executor returns a valid-looking attestation for a different model, code version, or input than the one the contract assumes",
+    "Output schema ambiguity — the consumer decodes attacker-influenced bytes without validating the schema, treating malformed output as a legitimate value",
+    "Denial of service via verification cost — if verification happens on-chain, a caller can force expensive proof verification or submit malformed proofs that consume the block gas budget",
+    "Oracle capture — the single resolver/oracle entity is bought off, which is exactly the risk ZKML exists to remove but which returns if the implementation falls back to vanilla mode"
+  ],
+  "mitigations": [
+    "Pin the exact `modelId` plus commitment hashes in consuming contracts and check the deprecation flag before acting on a result",
+    "Embed a nonce or salt in the input commitment and reject duplicate `inferenceId`s for single-use inferences",
+    "Validate the output schema on the consumer side with a minimum-viable-shape check, and treat malformed output as 'retry or abort' rather than reverting blindly",
+    "Aggregate proofs and verify off-chain, committing a succinct on-chain attestation, when verification cost would otherwise block inclusion",
+    "Require the TEE attestation to bind the executor, the code hash, and the input hash, and verify all three on-chain",
+    "Refuse to settle below a confidence threshold and escalate rather than publishing a low-confidence verdict — the concrete rule used by a production prediction-market resolver",
+    "Publish the full reasoning off-chain under a content hash recorded on-chain, so the on-chain verdict is permanently linkable to auditable evidence"
+  ],
+  "audit_checklist": [
+    "Is the model commitment fetched from the registry at verification time rather than supplied by the caller?",
+    "Does the commitment include weights, architecture, circuit/AIR, AND the verifying key?",
+    "Is the input commitment domain-separated, and does it carry a nonce where replay matters?",
+    "Does `verifyInference` revert on every failure path — invalid proof, model mismatch, commitment mismatch, unsupported proof system, deprecated model?",
+    "Does the caller check the error flag before decoding the payload, and does it handle malformed-but-error-free output?",
+    "Is the TEE attestation bound to the specific executor, code hash and input hash?",
+    "Can the model owner change or deprecate a commitment without any on-chain delay, and what consumes the old commitment?",
+    "Is verification cost bounded, and is there an aggregation path so a malicious caller cannot exhaust the block gas budget?",
+    "Are duplicate `inferenceId`s rejected where the inference must be single-use?",
+    "Is the output schema validated by the consumer rather than assumed from the model's structured-output request?"
+  ],
+  "related_patterns": ["oracle-pattern", "storage-packing", "calldata-over-memory", "ipfs-storage"],
+  "design_principles": [
+    "Bind the model, not just the answer — a proof about an uncommitted model proves nothing about the model anyone cares about",
+    "Separate registry from verifier so the model catalogue and the proof systems evolve independently",
+    "Fail closed — verification reverts rather than returning a boolean, so a caller cannot forget to check",
+    "Keep verification and execution separable — one contract verifies, another consumes, and both can be replaced",
+    "Publish the evidence, commit the verdict — store the full reasoning off-chain under a hash that goes on-chain"
+  ],
+  "best_practices": [
+    "Register the model with a commitment covering weights, architecture, circuit/AIR and verifying key, and publish it before any inference is accepted",
+    "Pin model ids in consumer contracts and check `deprecated` before acting",
+    "Always decode the error flag first, then validate the output shape, and treat malformed output as retry-or-abort",
+    "Set and enforce a confidence threshold for oracle-style settlements; refuse low-confidence verdicts rather than publishing them",
+    "Store full reasoning off-chain with its root hash on-chain so any settlement is independently auditable",
+    "Prefer off-chain verification plus a succinct on-chain attestation when on-chain proving is too costly for the decision's value"
+  ],
+  "ecosystem": [
+    "ERC-7992: Verifiable ML Model Inference (ZKML) — model registry, ModelCommitment, IERCZKMLVerifier interface — https://eips.ethereum.org/EIPS/eip-7992",
+    "OpenGradient SolidML / `OGInference` precompile — runModelInference with VANILLA / ZKML / TEE modes, ONNX model CID, tensor containers — https://docs.opengradient.ai/developers/solid_ml/inference",
+    "Ritual Chain LLM precompile (0x0802) — TEE-verified executor, pinned model id, async completion envelope with `has_error` / `completion_data` — https://github.com/erhnysr/hermes-ritual-bridge",
+    "Prophet prediction-market resolution — AI resolver oracle with confidence threshold and off-chain reasoning hash — https://prophet.mintlify.app/docs/concepts/resolution",
+    "gufett0/xAI — Cognitive Oracles prototype: SNARK-verified ML inference and explanations gating on-chain rewards — https://github.com/gufett0/xAI-oracle",
+    "Arweave AO — decentralised compute where messages and results are permanently addressable, a natural substrate for inference calls"
+  ],
+  "benefits": [
+    "A contract can consume a model output directly, removing the intermediary service whose only guarantee is its own reputation",
+    "ZKML proves the output without revealing the private inputs, so confidential inference is possible on a public chain",
+    "TEE mode offers attestation-level trust at a fraction of ZKML's proving cost, so the right security point can be chosen per call",
+    "A shared registry and verifier interface makes proofs composable — any consumer can verify any registered model's inference without bespoke integration",
+    "The model is content-addressed, so a consumer can assert exactly which weights and circuit produced the result it acted on",
+    "Persistable inference records make settlements deterministic and auditable rather than opaque",
+    "Explicit `is_simulation_result` / vanilla flags let applications test the same code path before extending trust"
+  ],
+  "quality_attributes": {
+    "security": 9,
+    "cost_efficiency": 3,
+    "scalability": 4,
+    "decentralization": 6,
+    "composability": 8,
+    "liquidity": 3,
+    "simplicity": 3,
+    "privacy": 8
+  },
+  "tradeoffs": [
+    "Proving cost dominates inference cost by orders of magnitude, which frequently exceeds the economic value of the decision being verified",
+    "On-chain verification can be expensive enough to require aggregation and off-chain verification with a succinct on-chain attestation, adding a layer of trust",
+    "The guarantee is only as strong as the commitment: an under-specified registry entry (weights without circuit, or without verifying key) produces a proof of the wrong computation",
+    "Nondeterministic models cannot be input-committed in the usual way, which is the hardest unsolved case for this pattern",
+    "Adversarial inputs remain possible — a committed model can still be steered to an attacker-favourable output, and proof says nothing about whether the answer is correct",
+    "TEE mode reintroduces a trusted party, just a better-audited one, and its security depends entirely on the attestation binding code, executor and input",
+    "Model updates create drift across historical settlements unless commitment versions are pinned per consumer",
+    "Structured output is best-effort: an executor passes the schema through but does not re-validate the model's reply, so consumers must handle schema-violating output"
+  ],
+  "references": [
+    "ERC-7992: Verifiable ML Model Inference (ZKML) — ModelCommitment, IERCZKMLVerifier, replay and deprecation semantics — https://eips.ethereum.org/EIPS/eip-7992",
+    "OpenGradient, SolidML Onchain Inference — OGInference precompile, ModelInferenceMode (VANILLA/ZKML/TEE), model CID and tensor containers — https://docs.opengradient.ai/developers/solid_ml/inference",
+    "Ritual Chain LLM precompile integration (0x0802) — TEE executor, `has_error`/`completion_data` envelope, pinned model, one async call per transaction — https://github.com/erhnysr/hermes-ritual-bridge",
+    "Prophet, Resolution concept — AI oracle agent, 70% confidence floor, reasoning stored off-chain with its root hash posted on-chain — https://prophet.mintlify.app/docs/concepts/resolution",
+    "gufett0/xAI — prototype for 'Cognitive Oracles: On-chain explainable machine learning', Halo2 verifier gating a carbon-credit contract — https://github.com/gufett0/xAI-oracle"
+  ],
+  "version": "1.0.0"
+}

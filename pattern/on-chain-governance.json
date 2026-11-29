@@ -1,0 +1,110 @@
+{
+  "name": "on-chain-governance",
+  "aliases": ["dao-governor", "governor-bravo", "proposal-lifecycle", "timelock-governance", "vote-onchain"],
+  "category": "governance",
+  "layer": "governance",
+  "context": "A protocol's parameters are not immutable: interest rates, collateral factors, fees, the contract itself. Making them admin-only means the admin is a single key with no delay and no record of what was decided; making them immutable means the protocol cannot respond to an exploit. On-chain governance replaces the admin with a state machine: anyone meeting a proposal threshold can submit a set of arbitrary `to/value/signature/calldata` calls, token holders vote with their weight, and if the proposal carries a majority and clears a quorum it is queued in a timelock and only then executable. The timelock is the security property: it turns 'voters changed their minds' into 'users have had N days to exit', which is what makes a governance-controlled protocol safe to hold funds in.",
+  "mechanism": "Compound's Governor Bravo is the reference lifecycle and its eight-state machine became the de facto standard. A proposal enters `Pending` until its `startBlock`, then `Active` until `endBlock`, during which weight is read from the vote-start snapshot (`getPriorVotes(voter, startBlock)`, so late token transfers cannot swing a vote; the propose-time threshold check uses `getPriorVotes(proposer, block.number - 1)`). When voting ends it becomes `Defeated` if `forVotes <= againstVotes` or `forVotes < quorumVotes`, otherwise `Succeeded`. `queue(proposalId)` then computes `eta = block.timestamp + timelock.delay()` and calls `timelock.queueTransaction(...)` for every action, moving the proposal to `Queued`. Once `eta` passes, anyone can call `execute(proposalId)`, which invokes `timelock.executeTransaction` per action, sets `executed` and emits `ProposalExecuted`. If `block.timestamp >= eta + GRACE_PERIOD` the proposal becomes `Expired` and is no longer executable. The proposer may `cancel` their own proposal before execution; anyone else may cancel it only if the proposer's weight has dropped below the proposal threshold (for a whitelisted proposer, only the whitelist guardian may do so). Voting weight comes from an ERC-20 with delegation and checkpointed balances, so a holder's vote reflects their balance at a past block. OpenZeppelin's modular `Governor` decomposes the same machine — its `ProposalState` keeps Compound's eight states — into voting-source, counting-module, quorum, timelock and settings extensions, plus extensions such as a `proposal guardian` that can cancel at any stage.",
+  "invariants": [
+    "A proposal's actions are fully specified at creation — `targets`, `values`, `signatures`, `calldatas` — and never change afterwards, so voters know precisely what they are approving.",
+    "Voting weight is snapshotted at a past block — Governor Bravo reads `getPriorVotes(voter, startBlock)` for votes and `getPriorVotes(proposer, block.number - 1)` for the propose threshold — so buying tokens during the vote cannot change its outcome.",
+    "A proposal must have `forVotes > againstVotes` and clear quorum to succeed; whether abstentions count toward quorum depends on the counting module — Compound Bravo checks `forVotes >= quorumVotes` (abstains ignored), while OpenZeppelin's GovernorCountingSimple uses `quorum=for,abstain` — so the quorum rule must be read from the deployed module, never assumed.",
+    "Execution is impossible until `eta` has passed, and impossible after `eta + GRACE_PERIOD`.",
+    "Every action of a proposal is queued and executed atomically as one batch by the timelock; a partially applied multi-call proposal must revert entirely.",
+    "Only the timelock holds the protocol's administrative privileges — the Governor proposes, the Timelock disposes."
+  ],
+  "participants": [
+    {"role": "Proposer", "responsibility": "Submits a proposal with its full action set; must meet the proposal threshold at the snapshot block."},
+    {"role": "Voter / delegate", "responsibility": "Casts weight (For/Against/Abstain) during the voting period; Compound's model also allows self-delegating on-chain."},
+    {"role": "Governor", "responsibility": "Owns the proposal state machine, aggregates votes, and calls queue/cancel/execute."},
+    {"role": "Timelock", "responsibility": "Holds admin rights, enforces `delay()` and `GRACE_PERIOD`, and executes queued transactions."},
+    {"role": "Protocol contracts", "responsibility": "Accept admin calls only from the Timelock, never from an EOA."},
+    {"role": "Delegation", "responsibility": "ERC-20 delegates and checkpoints that convert balances into vote weight."}
+  ],
+  "use_cases": [
+    "Parameter changes in lending protocols (rates, collateral factors, caps)",
+    "Protocol upgrades via a timelocked proxy-admin change",
+    "Treasury spending and grant allocation",
+    "Fee switches and protocol revenue distribution",
+    "Emergency response: a guardian can cancel or execute under a shorter path than full governance"
+  ],
+  "benefits": [
+    "No single key controls the protocol; every change is a recorded, publicly auditable decision.",
+    "The timelock converts governance risk into exit liquidity: holders have a defined window to withdraw before a change lands.",
+    "Snapshot voting makes outcomes independent of how tokens are acquired during the vote.",
+    "Proposals carry arbitrary calldata, so one mechanism covers parameter tweaks, treasury transfers and upgrades.",
+    "The state machine is inspectable on-chain — anyone can ask what state a proposal is in and why."
+  ],
+  "tradeoffs": [
+    "Participation is low: most holders never vote, so a small minority of active voters effectively decides, and turnout is the real measure of legitimacy.",
+    "Vote buying and delegation concentration make the 'one token one vote' premise weak in practice.",
+    "Slow by design — Compound's minimum is roughly a week (2-day review, 3-day vote, 2-day delay), which is useless during an exploit.",
+    "Emergency paths are the actual attack surface: guardians, proposals with fewer approvals, or a pauser can act without the full process.",
+    "Proposal spam and low-quality proposals from small holders consume voter attention even when the threshold is low.",
+    "The timelock must own admin rights for the guarantee to mean anything; any owner-only setter anywhere bypasses the entire process."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 5,
+    "scalability": 5,
+    "decentralization": 9,
+    "composability": 8,
+    "liquidity": 5,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Flash-loan governance capture: borrowing a large token balance, delegating, voting and repaying within the same block — defeated only if the voting token's balance snapshot predates the vote's start block.",
+    "Bribery attack: buying votes cheaply on a prediction market that settles on the proposal outcome, profitable when the proposal's value exceeds the bribe.",
+    "Proposal-spam griefing: flooding proposals to dilute attention and exhaust voter bandwidth, sometimes with self-cancelling proposals.",
+    "Emergency-path capture: compromising the guardian, pauser or the low-threshold emergency multisig, which is the path that bypasses the timelock.",
+    "Timelock admin capture: if any contract retains an owner-only setter alongside timelock-only access, governance's guarantee is void.",
+    "Cross-chain governance replay: if a chain-specific timelock or governor does not bind its domain to the chain, governance actions may be replayable across deployments."
+  ],
+  "mitigations": [
+    "Snapshot voting weight at a block that predates the voting window (Governor Bravo reads `getPriorVotes(voter, startBlock)` while votes are only castable after `startBlock`), so flash-borrowed tokens cannot vote.",
+    "Require the quorum as a fraction of total supply and prevent flash-loan-driven quorum from being counted on borrowed weight.",
+    "Put every administrative setter behind `onlyTimelock` (or an AccessManager the timelock controls) and audit that no owner-only path remains.",
+    "Design an explicit, narrow emergency path (guardian + short timelock) with its own limits, rather than leaving one undefined.",
+    "Require proposal deposits or a threshold that scales with the value at stake, to make spam economically unattractive.",
+    "Use a timelock delay long enough for users to exit on every chain where the protocol is deployed, and publish it."
+  ],
+  "audit_checklist": [
+    "Is voting weight snapshotted at a block strictly before the vote opens?",
+    "Is quorum expressed as a fraction of total supply, and can borrowed weight satisfy it?",
+    "Do all protocol admin functions accept calls only from the timelock?",
+    "Can any parameter be changed by an owner without a governance proposal?",
+    "Is the full action set fixed at proposal creation and executed atomically by the timelock?",
+    "Is there an emergency path, who controls it, and is it time-bounded and independently timelocked?",
+    "Is `cancel` available before execution, and can a proposal expire without ever executing?",
+    "Is the timelock delay long enough relative to withdrawal mechanics for every supported chain?"
+  ],
+  "related_patterns": ["multisig", "timelock", "nonce-management", "eip712-typed-data", "erc20-votes", "snapshot-governance"],
+  "design_principles": [
+    "The timelock is the security property: decisions are reversible only before eta, never after.",
+    "Snapshot weight in the past so the present cannot rewrite the past.",
+    "Proposals carry explicit calldata, so what is voted on is exactly what executes.",
+    "Separate proposing from disposing: the Governor decides, the Timelock acts, and neither holds both powers."
+  ],
+  "best_practices": [
+    "Use OpenZeppelin's modular `Governor` with explicit votes, counting, quorum and timelock modules rather than forking Governor Bravo.",
+    "Add `GovernorPreventLateQuorum` so a large voter cannot end a vote the moment quorum is reached.",
+    "Keep the timelock as the sole admin of every protocol contract, including the proxy admin.",
+    "Publish a proposal template so submitters cannot accidentally omit values or send ETH by mistake.",
+    "Provide a notification service and a delegate UI — governance's real failure mode is that people never learn a vote is open."
+  ],
+  "ecosystem": [
+    "Compound Governor Bravo / GovernorAlpha with the eight-state ProposalState machine and `getPriorVotes` snapshotting",
+    "Compound Timelock (delay, GRACE_PERIOD, queueTransaction / executeTransaction / cancelTransaction)",
+    "OpenZeppelin Governor modular framework: GovernorVotes, GovernorCountingSimple/Fractional/Overridable, GovernorVotesQuorumFraction, GovernorTimelockControl",
+    "ERC-20Votes (ERC-6372 clock, checkpoints) as the voting-power source",
+    "Governor extensions: GovernorPreventLateQuorum, GovernorProposalGuardian, GovernorSuperQuorum, GovernorNoncesKeyed"
+  ],
+  "references": [
+    "Compound, Compound v2 Governance docs (Governor Bravo, proposal lifecycle, Timelock, 2+3+2 day timeline), 2022 — https://docs.compound.xyz/v2/governance/",
+    "Compound Finance, contracts/Governance/GovernorBravoDelegate.sol (propose / queue / execute / cancel / state), 2020 — https://github.com/compound-finance/compound-protocol/blob/master/contracts/Governance/GovernorBravoDelegate.sol",
+    "Compound Finance, contracts/Governance/GovernorBravoInterfaces.sol (ProposalState enum, events, TimelockInterface), 2020 — https://github.com/compound-finance/compound-protocol/blob/master/contracts/Governance/GovernorBravoInterfaces.sol",
+    "OpenZeppelin, Governance API Reference (Governor modules and extensions), 2025 — https://docs.openzeppelin.com/contracts/5.x/api/governance"
+  ],
+  "version": "1.0.0"
+}

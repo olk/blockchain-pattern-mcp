@@ -1,0 +1,97 @@
+{
+  "name": "create2-deterministic",
+  "aliases": ["skinny-create2", "counterfactual-address", "deterministic-deployment"],
+  "category": "developer-tooling",
+  "layer": "execution",
+  "context": "Many protocols need an address they can reference before any contract exists there: a state channel's counterfactual participant, a vault per user addressed as `keccak(user)`, a token with the same address on every chain, or a pre-funded contract that should only accept calls from a specific deployer. CREATE cannot do this because the address depends on `keccak256(rlp([sender, nonce]))` — the sender's identity and its transaction count, neither of which is knowable or controllable in advance. EIP-1014's CREATE2 opcode replaces the nonce with a caller-chosen 32-byte salt and hashes the init code instead: `address = keccak256(0xff ++ deployer ++ salt ++ keccak256(init_code))[12:]`. The same deployer, the same salt and the same init code always yield the same address on every chain.",
+  "mechanism": "CREATE2 behaves exactly like CREATE except that the destination address is derived from a fixed 85-byte preimage: one byte 0xff, the 20-byte deployer address, a 32-byte salt, and keccak256 of the init code. Because the salt is not the deployer's nonce, the deployer can be a plain contract (a factory), which is what makes the pattern composable — anyone can compute and verify an address off-chain, and a third party can deploy the contract on the deployer's behalf, because the address depends only on the factory, not on who calls it. Gas is CREATE's gas plus `GSHA3WORD * ceil(len(init_code)/32)`, charged before the address is evaluated, which is what stops an attacker from forcing repeated hashing of large init code. Collisions are governed by EIP-684: a create fails if the destination already has non-zero nonce or non-empty code — and because EIP-161 sets a created account's nonce to 1 immediately, a contract cannot be destroyed and recreated at the same address in one transaction.",
+  "invariants": [
+    "For a given (deployer, salt, init code) triple the address is fixed and independently computable by anyone.",
+    "Address uniqueness is enforced by EIP-684: creation to an address with non-zero nonce or non-empty code always reverts, even if the init code would be valid.",
+    "Every contract created by CREATE or CREATE2 has nonce ≥ 1 from creation (EIP-161), so `SELFDESTRUCT` inside a transaction cannot free the address for redeployment (post-EIP-6780 the code also survives).",
+    "The 0xff prefix makes CREATE2 addresses structurally disjoint from CREATE addresses (0xff cannot begin a valid RLP of realistic length).",
+    "Deployment at the predicted address must not read `ORIGIN`, `NUMBER` or other attacker-influenceable environment values in its constructor, or the deployment can be frontrun with attacker-chosen parameters."
+  ],
+  "participants": [
+    {"role": "Deployer / factory contract", "responsibility": "Executes the CREATE2 opcode; its address is part of the preimage, so the same factory must be used everywhere for address parity."},
+    {"role": "Caller", "responsibility": "Supplies salt and init code; may be anyone, including a third party deploying on the intended address's behalf."},
+    {"role": "Off-chain compute provider", "responsibility": "Derives the address before deployment so clients, front-ends and other contracts can reference a not-yet-deployed address."},
+    {"role": "Bootstrap deployer of the factory", "responsibility": "Gets the factory itself to the same address on every chain — the hard part, addressed by EIP-7997 and ERC-7955."}
+  ],
+  "use_cases": [
+    "Counterfactual state-channel participants and Uniswap-style deterministic pool addresses",
+    "Permit2 / shared singleton deployments where every chain must expose the same address",
+    "Pre-funding a contract that only the intended deployer can instantiate",
+    "Salt namespacing per user so two users using the same raw salt never collide"
+  ],
+  "benefits": [
+    "Addresses become computable off-chain, enabling counterfactual interactions, pre-funding, and 'send to the address it will have' workflows.",
+    "Identical (deployer, salt, init code) yields identical addresses across every EVM chain, which collapses a per-chain address registry into one value.",
+    "The salt is caller-chosen and independent of nonce, so anyone can trigger a deployment without needing the deployer's key or transaction sequence.",
+    "No dependence on transaction ordering means deployment is not raceable by a third party bumping the deployer's nonce."
+  ],
+  "tradeoffs": [
+    "Constructor arguments are part of the init code, so any change to a constructor argument changes the address — this is the dominant footgun of the pattern.",
+    "Extra hashing cost scales with init code length, making very large deployments proportionally more expensive than CREATE.",
+    "Salt uniqueness becomes the deployer's problem: reusing a salt with identical code reverts, and reusing it with different code silently produces a different address that looks like a typo.",
+    "Because init code is hashed, contracts that read environment variables in their constructor cannot be deployed deterministically without front-running exposure.",
+    "Metamorphic-contract designs (CREATE2 + SELFDESTRUCT to swap code) were a known source of tooling and phishing confusion; EIP-6780 largely neutralised the destroy-and-recreate path."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 7,
+    "scalability": 7,
+    "decentralization": 8,
+    "composability": 9,
+    "liquidity": 4,
+    "simplicity": 8,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Salt front-running on naive factories: if the factory uses the raw salt with no caller namespacing, an attacker who sees a pending deployment can deploy the same (salt, code) first and squat the address, or deploy hostile code at an address users believe is yours.",
+    "Address spoofing via constructor-arg divergence: the address is computed for one init code but the actual deployment uses different args, producing an address that looks correct to an integrator that computed it wrongly.",
+    "Vanity-address capture: for a factory with no access control, a third party can deploy any init code at any address at any time, so the mere existence of an address on chain proves nothing about who deployed what."
+  ],
+  "mitigations": [
+    "Namespace the salt by caller: `keccak256(abi.encode(msg.sender, salt))`, so two senders with the same raw salt never collide.",
+    "Always compute and publish the address from the exact init code that will be deployed (constructor args included), using OpenZeppelin's `Create2.computeAddress(salt, bytecodeHash, deployer)`.",
+    "For deterministic addresses that must be trusted, deploy through a well-known factory at a fixed address (0x4e59b448… on most chains) rather than your own.",
+    "Verify deployed code hash after deployment if the address is used as an identity signal.",
+    "Do not build access control on 'the contract at this address is mine' unless the factory or bootstrap deployer is itself verified."
+  ],
+  "audit_checklist": [
+    "Does the factory namespace the salt by caller, or can an outsider hijack a raw salt?",
+    "Is the predicted address computed from the same init code that is actually deployed (constructor arguments included)?",
+    "Are there any factory functions that deploy to an address without verifying it is unoccupied?",
+    "Do any deterministic deployments read ORIGIN, NUMBER, COINBASE or blockhash in the constructor?",
+    "Does the code revert with a diagnostic when CREATE2 returns the zero address (salt collision vs constructor revert)?",
+    "Is the deployer/factory address documented and identical across every chain the project claims to support?"
+  ],
+  "related_patterns": ["clone-factory-eip1167", "multi-chain-deployment", "layerzero-omnichain", "erc4337"],
+  "design_principles": [
+    "Address is a function of inputs, not of history — replace implicit sequencing with an explicit, user-chosen salt.",
+    "Determinism is a composability primitive: it lets off-chain and on-chain actors agree on an identity before any state exists.",
+    "The hash preimage must be fixed-length and structurally disjoint from the legacy formula, so the two address spaces can never overlap.",
+    "Charge for hashing up front so that data-availability-style DoS is not free."
+  ],
+  "best_practices": [
+    "Wrap CREATE2 in a library (`Create2.deploy` / `Create2.computeAddress`) instead of writing the keccak preimage inline in every call site.",
+    "Keep constructor arguments constant for a given salt; if you need per-user configuration, put it in calldata or use clone-with-immutable-args instead.",
+    "Publish the salt-naming convention (e.g. `keccak256(\"protocol:version\")`) so integrators can recompute addresses.",
+    "For multi-chain parity, deploy through the canonical deterministic deployer rather than rolling your own factory per chain."
+  ],
+  "ecosystem": [
+    "EIP-1014 CREATE2 (Ethereum Improvement Proposals no. 1014, Final)",
+    "EIP-7997 Deterministic Factory Contract (formalises 0x4e59b44847b379578588920cA78FbF26c0B4956C as a requirement)",
+    "ERC-7955 Permissionless CREATE2 Factory (EIP-7702-based bootstrap)",
+    "OpenZeppelin Contracts `Create2` library",
+    "Arachnid / Nick Johnson deterministic deployment proxy, Safe Singleton Factory (0x914d7Fec…), CreateX"
+  ],
+  "references": [
+    "Vitalik Buterin, EIP-1014: Skinny CREATE2, 2018 — https://eips.ethereum.org/EIPS/eip-1014",
+    "OpenZeppelin, Utils API Reference (Create2 library: deploy / computeAddress), 2025 — https://docs.openzeppelin.com/contracts/5.x/api/utils",
+    "Francisco Giordano et al., EIP-7997: Deterministic Factory Contract, 2025 — https://eips.ethereum.org/EIPS/eip-7997",
+    "Nicholas Rodrigues Lordello et al., ERC-7955: Permissionless CREATE2 Factory, 2025 — https://eips.ethereum.org/EIPS/eip-7955"
+  ],
+  "version": "1.0.0"
+}

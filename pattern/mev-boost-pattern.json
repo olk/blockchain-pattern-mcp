@@ -1,0 +1,107 @@
+{
+  "name": "mev-boost-pattern",
+  "aliases": ["proposer-builder-separation", "pbs", "relay", "block-builder-marketplace", "flashbots-auction"],
+  "category": "mev",
+  "layer": "mev",
+  "context": "Under PoS the block proposer is a randomly selected validator with no incentive or capacity to optimise block contents, which destroys the private transaction auction that flashbots-mev-geth gave miners and pushes order flow toward opaque, latency-advantaged routers. mev-boost restores the market as open-source middleware implementing proposer-builder separation: the validator runs a mev-boost sidecar to its consensus client, which queries relays for the most valuable blinded block header and returns it to the proposer, who signs the header without seeing the payload. Block builders compete to construct the most profitable full blocks, relays aggregate builder bids and verify payloads, and users keep a credible option to protect their transactions. It also fits the rollup-centric roadmap because outsourcing block construction keeps hardware requirements low for home stakers as blocks grow more expensive to build.",
+  "mechanism": "The flow has five steps. (0) The validator registers ahead of its slot, providing its fee-recipient address, gas limit, and public key so builders can craft blocks for it. (1) Users and searchers send transactions and bundles to block builders through public mempools or private order flow (eth_sendBundle to builders, mev_sendBundle via MEV-Share), expressing bids as gas price or direct coinbase payment. (2) Each builder assembles a full execution payload from received order flow, sets its own address as coinbase, appends a payment transaction to the proposer's fee-recipient address, and submits the complete block to one or more relays. (3) Each relay verifies payload validity (execution correctness, gas limit, proposer payment), strips the transactions, and serves only the ExecutionPayloadHeader bid; mev-boost queries all configured relays via getHeader for the slot and parent hash and forwards the highest-value header to the proposer. (4) The proposer signs the blinded header and submits it via submitBlindedBlock through mev-boost to the winning relay; the relay verifies the signature, releases the full payload body, and the proposer publishes the SignedBeaconBlock. mev-boost is a thin, stateless local sidecar: it holds no keys, can connect to multiple relays, and falls back to a locally built block if relays are unreachable or slow.",
+  "invariants": [
+    "The validator signs a blinded header and never sees the payload before committing; the relay holds full blocks in escrow and releases the winning payload body only after verifying the proposer's signature.",
+    "mev-boost accepts a header only if it matches the requested slot, parent hash, and validator preferences (gas limit, fee recipient); a relay cannot hand back a block built for a different slot or parent.",
+    "The relay sees and verifies full payloads from builders, while the proposer sees only the blinded header until it has signed; privacy of uncommitted contents holds against the proposer, not the relay.",
+    "The validator's local policy (min-bid threshold) decides whether the best relay bid clears its opportunity cost; a below-threshold bid or unreachable relay must degrade to a local build rather than to no block.",
+    "Block validity is still fully checked by every other validator against consensus rules; mev-boost changes who proposes the body, never what is valid.",
+    "Each slot's relay query must be retried with a timeout, and the relay must never be able to stall slot production beyond the slot duration."
+  ],
+  "participants": [
+    {"role": "Validator", "responsibility": "Registers fee recipient and preferences, runs mev-boost sidecar, signs the winning blinded header, publishes the revealed block, falls back to local building."},
+    {"role": "Relay", "responsibility": "Receives full blocks from builders, verifies validity and proposer payment, holds blocks in escrow, serves blinded header bids, reveals payload after signature. Sets its own inclusion/censorship policy."},
+    {"role": "Block builder", "responsibility": "Receives transactions and bundles from users/searchers, assembles profitable full blocks, submits them to relays; competes on bid value and payload quality."},
+    {"role": "Searcher", "responsibility": "Sources MEV (arbitrage, liquidations, sandwiching) and submits atomic bundles or transactions with bids."},
+    {"role": "User / wallet", "responsibility": "Submits protected transactions via a wallet-integrated relay endpoint such as Flashbots Protect."}
+  ],
+  "use_cases": [
+    "Post-merge Ethereum block production with proposer-builder separation",
+    "Private, non-frontrunnable transaction submission for ordinary users",
+    "MEV extraction by searchers through atomic bundles rather than by priority gas auctions",
+    "Monetising validator surplus: the auction bid exceeds the vanilla block value, so validators are paid above base",
+    "Keeping validation cheap under the rollup-centric roadmap by outsourcing block construction as execution blocks grow more expensive to build"
+  ],
+  "benefits": [
+    "Preserves MEV extraction under PoS, keeping block production economically rational for solo validators.",
+    "Gives ordinary users a credible protection route without giving up decentralisation — a credibly-neutral alternative to exclusive order-flow routers.",
+    "Relays can commit to a censorship policy, giving users and applications a verifiable reason to route through them.",
+    "Builders specialise; validators do not. Outsourcing construction is what keeps validation feasible on modest hardware as blocks grow more data-heavy.",
+    "Atomic bundles let searchers compose multi-transaction strategies that the public mempool ordering cannot express."
+  ],
+  "tradeoffs": [
+    "Relay centralisation: a small number of relays serve most of the network, so the 'decentralised' block production path depends on a handful of operators.",
+    "Latency is the product. mev-boost adds two network round trips per slot, so timeouts and slow relays directly cost the validator.",
+    "The validator gains no insight into its own block, which complicates slashing accountability and post-hoc transparency for its own operations.",
+    "Searcher profitability depends on builders including your bundle; a builder that omits or frontruns it keeps your MEV, so searchers multi-home across reputable builders.",
+    "Relays and builders both see full transaction contents and can extract value or collude; first-price sealed-bid discipline is a market property, not a protocol guarantee.",
+    "Bundle spam is a live problem — relays must simulate and filter, and a bad bundle can cost the builder."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 8,
+    "scalability": 8,
+    "decentralization": 5,
+    "composability": 7,
+    "liquidity": 8,
+    "simplicity": 6,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Relay header mismatch: a malicious relay returning a header for a different slot or parent. Mitigated by checking the returned bid matches the requested slot, parent hash, and validator preferences before signing.",
+    "Equivocation by the relay: returning different winning headers to different validators for the same slot, splitting the network's view of what was bid.",
+    "Auction manipulation: a builder bidding a header it cannot deliver, or underbidding and failing to publish, denying the validator revenue and potentially the block itself.",
+    "Time-bandit style history rewrite: if builders or relays collude to reorder already-finalised history for past MEV, finality is undermined — the exact centralisation risk PBS was designed to avoid.",
+    "Bundle griefing: submitting bundles that revert or that reference non-existent state to force relays into expensive simulation and slow valid bundles.",
+    "Fallback abuse: a validator whose relay is down builds empty blocks repeatedly, degrading network throughput and creating profitable arbitrage at the expense of honest proposers."
+  ],
+  "mitigations": [
+    "Verify the returned header hash locally against the requested slot and parent hash before signing.",
+    "Set relay timeouts and always configure a local fallback so a slow or dead relay cannot cost more than the opportunity cost of the bid.",
+    "Run or support multiple relays, and choose relays by their published censorship policy.",
+    "Submit bundles to multiple reputable builders and prefer signed bundle RPCs so builders cannot silently alter bundle contents; verify inclusion outcomes per builder.",
+    "Compare the bid against a locally computed vanilla block value, and sign only if the relay's header clears that threshold.",
+    "Publish validator-side metrics: bid values won vs lost, fallback rate, and relay uptime — an operator who cannot see this cannot detect equivocation."
+  ],
+  "audit_checklist": [
+    "Does the local mev-boost verify that the returned bid matches the requested slot, parent hash, and validator preferences?",
+    "Is the validator signing key stored locally with mev-boost holding no keys, signing only verified blinded headers?",
+    "Is there a bounded timeout per relay call with a guaranteed local-build fallback?",
+    "Is the bid checked against the requested slot, parent hash, gas limit, and fee recipient before signing?",
+    "Are bundles submitted to reputable builders via signed bundle RPCs, with inclusion verified rather than assumed?",
+    "Are multiple relays configured, and is the censorship policy of each documented?",
+    "Is the fallback path exercised in testing — an empty block built locally, not a missed slot?"
+  ],
+  "related_patterns": ["mev-share-pattern", "flashbots-protect", "eip4844-blob", "nonce-management"],
+  "design_principles": [
+    "Separate who proposes from who builds — specialisation without giving the proposer visibility into the payload.",
+    "Preserve the key boundary: the validator's key signs a hash it can verify but cannot inspect.",
+    "Fail open to the honest path — a relay outage must cost the validator revenue, never a missed slot.",
+    "Make the auction a market, not a gatekeeper — relays compete and can be chosen by policy."
+  ],
+  "best_practices": [
+    "Run mev-boost with at least two relays configured, and monitor which one actually wins your slots.",
+    "Set `min-bid` in the local config to a value that reflects your opportunity cost, and revisit it as fees change.",
+    "Submit searcher bundles to several reputable builders rather than one, and track inclusion rates per builder.",
+    "Publish and verify the relay's censorship policy before routing user order flow through it.",
+    "Instrument locally: winning vs losing bids, header hash matches, fallback rate — unmeasured PBS is unmanageable PBS."
+  ],
+  "ecosystem": [
+    "Flashbots mev-boost (open-source PBS sidecar for PoS Ethereum) and its mev-geth heritage from the PoW Flashbots Auction",
+    "Relay and builder market: relays aggregate builder bids (Flashbots relay, Ultra Sound, Agnostic, BloXroute); leading builders include Titan, Beaverbuild, Rsync, Flashbots",
+    "Searcher tooling: builder bundle RPCs (eth_sendBundle), mev_sendBundle via MEV-Share",
+    "Consensus client integrations (Prysm, Lighthouse, Teku, Nimbus) invoking mev-boost per slot",
+    "ethereum.org and Flashbots research on PBS and enshrined PBS (ePBS) as the trust-minimised successor to mev-boost relays"
+  ],
+  "references": [
+    "Flashbots, Overview: Flashbots Auction (private order flow, first-price sealed-bid blockspace auction, PoS PBS via mev-boost) — https://docs.flashbots.net/flashbots-auction/overview",
+    "ethereum/builder-specs, Builder API specification (getHeader, submitBlindedBlock, blinded header flow) — https://github.com/ethereum/builder-specs",
+    "Flashbots, MEV-Boost Block Proposal (registration, builder payload construction, relay escrow, blinded signing) — https://docs.flashbots.net/flashbots-mev-boost/architecture-overview/block-proposal"
+  ],
+  "version": "1.0.0"
+}

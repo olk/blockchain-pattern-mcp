@@ -1,0 +1,112 @@
+{
+  "name": "stealth-address-pattern",
+  "aliases": ["stealth-address", "stealth-meta-address", "erc5564", "unlinkable-receipt"],
+  "category": "privacy",
+  "layer": "privacy",
+  "context": "Ethereum is fully transparent: sending to Alice publishes that Alice received it, and any observer can build a graph of who pays whom. Many payments genuinely need that link — public donations to a campaign, salary disbursement, an audited treasury transfer. Others genuinely do not: an individual paying a creditor, a recipient who does not want to broadcast a supporter relationship, a whistleblower disbursement. The stealth address pattern breaks the link without any prior interaction between sender and recipient: the recipient publishes a meta-address once, the sender derives a fresh one-time address from it, and only the recipient can find and spend from it.",
+  "mechanism": "The recipient holds two private keys — a spending key `k` and a viewing key `v` — and publishes `K = G·k` and `V = G·v` as a stealth meta-address. The sender generates an ephemeral keypair `(r, R = G·r)` and computes the Diffie-Hellman shared secret `S = V·r = v·R`, which neither the sender nor any observer can derive from the published keys alone. The sender hashes the secret and adds it to the recipient's public spending key: `P = K + G·hash(S)`, taking the address of `P`. The sender publishes `R` alongside the transfer so the recipient can find it. The recipient scans announcements, computes `S = R·v`, derives `P = K + G·hash(S)`, and checks it matches — proving the address is theirs — then computes the private key `p = k + hash(S)` and can spend. Splitting the viewing key from the spending key means a party can be given `v` (see everything, spend nothing) for auditing. ERC-5564 standardises the interface and a singleton Announcer contract, with a 1-byte view tag so recipients can reject 255/256 of irrelevant announcements after one EC multiply and one hash, skipping the second multiply, addition, and hash (roughly 6x faster parsing).",
+  "invariants": [
+    "The shared secret must be unreachable from the published keys alone — this is the Diffie-Hellman assumption on secp256k1.",
+    "Only the holder of the spending key may compute the private key of the derived address; the sender must not be able to.",
+    "Two distinct transfers to the same meta-address must produce unlinkable addresses — the sender MUST generate a fresh ephemeral key per transfer.",
+    "The announcement must let the recipient verify ownership without querying balances, since a positive balance is itself a public link.",
+    "Compromise of the viewing key reveals all past and future stealth addresses derived from it — the viewing key is at least as sensitive as an address book.",
+    "A funded stealth address must be able to pay for its own transactions without the funder being permanently linked to it."
+  ],
+  "participants": [
+    {"role": "Recipient", "responsibility": "Holds the spending and viewing private keys, scans announcements, and derives the private keys of incoming stealth addresses."},
+    {"role": "Sender", "responsibility": "Holds the recipient's meta-address, generates the ephemeral key, derives the one-time address, and publishes the announcement."},
+    {"role": "ERC-5564 Announcer", "responsibility": "Singleton contract that emits the standardised announcement event on the sender's behalf."},
+    {"role": "ERC-6538 registry", "responsibility": "Optional canonical directory where recipients register their meta-addresses for senders to look up."},
+    {"role": "Relayer / paymaster", "responsibility": "Funds the stealth address so it can pay gas without re-linking it to the recipient's main address."}
+  ],
+  "use_cases": [
+    "Anonymous one-to-one payments to a known recipient",
+    "Donations to a recipient who wants to preserve the link's confidentiality",
+    "Auditable yet unlinkable institutional transfers, where the recipient later discloses the viewing key for a time window",
+    "Private NFT delivery via ERC-6551 token-bound accounts"
+  ],
+  "benefits": [
+    "Unlinkability without prior interaction — the recipient's address never appears in the transaction.",
+    "Fresh address per transfer gives the same privacy properties as address rotation, without any recipient action.",
+    "Selective disclosure: the viewing key can be shared with an auditor or regulator without exposing the spending key.",
+    "Recipient can verify receipt without polling the chain for incoming balances.",
+    "Composable with account abstraction so the funded stealth address can pay its own gas."
+  ],
+  "tradeoffs": [
+    "Privacy is not automatic: if the recipient immediately sweeps the stealth address to a known identity, traffic analysis re-links the payment. This requires recipient discipline in withdrawal behaviour.",
+    "The funding transaction links the funder to the stealth address unless a relayer or paymaster sponsors it.",
+    "Scanning cost — recipients must process announcements, mitigated by view tags but not eliminated.",
+    "Amounts and token types remain public; this hides the recipient, not the value.",
+    "Social recovery is hard: recovering a stealth address requires recovering the root spending key without publishing the linkage.",
+    "No amount confidentiality; use a shielded pool or confidential token when the value matters.",
+    "Depends on wallet adoption of ERC-5564 and registry availability to be usable at all."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 6,
+    "scalability": 5,
+    "decentralization": 9,
+    "composability": 6,
+    "liquidity": 3,
+    "simplicity": 4,
+    "privacy": 10
+  },
+  "known_attacks": [
+    "Traffic analysis re-linking the stealth address to the recipient through its withdrawal behaviour to a known address.",
+    "Funder linkage: the address that sends gas to the stealth address is permanently linked to it.",
+    "Viewing-key compromise revealing every stealth address ever derived from that meta-address, retroactively and prospectively.",
+    "Quantum (harvest-now-decrypt-later) exposure: address linkages recorded today become exploitable against a future quantum adversary.",
+    "Missing or malformed announcement: if the sender (or their wallet/integrator) funds the stealth address without emitting a correct ERC-5564 announcement, the recipient cannot find the funds by scanning and they are effectively stranded.",
+    "Cross-scheme confusion: a sender using a different scheme ID than the recipient expects derives a valid but wrong address, losing funds."
+  ],
+  "mitigations": [
+    "Never withdraw directly from a stealth address to a public identity — route through intermediaries or multiple hops.",
+    "Fund stealth addresses from a relayer, a paymaster, or a dedicated third party with no physical connection to the recipient.",
+    "Generate a fresh ephemeral key per transfer; reusing one makes all derived addresses linkable.",
+    "Use view tags (ERC-5564) to cut scanning cost, accepting the reduced security margin (128 → 124 bits) as an explicit trade.",
+    "Publish the meta-address only over an authenticated channel or in a registry the recipient controls.",
+    "Implement the unregister path promptly if a viewing key is suspected compromised.",
+    "Couple funding and announcement in the same transaction and verify the Announcement event was emitted, so funds can never land without a discoverable record.",
+    "Treat amounts and timing as observable; do not assume stealth addresses hide value."
+  ],
+  "audit_checklist": [
+    "Is a fresh ephemeral key generated for every transfer, never reused?",
+    "Is the shared secret computed over the viewing key, so the sender cannot derive the spending key?",
+    "Is the announcement emitted by the standardised ERC-5564 Announcer with the correct scheme ID and view tag?",
+    "Can the recipient verify ownership from the announcement alone, without querying balances?",
+    "Is the stealth address funded in a way that does not link the recipient's identity?",
+    "Is there a documented key-rotation / unregister path for the meta-address?",
+    "Are users warned about traffic analysis and given guidance on withdrawal behaviour?",
+    "Does the implementation reject scheme IDs it does not implement rather than silently deriving a wrong address?"
+  ],
+  "related_patterns": ["erc6551-tba", "session-keys-pattern", "paymaster-pattern", "social-recovery-pattern", "eip712-typed-data", "erc4337", "meta-transactions-erc2771"],
+  "design_principles": [
+    "The recipient stays private while the sender may or may not be; the pattern hides one side of the link, not the transaction.",
+    "No prior interaction required — privacy must not depend on the parties having met before.",
+    "Separate viewing from spending so disclosure can be partial and scoped.",
+    "Unlinkability is a system property, not a contract property: the funding and withdrawal paths matter as much as the derivation."
+  ],
+  "best_practices": [
+    "Implement ERC-5564 for the interface and ERC-6538 for the registry so senders and wallets interoperate.",
+    "Include the view tag; it reduces scanning work roughly sixfold at a modest security cost.",
+    "Use ERC-6551 token-bound accounts for stealth NFT delivery so the asset can act on-chain.",
+    "Sponsor gas from a relayer or paymaster rather than the recipient's main account.",
+    "Document the traffic-analysis risk plainly; a stealth address that is immediately swept to a known identity provides no privacy.",
+    "Rotate the viewing key if it is ever exposed, and unregister the old meta-address."
+  ],
+  "ecosystem": [
+    "ERC-5564 Stealth Addresses with the singleton Announcer contract",
+    "ERC-6538 Stealth Meta-Address Registry for canonical lookups",
+    "ERC-3770 address format extension for chain-specific addresses used by the meta-address format",
+    "ERC-6551 Token Bound Accounts as the asset-holding half of a stealth delivery",
+    "ethereum.org stealth address tutorial and the EIP-5564 reference implementation"
+  ],
+  "references": [
+    "Toni Wahrstätter, Matt Solomon, Ben DiFrancesco, Vitalik Buterin, ERC-5564: Stealth Addresses, 2022 — https://eips.ethereum.org/EIPS/eip-5564",
+    "Vitalik Buterin, An incomplete guide to stealth addresses, 2023 — https://vitalik.eth.link/general/2023/01/20/stealth.html",
+    "Ori Pomerantz, Using Stealth Addresses, 2025 — https://ethereum.org/developers/tutorials/stealth-addr/",
+    "Matt Solomon, Toni Wahrstätter, Ben DiFrancesco, Vitalik Buterin, Gary Ghayrat, ERC-6538: Stealth Meta-Address Registry, 2023 — https://eips.ethereum.org/EIPS/eip-6538"
+  ],
+  "version": "1.0.0"
+}

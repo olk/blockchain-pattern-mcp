@@ -1,0 +1,109 @@
+{
+  "name": "constant-product-amm",
+  "aliases": ["cpmm", "xyk", "uniswap-v2-style-amm", "constant-function-market-maker"],
+  "category": "defi-trading",
+  "layer": "defi-trading",
+  "context": "The constant-product market maker replaces the order book with a pool that quotes unconditionally. Two reserves x and y are held by the contract; the invariant k = x·y must hold after every trade, and the price is simply the ratio of reserves. There is no market maker to show up, no order to rest, and no spread to quote in the traditional sense — the pool is effectively always willing to quote. This was the founding primitive of DeFi and is still the base case: every other AMM curve is a modification of it, and most DeFi still routes through it because it is simple, has no admin, and produces a single invariant an auditor can reason about. Uniswap v1 paired every token against ETH (one exchange per token). Uniswap v2 removed the ETH requirement and added the oracle accumulator and flash swaps. Raydium's documentation names CPMM precisely and notes the invariant is x·y ≥ k (strictly growing with fees).",
+  "mechanism": "Both directions invert in closed form. Exact-input: `Δy = (997·Δx·y)/(1000·x + 997·Δx)` — the fee is taken from the input before it reaches the invariant, and the integer division rounds in the pool's favour. Exact-output: `Δx = (1000·x·Δy)/(997·(y − Δy)) + 1`, with the `+1` forcing a nonzero result and rounding against the trader. k therefore grows slightly on every trade (strictly increases with ρ > 0, equal only at ρ = 0), and that growth is the LPs' fee income. Liquidity is a separate ERC-20 minted pro rata against total supply: adding liquidity mints `min(Δx·L/x, Δy·L/y)` where L is total LP supply (first mint: `sqrt(Δx·Δy) − MINIMUM_LIQUIDITY`), so a mispriced deposit cannot extract the pool's reserves — that min() is the single most important line in the contract. The Uniswap v3 book is precise about the price model: the spot price is the slope of the tangent at the current point, but the *trade* price is the slope of the secant between two points on the curve, and that difference is precisely the slippage. The Runtime Verification formal specification proves the spec-level price functions are exact duals (adjoints, inequality-bounded, in integer code) and that k strictly increases across trades with fees, bounding the rounding error.",
+  "invariants": [
+    "k = x·y must never decrease; with fees it must strictly increase (or hold exactly when ρ = 0).",
+    "A swap must never output more than the reserve being drawn from: `require(amountOut < reserve)`, which bounds the invariant against an integer-rounding blow-up near the reserve limit.",
+    "Liquidity minted must be `min(Δx·L/x, Δy·L/y)` where L is total LP supply — never the ratio of only one asset, or a depositor can drain the pool.",
+    "Burning LP tokens must return a proportional share of both reserves; the returned amounts must sum to no more than the balance held.",
+    "The first MINIMUM_LIQUIDITY (1000 wei of LP shares) minted must be permanently locked to the zero address or the pool can be drained by the first depositor.",
+    "Rounding must always favour the pool, never the trader."
+  ],
+  "participants": [
+    {"role": "Liquidity provider", "responsibility": "Deposits an equivalent value of both assets and holds LP tokens; bears impermaness and fees on entry/exit."},
+    {"role": "Swapper", "responsibility": "Supplies one asset and takes the other along the curve; bears slippage proportional to trade size relative to reserves."},
+    {"role": "Pool contract", "responsibility": "Holds reserves, enforces the invariant, mints/burns LP tokens, and quotes exact-input and exact-output prices."},
+    {"role": "Factory / registry", "responsibility": "Deploys one pool per pair deterministically and enforces that only the factory may call `initialize`, once, with the pair's tokens."},
+    {"role": "Router", "responsibility": "Periphery contract that performs safe transfers, enforces slippage bounds and deadlines, and enables multi-hop and token-to-token swaps."}
+  ],
+  "use_cases": [
+    "Permissionless and always-available swap liquidity for any ERC-20 pair.",
+    "The base liquidity layer that aggregators route through and that oracles read (with TWAP, never spot).",
+    "Issuer bootstrapping where an LP pair sets an initial market price without an order book.",
+    "Building blocks for lending pools, perps and staking systems that need an on-chain price reference (read via TWAP, never spot)."
+  ],
+  "benefits": [
+    "No order book, no market makers, no administrative keys — pricing is a pure function of reserves.",
+    "Always-quote liquidity with zero counterparty selection; the pool cannot refuse a trade.",
+    "The invariant is one line and fully auditable; integer rounding error is provably bounded (the Runtime Verification formal analysis).",
+    "LPs earn a fee that accrues to the pool (k grows), so fee income is realised automatically without harvesting.",
+    "Composability: the pool is a token pair with a `swap` function anyone can call, making it the universal DeFi liquidity primitive."
+  ],
+  "tradeoffs": [
+    "Slippage grows with trade size relative to reserves; there is no price improvement for large trades the way an order book gives depth.",
+    "Impermanent loss is structural, not a bug: the constant product forces LPs to hold more of the asset that fell.",
+    "The spot price y/x is trivially manipulable within one transaction — every protocol that uses it as an oracle is exploitable (bZx, Cheese Bank).",
+    "Single-sided liquidity is impossible: LPs must deposit both assets, which halves capital efficiency versus concentrated liquidity.",
+    "Fee income accrues inside the pool (k grows), so it compounds silently but is only realised on burn — quoted fee APRs overstate what an LP keeps after impermanent loss.",
+    "Integer division rounds against the trader on both legs, so very small trades can round to zero output — dust trades must be rejected."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 7,
+    "scalability": 7,
+    "decentralization": 9,
+    "composability": 10,
+    "liquidity": 7,
+    "simplicity": 9,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Spot-price oracle manipulation: an attacker borrows (flash loan or flash swap), trades to skew y/x, triggers a victim action priced off the spot, reverses, repays. bZx lost ~$1m across two such attacks; Cheese Bank the same class.",
+    "First-depositor / initialisation attack: with an empty pool, the first depositor sets the ratio and can donate to skew it, so a subsequent depositor's LP tokens are worth less than deposited. Uniswap v2 permanently locks MINIMUM_LIQUIDITY (1000 wei of LP shares) to the zero address to raise the attack cost.",
+    "ERC-777 / transfer-callback reentrancy: a token with a hook in transfer lets the sender re-enter the pool mid-swap while reserves are in an inconsistent state.",
+    "Sandwiching: without a router enforcing `amountOutMin` and a deadline, a searcher front-runs the victim's swap and back-runs it.",
+    "Flash-swap reserve read: reading reserves mid-flash-swap returns a skewed value; the classic defence is Uniswap v2's TWAP accumulator rather than any pool-side check.",
+    "Impermanent-loss griefing against naive LPs: the pool cannot be drained but a patient LP can be slowly diluted relative to holding."
+  ],
+  "mitigations": [
+    "Never use the pool's instantaneous reserve ratio as an oracle; use a time-weighted average over multiple blocks (v2 cumulative prices) or a dedicated oracle with deviation bounds.",
+    "Lock MINIMUM_LIQUIDITY (1000× the minimum LP unit) to the zero address at pool creation.",
+    "Enforce slippage bounds (`amountOutMin` / `amountInMax`) and a `deadline` in the periphery router on every swap.",
+    "Guard flash-swap callbacks (`uniswapV2Call`) with a reentrancy lock on the pool and validate repayment against the invariant before returning.",
+    "Use `SafeERC20` and beware of fee-on-transfer and rebasing tokens, which break the reserve assumption that the pool received exactly `amountIn`.",
+    "Migrate to v2-style cumulative price accumulators, or to a protocol whose oracle is not the pool's own reserve ratio, before any integration depends on its price."
+  ],
+  "audit_checklist": [
+    "Is liquidity minted as `min(Δx·L/x, Δy·L/y)` against total LP supply and not the ratio of a single asset?",
+    "Is the first MINIMUM_LIQUIDITY (1000 wei of LP shares) permanently locked to the zero address at first mint?",
+    "Is `require(amountOut < reserve)` present on every output leg to bound the invariant?",
+    "Does the pool use the post-fee input amount in the invariant update (997/1000), not the raw input?",
+    "Is the `+1` present on exact-output to prevent a zero-output trade, and does exact-input round down?",
+    "Is `initialize` callable only once, only by the factory, with tokens that cannot be changed afterwards?",
+    "Does the router enforce `amountOutMin`, `amountInMax`, and `deadline` on every path including multi-hop?",
+    "Are fee-on-transfer, rebasing, and ERC-777 tokens explicitly rejected or handled in the periphery?",
+    "Is any downstream integration reading y/x as a price? If so, that is a finding, not a feature."
+  ],
+  "related_patterns": ["concentrated-liquidity", "stable-swap-curve", "flash-swap", "bonding-curve-pattern", "cow-protocol-pattern"],
+  "design_principles": [
+    "One invariant, checked after every state change, is worth more than any pricing sophistication.",
+    "The pool quotes from its own state — it never has an opinion about the outside market, only about its own reserves.",
+    "Rounding always favours the protocol; every division rounds toward the pool.",
+    "LP token supply is the denominator of everything, so mint/burn must be exactly proportional and exactly floored."
+  ],
+  "best_practices": [
+    "Use Uniswap v2's canonical pair (or a audited fork) as the base; the invariant and the reentrancy protection have been extensively battle-tested.",
+    "If a router is deployed, require slippage and deadline on every call and never let the pool be called with unchecked transfers.",
+    "Read the pool price via a TWAP (or `consult`/oracle) for any external settlement, never `getReserves()` for a single-block price.",
+    "Treat a new CPMM fork as unverified until its invariant and rounding behaviour are formally or fuzz tested against the canonical one."
+  ],
+  "ecosystem": [
+    "Uniswap v1 (ETH-paired x*y=k) and Uniswap v2 (ERC-20<->ERC-20, cumulative-price oracle, flash swaps) as the canonical implementations",
+    "Raydium CPMM as a Solana reference, with the x·y ≥ k invariant and fee handling variants documented",
+    "SushiSwap and the wider Uniswap-v2-fork family",
+    "The Runtime Verification formal specification of the constant product model (Zhang/Chen/Park) as the reference verification"
+  ],
+  "references": [
+    "Uniswap, Uniswap v1 (technical overview and constant product market maker), 2019 — https://github.com/Uniswap/v1-docs",
+    "Uniswap V3 Development Book, Constant Function Market Maker (x*y=k, exact-input/exact-output derivation, slippage as secant vs tangent), 2020 — https://uniswapv3book.com/milestone_0/constant-function-market-maker.html",
+    "Yi Zhang, Xiaohong Chen, Daejun Park (Runtime Verification), Formal Specification of Constant Product (x×y=k) Market Maker Model and Implementation, 2018 — https://liamzebedee.com/crypto/papers/uniswap-v1-formverf.pdf",
+    "Uniswap, Uniswap v2 Overview (oracle accumulators, TWAP, flash swaps), 2020 — https://blog.uniswap.org/uniswap-v2",
+    "Raydium, Constant Product AMM (x*y>=k invariant and fee handling), 2025 — https://docs.raydium.io/llms-full.txt",
+    "Uniswap, Uniswap V1 Exchange Contract source (uniswap_exchange.vy, getInputPrice/getOutputPrice), 2019 — https://github.com/Uniswap/v1-contracts/blob/master/contracts/uniswap_exchange.vy"
+  ],
+  "version": "1.0.0"
+}

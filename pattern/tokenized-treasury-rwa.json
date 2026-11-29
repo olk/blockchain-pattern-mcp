@@ -1,0 +1,117 @@
+{
+  "name": "tokenized-treasury-rwa",
+  "aliases": ["tokenized-treasury", "tokenized-money-market-fund", "tmmf", "onchain-money-market-fund", "buidl", "ousg", "usyc", "benji", "stable-yield-token"],
+  "category": "token-standard",
+  "layer": "token-standard",
+  "context": "On-chain treasury management has a gap that stablecoins do not fill: a stablecoin preserves principal but earns nothing, while idle on-chain balances sit in a zero-yield account. Tokenized money-market funds close it by issuing a token whose balance is a claim on a portfolio of short-dated US Treasuries and repo, so institutional cash held in a wallet accrues yield without leaving the chain. The token trades at (approximately) $1, the yield arrives as daily dividends or an increasing balance, and the holder can use it directly as DeFi collateral. It is the first RWA category to reach billion-dollar scale because the product is genuinely useful and the structure is genuinely simple.",
+  "mechanism": "An issuer-sponsored vehicle (BlackRock BUIDL, Hashnote USYC now under Circle, Ondo OUSG) holds Treasuries, repo, and cash with a qualified custodian (BNY Mellon for BUIDL), and a registered transfer agent (Securitize for BUIDL) runs subscription and redemption. Tokens represent shares in the fund and accrue yield daily, with 24/7/365 peer-to-peer transfers between holders. Redemption is the point where the simplicity ends: shares must be received in the transfer agent's redemption wallet before the US market close, and the agent wires USD or settles USDC through a service provider. Supply is permissioned — BUIDL under a Reg D private placement restricted to qualified purchasers, USYC and USDY under offshore Reg S structures — so the KYC gate lives in the whitelist rather than in the token's transfer logic. Cross-chain versions move via Wormhole. A registered-fund variant (Franklin Templeton BENJI, shares of the SEC-registered FOBXX money fund) records ownership natively on public chains via Franklin's own transfer-agent platform, with daily yield minted as new tokens — still shareholder-gated, not permissionless. With the fund NAV reported on-chain, the token becomes usable as DeFi collateral, which is where most of the demand comes from.",
+  "invariants": [
+    "The token's NAV MUST remain backed 1:1 by the fund's assets; yield accrues to holders, never to an unaccounted pool.",
+    "Subscription MUST be fully funded before tokens are issued — mint only against settled subscription proceeds (cash or stablecoin received), never against a pending subscription promise.",
+    "Redemption MUST require tokens to be burned or delivered to the transfer agent's wallet before fiat or stablecoin settlement.",
+    "Dividends MUST accrue to holders as of an accrual timestamp, not to whoever claims first.",
+    "A whitelist change MUST NOT allow a transfer that the securities exemption in force would prohibit."
+  ],
+  "participants": [
+    {"role": "Asset manager / adviser", "responsibility": "Chooses and manages the underlying portfolio (e.g. BlackRock for BUIDL)."},
+    {"role": "Issuer / tokenization provider", "responsibility": "Issues and redeems tokens, integrates the chain, and runs compliance (e.g. Securitize)."},
+    {"role": "Custodian", "responsibility": "Holds cash and securities at a qualified custodian (BNY Mellon for BUIDL)."},
+    {"role": "Transfer agent", "responsibility": "Registered agent performing subscription/redemption, KYC, and holder-of-record bookkeeping."},
+    {"role": "Investor", "responsibility": "KYC'd qualified purchaser subscribing, holding, and redeeming."},
+    {"role": "DeFi integrator", "responsibility": "Accepts the token as collateral, relying on an oracle for NAV."}
+  ],
+  "use_cases": [
+    "Idle treasury balances earning T-bill yield while remaining on-chain",
+    "Stablecoin reserve backing with yield rather than zero return",
+    "24/7 settlement asset for institutional payments",
+    "DeFi collateral where a yield-bearing, low-volatility asset is needed",
+    "Cross-chain treasury operations moving a stable unit of account between L2s"
+  ],
+  "benefits": [
+    "Turns zero-yield idle on-chain cash into a short-duration government bond position.",
+    "24/7 settlement and transferability, which T+1 fund mechanics cannot offer.",
+    "Onchain composability: the token can be collateral, borrowed against, or swapped without leaving the wallet.",
+    "Backed by a regulated issuer, a qualified custodian, and a registered transfer agent — real institutional structure, not a rehypothecation promise.",
+    "Daily accrual means the NAV is knowable and an oracle can price it."
+  ],
+  "tradeoffs": [
+    "Effective liquidity is narrower than on-chain settlement implies: BUIDL redemption is T+0 only during US market hours and settles to USDC, not to a token.",
+    "Permissioned access (Reg D, qualified purchasers) means most retail users cannot hold it at all.",
+    "Secondary on-chain liquidity is thin compared with stablecoins; the token trades, but not at scale.",
+    "On-chain settlement can happen when the underlying market is closed, so NAV can move while no one can redeem.",
+    "Smart-contract and oracle risk is layered on top of fund, custodian, and transfer-agent risk — a four-deep stack.",
+    "Opaque fee structures: it is frequently not clear what the yield net of fees actually is."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 7,
+    "scalability": 7,
+    "decentralization": 3,
+    "composability": 7,
+    "liquidity": 5,
+    "simplicity": 8,
+    "privacy": 3
+  },
+  "known_attacks": [
+    "NAV/oracle manipulation: an attacker moves the reported price of the token so it can be bought cheap or borrowed against.",
+    "Redemption-window exploit: minting just before a market close and redeeming at an advantageous NAV.",
+    "Whitelist bypass by transferring to a pooled address that mixes eligible and ineligible holders.",
+    "Custodian or transfer-agent compromise, which is outside the contract's ability to prevent.",
+    "Bridge risk on cross-chain versions: a compromised messaging layer mints unbacked supply on the destination chain.",
+    "Yield-accounting bug where dividends accrue to a snapshot that an attacker can game by buying just before the accrual."
+  ],
+  "mitigations": [
+    "Use a reputable NAV oracle integrated with the transfer agent, and sanity-check it against the fund's reported yield.",
+    "Enforce the whitelist on every transfer path, with holder-count and accreditation checks evaluated before balances change.",
+    "Hold subscription proceeds as settled funds before issuing tokens; never mint against a pending subscription promise or uncleared transfer.",
+    "Redemption requires tokens delivered to the transfer agent's wallet before the cutoff; do not accept redemption requests after the window.",
+    "Enforce the 100/2000-holder limits on-chain by counting actual holders, where the fund is a Reg D security.",
+    "Cap cross-chain minting and verify supply accounting on each destination chain independently.",
+    "Document the fee load explicitly — '3.53% APY' and 'net yield to holder' are different numbers."
+  ],
+  "audit_checklist": [
+    "Does the token enforce the whitelist on every transfer, mint, and burn path?",
+    "Is the whitelist check performed before balances are written?",
+    "Are subscriptions settled (funds received and cleared) before tokens are minted against them?",
+    "Does redemption require tokens delivered to the transfer agent's address before the market cutoff?",
+    "Are holder-count and accreditation limits enforced on-chain rather than only off-chain?",
+    "How is NAV sourced, and what happens if the oracle is stale or manipulated?",
+    "Is cross-chain minting supply-capped and independently accounted on each destination?",
+    "Are the custodian, transfer agent, and issuer disclosed, and is the fund audited?"
+  ],
+  "related_patterns": ["tokenization", "real-estate-tokenization", "erc3643-compliance", "wormhole-messaging", "erc4626-vault", "oracle-pattern"],
+  "design_principles": [
+    "Back every token with a real, custodied asset — yield claims that are not backed are IOUs, not tokens.",
+    "Separate on-chain settlement from off-chain redemption windows and be honest about the difference.",
+    "Compliance belongs in the transfer path, not in the onboarding form.",
+    "Yield accrues by holding; the claim is the accrual, not a distribution call."
+  ],
+  "best_practices": [
+    "Compare products on custody, transfer agent, audit cadence, redemption window, and investor eligibility — not just headline APY.",
+    "Treat the on-chain token as a claim on a fund, and check the fund's prospectus before accepting it as collateral elsewhere.",
+    "Use the token as collateral only where an oracle for its NAV exists and is itself scrutinised.",
+    "Do not assume 24/7 on-chain settlement means 24/7 liquidity; the redemption window is real.",
+    "Verify the cross-chain supply accounting if the token is bridged, and prefer a messaging layer with a disclosed security model.",
+    "Document the net yield to the holder after all fees, not the portfolio yield."
+  ],
+  "ecosystem": [
+    "Securitize as issuer/tokenization provider and registered transfer agent for BUIDL and other vehicles (Apollo ACRED, Hamilton Lane/KKR funds); Franklin Templeton runs its own transfer-agent platform for BENJI",
+    "BlackRock BUIDL (Ethereum, Solana, Aptos, Arbitrum, Avalanche, Optimism, Polygon, BNB Chain and newer deployments such as Tempo) among the largest tokenized treasury funds",
+    "Hashnote USYC (Circle, post-January-2025 acquisition), Ondo OUSG/USDY, Franklin Templeton BENJI (FOBXX), Superstate/Invesco USTB, OpenEden TBILL as the main competitors",
+    "RWA.xyz as the market tracker for tokenized treasuries",
+    "Wormhole for cross-chain transfers, and DeFi protocols accepting these tokens as collateral"
+  ],
+  "references": [
+    "RWA.xyz, BlackRock USD Institutional Digital Liquidity Fund (BUIDL) — live analytics: $2.17B value, $1.00 NAV, qualified-purchaser eligibility — https://app.rwa.xyz/assets/BUIDL",
+    "Securitize, BlackRock USD Institutional Digital Liquidity Fund (BUIDL), Tokenized By Securitize, Surpasses $1B in AUM, 2025 — https://www.prnewswire.com/news-releases/blackrock-usd-institutional-digital-liquidity-fund-buidl-tokenized-by-securitize-surpasses-1b-in-aum-302401480.html",
+    "Wormhole, BlackRock and Securitize debut new BUIDL share class on Solana network with Wormhole interoperability, 2025 — https://wormhole.com/blog/blackrock-and-securitize-debut-new-buidl-share-class-on-solana-network-with",
+    "Circle, Circle Announces Acquisition of Hashnote and USYC Tokenized Money Market Fund, 2025 — https://www.circle.com/pressroom/circle-announces-acquisition-of-hashnote-and-usyc-tokenized-money-market-fund-alongside-strategic-partnership-with-global-trading-firm-drw",
+    "Hashnote/Circle, USYC Product Structuring docs: permissioned ERC-20, allowlist entitlements, OFAC oracle, Smart Contract Teller — https://usyc.docs.hashnote.com/overview/product-structuring",
+    "Franklin Templeton, Invest with Benji: FOBXX shares as BENJI tokens, transfer-agent recordkeeping on public chains — https://digitalassets.franklintempleton.com/benji/",
+    "Franklin OnChain U.S. Government Money Fund prospectus (SEC filing): 99.5% government securities policy, whitelist-gated permissioned blockchain transfer agent — https://www.sec.gov/Archives/edgar/data/1786958/000174177325000031/c485bpos.htm",
+    "Real World Token Space, Tokenized Treasuries: Compare BUIDL, USYC, USDY, 2026 — https://www.realworldtokenspace.com/tokenized-treasuries",
+    "Bank for International Settlements, Tokenisation of government bonds: assessment and roadmap, 2025 — https://www.bis.org/publications/bulletin-107-tokenisation-government-bonds-assessment-and-roadmap.pdf",
+    "Securitize, BlackRock Launches Its First Tokenized Fund, BUIDL, on the Ethereum Network, 2024 (unverified: compliant fetch returned HTTP 403; launch facts kept per blocked-fetch policy) — https://investors.securitize.io/news/news-details/2024/BlackRock-Launches-Its-First-Tokenized-Fund-BUIDL-on-the-Ethereum-Network-03-20-2024/default.aspx"
+  ],
+  "version": "1.1.0"
+}

@@ -1,0 +1,103 @@
+{
+  "name": "pull-over-push",
+  "aliases": ["pull-payment", "pull-payments", "withdrawal-pattern"],
+  "category": "security",
+  "layer": "execution",
+  "context": "A contract that distributes value to many recipients has a choice: push (call out to each recipient during one transaction) or pull (record a credit and let each recipient withdraw in their own transaction). Push is simpler to write and cheaper per recipient in isolation, but it hands execution control to every recipient inside the payout transaction. Since Istanbul repriced opcodes, the old 2300-gas stipend of `transfer`/`send` is no longer reliable, so current guidance forwards all gas via `call` — and a malicious recipient receiving a pushed call can then revert, consume gas, or re-enter the payer before its own accounting is updated. Pull inverts the direction of control: the payer never calls out, so a hostile recipient can only hurt themselves.",
+  "mechanism": "The payer maintains `mapping(address => uint256) credits`. `_asyncTransfer(payee, amount)` — or any internal accounting function — increments the credit instead of moving ether. The recipient later calls `withdrawPayments()`, which reads its own credit, zeroes it before transferring (checks-effects-interactions), checks the contract holds enough balance, and then forwards all gas to the recipient. Any account may call `withdrawPayments`, not only the payee, so a contract that cannot call back (a Safe, an exchange, an L2 bridge) can still be paid by a third party. Funds owed but not yet claimed remain in the contract, so the payout contract must have a sweep mechanism — and that sweep is exactly where users get left behind: in one reported case over 10% of users never claimed their balance within the claim window.",
+  "invariants": [
+    "The credited amount is set to zero before any value leaves the contract, so a re-entrant `withdrawPayments` sees a zero credit and cannot withdraw twice.",
+    "The contract's ether balance must cover the sum of all outstanding credits, or late withdrawals will revert for reasons unrelated to the claimant's own actions.",
+    "Sweeping unclaimed credits after a deadline must not be possible to front-run by the original claimant.",
+    "A payer's own state transitions must not depend on the successful completion of any single recipient's withdrawal."
+  ],
+  "participants": [
+    {"role": "Payer contract", "responsibility": "Computes entitlements, records credits, and holds the escrowed balance."},
+    {"role": "Escrow / PullPayment holder", "responsibility": "Holds funds so a credit cannot be invalidated by other payout logic in the payer."},
+    {"role": "Payee / claimant", "responsibility": "Initiates the withdrawal and pays the gas for it."},
+    {"role": "Third-party withdrawer", "responsibility": "May call withdrawPayments on behalf of a payee that cannot call back itself."}
+  ],
+  "use_cases": [
+    "Airdrops and distributions to thousands of addresses in one transaction",
+    "Marketplace payouts where a buyer's contract may not be able to receive a callback",
+    "Bounty and reward systems with heterogeneous recipients",
+    "Any loop that calls out to addresses it does not control"
+  ],
+  "benefits": [
+    "Eliminates reentrancy in the payer's own state transition: the payer never performs an external call there, though the withdraw function itself still forwards all gas and must follow checks-effects-interactions.",
+    "One failing recipient no longer reverts the entire batch — failures are isolated to that recipient's own withdrawal.",
+    "Removes gas-griefing of the payout transaction itself.",
+    "Claims can be batched by third parties, so contracts that cannot call back still get paid.",
+    "Cheaper when many recipients share one funding transaction, because the expensive path is paid once by whoever claims."
+  ],
+  "tradeoffs": [
+    "Requires an extra transaction per recipient, which is a real UX and gas cost the payer cannot control.",
+    "Unclaimed funds sit idle; a claim deadline introduces a sweeper and a front-running surface.",
+    "Incentive problems: users may never bother to withdraw if the amount is small, which changes the economics of the distribution.",
+    "Not a substitute for checks-effects-interactions everywhere — the withdraw function itself still forwards all gas and can be re-entered into other functions.",
+    "ERC-20 payouts do not benefit automatically, since `transfer` does not execute receiver code; token pull payments must be built explicitly."
+  ],
+  "quality_attributes": {
+    "security": 9,
+    "cost_efficiency": 6,
+    "scalability": 8,
+    "decentralization": 7,
+    "composability": 6,
+    "liquidity": 5,
+    "simplicity": 8,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Reentrancy via a recipient's `receive()` or fallback function calling back into the payer before credits are zeroed.",
+    "Denial of service: a single recipient whose fallback reverts causes the whole batch push transaction to revert.",
+    "Gas griefing: a recipient consumes the payout transaction's gas budget to force out-of-gas for everyone.",
+    "Front-running the claim window: an attacker claims on behalf of a victim to a destination they control if the withdraw path lets the caller choose the recipient.",
+    "Unclaimed-balance capture: if the sweep function is not access-controlled, anyone can sweep credits after the deadline."
+  ],
+  "mitigations": [
+    "Zero the credit before transferring, and follow checks-effects-interactions in `withdrawPayments`.",
+    "Forward all gas (the pre-Istanbul 2300-gas stipend is no longer a reliable mitigation and its use is discouraged).",
+    "Allow anyone to call `withdrawPayments` but always pay to `msg.sender`-derived payee address, never to an arbitrary caller-supplied recipient.",
+    "Guard the sweeper with access control and emit an event per sweep; document the claim deadline clearly.",
+    "Apply `nonReentrant` to the withdraw function if other stateful functions exist in the same contract.",
+    "For ERC-20 distributions, implement an explicit pull-token escrow rather than assuming ERC-20 transfer is safe."
+  ],
+  "audit_checklist": [
+    "Does every payout loop credit an internal mapping rather than performing a `call`/`transfer`?",
+    "Is the credited balance zeroed before any value transfer in the withdrawal path?",
+    "Can a hostile recipient cause the whole distribution transaction to revert? If yes, the pattern is not actually pull.",
+    "Is `withdrawPayments` callable by third parties, and does it always pay the original payee?",
+    "Is there an unclaimed-balance sweep, is it access-controlled, and is its deadline front-running safe?",
+    "Are `payable` fallback/receive functions of the payer protected against re-entrancy into other stateful functions?",
+    "For token distributions, is there a separate pull-token mechanism rather than relying on ERC-20 `transfer`?"
+  ],
+  "related_patterns": ["reentrancy-guard", "checks-effects-interactions", "timelock", "smart-contract-pattern"],
+  "design_principles": [
+    "Never hand execution control to an untrusted party inside a state transition.",
+    "Isolate failures: one participant's problem should not become everyone's problem.",
+    "Let the party that benefits from a transfer pay for it.",
+    "Make the credit ledger the single source of truth; transfers are an implementation detail of claiming."
+  ],
+  "best_practices": [
+    "Do not depend on OpenZeppelin's PullPayment in new code — it was removed in Contracts v5.0; implement an explicit credit-then-claim ledger (or pin Contracts 4.x) with checks-effects-interactions in the withdraw path.",
+    "Document the claim deadline prominently; publish a claim front end and consider a notification round.",
+    "Use a sweeper with an explicit access role and emit an event with the total swept.",
+    "Keep the withdraw path separate from any function that holds other invariants.",
+    "Measure the actual claim rate in pilots; below roughly 90% claimed, the distribution design is likely wrong.",
+    "Never use a 2300-gas stipend as the reentrancy mitigation in new code."
+  ],
+  "ecosystem": [
+    "OpenZeppelin Contracts 4.x `PullPayment` as the historical reference implementation (removed in v5.0)",
+    "Airdrop tools that adopt pull disbursement to survive hostile claimers",
+    "ConsenSys Smart Contract Best Practices guidance on favouring pull over push",
+    "Marketplace payout modules and bounty systems built on credit-then-claim accounting"
+  ],
+  "references": [
+    "Francisco Giordano, Reentrancy After Istanbul, 2019 — https://www.openzeppelin.com/news/reentrancy-after-istanbul",
+    "OpenZeppelin, Security — PullPayment, 2024 — https://docs.openzeppelin.com/contracts/4.x/api/security",
+    "ConsenSys Diligence Smart Contract Best Practices, Denial of Service — Favor pull over push — https://consensysdiligence.github.io/smart-contract-best-practices/attacks/denial-of-service/",
+    "fravoll, Pull over Push (Solidity Patterns), 2021 — https://github.com/fravoll/solidity-patterns/blob/master/docs/pull_over_push.md",
+    "Ethereum Community and ethereum-org-website maintainers, Pull over push discussion, 2023 — https://github.com/ethereum/ethereum-org-website/discussions/10599"
+  ],
+  "version": "1.0.0"
+}

@@ -1,0 +1,114 @@
+{
+  "name": "smart-contract-pattern",
+  "aliases": ["proxy-pattern", "delegatecall-pattern", "minimal-proxy", "clone-pattern", "upgradeable-proxy", "diamond-proxy"],
+  "category": "developer-tooling",
+  "layer": "execution",
+  "context": "Deploying a contract costs gas proportional to its bytecode, and deployed code is immutable. That creates two recurring problems. First, a system that needs thousands of instances (pool pairs, wallets, vaults, token-bound accounts) pays deployment cost N times. Second, a system that discovers bugs after deployment has no way to fix its code without migrating state and breaking every integration. Both are solved by the same primitive: a small contract that `DELEGATECALL`s into an implementation, so the code that executes runs in the caller's storage context. ERC-1167 fixes the implementation address in the bytecode for cheap, non-upgradeable clones; a transparent/UUPS proxy keeps the address in storage and adds an upgrade path; a diamond routes to facets selected by function selector.",
+  "mechanism": "`DELEGATECALL` executes the implementation's code against the proxy's own storage, balance, and address, while `msg.sender` and `msg.value` are preserved from the original call. ERC-1167 encodes the implementation address directly into the clone's 45 bytes of runtime code, so the proxy needs no SLOAD to find it, deployment costs roughly 40-70k gas instead of hundreds of thousands, and the behaviour is deliberately immutable. Because clones of one implementation are byte-identical apart from the embedded address, CREATE2-based factories can predict each clone's address from factory address, salt, and init-code hash; a vanity implementation address with leading zero bytes shrinks the runtime code further via a shorter pushN. ERC-7511 is the PUSH0-optimised variant (Shanghai), saving 200 gas at deployment and 5 at runtime by replacing DUPs with PUSH0. Upgradeable variants instead store the implementation in a proxy storage slot (EIP-1967) with an admin, and ERC-7201 namespaces slots for upgrade-safe layout. Diamonds (EIP-2535) go further: they keep a facet mapping from 4-byte selector to facet address, so a diamond can expose an unbounded function set without hitting the 24KB contract size limit.",
+  "invariants": [
+    "`DELEGATECALL` MUST forward all remaining gas and bubble up revert data, or the clone silently swallows failures.",
+    "The implementation contract MUST NOT assume it is being called directly — storage slot 0, the contract balance, and `address(this)` all belong to the proxy.",
+    "Proxy and implementation MUST have compatible storage layouts; any reordering of state variables silently corrupts data.",
+    "The upgrade authority MUST be a multisig or governance contract, never an EOA, and SHOULD provide a path to renounce upgrades where the design allows it.",
+    "Clone creation MUST NOT collide under CREATE2 — the salt must include a per-clone discriminator (the factory/deployer address is already part of the CREATE2 address preimage).",
+    "Initialisation MUST happen atomically in the creation transaction (init code or a factory call), never in a separate step that leaves a vulnerable window."
+  ],
+  "participants": [
+    {"role": "Implementation / logic contract", "responsibility": "Holds the executable logic and is shared by every proxy or clone."},
+    {"role": "Proxy / clone", "responsibility": "Forwards all calls to the implementation via DELEGATECALL and owns the state."},
+    {"role": "Factory", "responsibility": "Deploys clones deterministically and initialises them in the same transaction."},
+    {"role": "Upgrade admin", "responsibility": "Holds the authority to repoint the implementation (UUPS/transparent proxies only)."}
+  ],
+  "use_cases": [
+    "Deploying many identical instances cheaply — OpenZeppelin's UniswapV2FactoryClones demo deploys pairs via ERC-1167 clones, saving ~1.8M gas per pair in its benchmark (the real Uniswap V2 factory deploys full pair contracts)",
+    "Counterfactual smart contract wallets and accounts that must be deployable in the first transaction (EIP-4337 factories)",
+    "Token-bound accounts in ERC-6551, which are ERC-1167 clones with the token address, token id, chain id, and salt appended as immutable bytecode",
+    "Upgradeable protocol deployments where the implementation must be fixable",
+    "Contracts exceeding the 24KB size limit, addressed by facet routing in a diamond"
+  ],
+  "benefits": [
+    "Deployment cost drops by an order of magnitude for large instance counts — measured at 209,109 gas for a clone vs 1,179,977 for naive deployment of the same ERC-20 in OpenZeppelin's benchmark.",
+    "Implementation logic can be audited once and shared, which is a security property as much as a cost one.",
+    "Counterfactual addresses let users receive assets at an address before any code exists there.",
+    "Clones are bytecode-identical, so explorers and analytics tools can detect them reliably rather than guessing.",
+    "Upgradeability lets a protocol ship fixes without migrating state or breaking integrations."
+  ],
+  "tradeoffs": [
+    "Each call adds a DELEGATECALL hop with a small permanent gas overhead, which accumulates over a system's lifetime.",
+    "Upgradeable proxies introduce a privileged role: a compromised admin can install arbitrary logic over existing user state.",
+    "Storage-layout mismatch between implementation versions silently corrupts state — the failure mode is invisible in tests that deploy both at once.",
+    "Clones are deliberately immutable (ERC-1167): a bug in the implementation cannot be patched for existing clones.",
+    "The implementation address is a trust anchor; for clones it is a constant, so verifying which implementation backs an address requires reading bytecode.",
+    "Diamond facets introduce function-selector routing that complicates auditing and can hide upgradeable functions."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 9,
+    "scalability": 8,
+    "decentralization": 7,
+    "composability": 9,
+    "liquidity": 5,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Uninitialized proxy/clone: a clone deployed but not initialised lets an attacker claim ownership before the legitimate deployer calls the initializer.",
+    "Storage-layout collision between implementation versions silently overwrites unrelated state on upgrade.",
+    "Admin key compromise on an upgradeable proxy, handing an attacker control of all proxied state.",
+    "Function-selector clash in a diamond, where a facet's selector shadows a diamond-level function (or two facets claim the same selector), silently rerouting calls to the wrong code.",
+    "Implementation address drift: an EIP-1167 clone pointing at an implementation that was later upgraded or self-destructed leaves the clone in an undefined state.",
+    "Unprotected initializer or a public constructor that leaves the contract in a privileged state."
+  ],
+  "mitigations": [
+    "Use initialiser guards (`initializer` modifier with a one-shot check) and initialise in the creation transaction.",
+    "Follow the storage-layout rules in the upgradeable-contracts variant of OpenZeppelin, including ERC-7201 namespaced slots, and test upgrades against deployed fixtures.",
+    "Make the upgrade admin a multisig or timelocked governance, and provide a renounce path.",
+    "Prefer immutable ERC-1167 clones where no upgrade is needed; the immutability is a feature, not a limitation.",
+    "Verify the implementation address a clone resolves to by inspecting its bytecode, not by trusting a registry.",
+    "Document the implementation address and its upgrade policy for every clone family you deploy."
+  ],
+  "audit_checklist": [
+    "Is every clone/proxy initialised atomically with creation, and is the initializer protected against re-entry?",
+    "Is the upgrade authority a multisig or governance, and can it be renounced?",
+    "Are storage layouts identical (and in the same order) across every implementation version?",
+    "Does the proxy forward all gas and bubble revert data?",
+    "Are clone addresses deterministic and collision-free under CREATE2 (salt includes a per-clone discriminator)?",
+    "Is the implementation address verified and published for each clone family?",
+    "For diamonds: are function selectors unique across facets, and is the facet routing table itself access-controlled?",
+    "Does the implementation assume `address(this)` is itself anywhere `msg.sender` or balance is checked?"
+  ],
+  "related_patterns": ["clone-factory-eip1167", "create2-deterministic", "erc6551-tba", "erc4337", "user-operations-erc4337", "reentrancy-guard", "timelock", "erc4626-vault"],
+  "design_principles": [
+    "Separate code identity from state identity — the proxy owns the state, the implementation owns the logic.",
+    "Make the delegation explicit and inspectable: a fixed implementation in bytecode is verifiable, an opaque proxy is not.",
+    "Choose immutability or upgradeability deliberately; do not pay for an upgrade admin you never intend to use.",
+    "Initialisation is part of construction, never a follow-up transaction."
+  ],
+  "best_practices": [
+    "Use OpenZeppelin's `Clones` library rather than hand-writing the 45-byte bytecode.",
+    "Use `cloneDeterministic` for counterfactual addresses and `predictDeterministicAddress` for frontend address derivation.",
+    "Deploy an implementation at a vanity address with leading zero bytes to shrink clone runtime code further.",
+    "On Shanghai-and-later chains prefer ERC-7511 (PUSH0) clones over classic ERC-1167.",
+    "For upgradeable systems, use the upgradeable variants of every OpenZeppelin contract and run upgrade simulations in CI.",
+    "Verify clones with a bytecode probe rather than trusting an external registry."
+  ],
+  "ecosystem": [
+    "ERC-1167 Minimal Proxy Contract as the standard clone bytecode",
+    "ERC-7511 Minimal Proxy Contract with PUSH0 as the Shanghai-optimised variant",
+    "OpenZeppelin `Clones` library and `TransparentUpgradeableProxy` / UUPS patterns",
+    "EIP-1967 proxy storage slots and ERC-7201 namespaced storage",
+    "EIP-2535 Diamond Standard for size-limit-busting facet routing",
+    "Uniswap V2 factory and Argent wallet factory as early clone adopters"
+  ],
+  "references": [
+    "Peter Murray, Nate Welch, Joe Messerman, ERC-1167: Minimal Proxy Contract, 2018 — https://eips.ethereum.org/EIPS/eip-1167",
+    "ERC-7511: Minimal Proxy Contract with PUSH0, 2022 — https://ercs.ethereum.org/ERCS/erc-7511",
+    "Jayden Windle, Benny Giang, Steve Jang, Druzy Downs, Raymond Huynh, Alanah Lam, Wilkins Chung, Paul Sullivan, ERC-6551: Non-fungible Token Bound Accounts, 2023 — https://github.com/ethereum/ERCs/blob/master/ERCS/erc-6551.md",
+    "OpenZeppelin, contracts/proxy/Clones.sol, 2023 — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v4.7.3/contracts/proxy/Clones.sol",
+    "OpenZeppelin Workshops, 02-contracts-clone gas benchmarks, 2021 — https://github.com/OpenZeppelin/workshops/tree/master/02-contracts-clone",
+    "Nick Mudge, ERC-2535: Diamonds, Multi-Facet Proxy, 2020 — https://eips.ethereum.org/EIPS/eip-2535",
+    "Santiago Palladino, Francisco Giordano, Hadrien Croubois, ERC-1967: Proxy Storage Slots, 2019 — https://eips.ethereum.org/EIPS/eip-1967",
+    "Francisco Giordano, Hadrien Croubois, Ernesto Garcia, Eric Lau, ERC-7201: Namespaced Storage Layout, 2023 — https://eips.ethereum.org/EIPS/eip-7201"
+  ],
+  "version": "1.0.0"
+}

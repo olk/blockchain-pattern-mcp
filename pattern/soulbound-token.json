@@ -1,0 +1,110 @@
+{
+  "name": "soulbound-token",
+  "aliases": ["sbt", "non-transferable-token", "account-bound-token", "attestation-token"],
+  "category": "identity",
+  "layer": "identity",
+  "context": "Many real-world facts about a person or an organisation are not transferable: a degree, a professional licence, a compliance clearance, a membership record, a vaccination certificate. Representing these as ordinary NFTs is misleading, because an NFT implies an owner who can sell it. Soulbound tokens make non-transferability the defining property: the token is issued to an address and stays there, turning a wallet into a verifiable, composable credential. The tension is that a permanently non-transferable binding is also a permanent loss if the holder's key is compromised or rotated, which is why every serious SBT standard pairs non-transferability with an explicit burn-and-reissue path.",
+  "mechanism": "The base is ERC-721 with transfer functions that revert, so wallets and indexers can distinguish a soulbound token from a broken NFT. ERC-5192 adds `locked(tokenId)` returning whether the token is soulbound, so a verifier can check the property instead of attempting a transfer. ERC-5484 ('Consensual Soulbound Tokens') adds the missing half: the issuer and receiver agree before issuance on an immutable `burnAuth` enum — `IssuerOnly` (e.g. a loan record), `OwnerOnly` (a paid membership), `Both` (a credential), `Neither` (a credit history) — and the enum is fixed at issuance. An `Issued` event is emitted alongside the standard `Transfer` event so indexers can distinguish an SBT issuance without breaking ERC-721 compatibility. ERC-5516 generalises to multi-owner, semi-fungible issuance to cohorts, deriving the token id deterministically from `(msg.sender, metadataURI)` to prevent front-running. ERC-5114 badges bind to another NFT rather than a wallet and can never be moved or revoked by the minter either. ERC-6239 attaches RDF triples to make the credential semantically machine-readable.",
+  "invariants": [
+    "Every transfer function MUST revert for a token whose burn authority has not been triggered; a silently-failing transfer is indistinguishable from a broken contract.",
+    "The burn authorisation MUST be declared before issuance, shown to the receiver, and immutable thereafter.",
+    "A verifier MUST be able to determine soulbound-ness via `locked(tokenId)` or the ERC-5484 interface, not by attempting a transfer.",
+    "Re-issuance after a burn MUST go through the same issuer path, so a credential can never be forged by anyone but the issuer.",
+    "An SBT MUST be bound to a persona, not to a permanent human: the ERC-5114 specification is explicit on this point."
+  ],
+  "participants": [
+    {"role": "Issuer", "responsibility": "Creates the token, declares the burn authorisation, and may be responsible for re-issuance or revocation."},
+    {"role": "Holder / recipient", "responsibility": "Owns the token permanently unless it is burned, and may be able to burn it themselves."},
+    {"role": "Verifier", "responsibility": "Checks the issuer, the metadata, and the contract address out of band before trusting a credential."},
+    {"role": "Key rotation path", "responsibility": "Burn-and-reissue mechanism that lets a holder move a credential to a new address."}
+  ],
+  "use_cases": [
+    "Academic credentials issued to a graduating class",
+    "Professional and regulatory licences with an issuer-controlled revocation",
+    "Memberships that should expire rather than be sold (OwnerOnly burn)",
+    "Compliance attestations and KYC status",
+    "On-chain reputation or contribution records that cannot be traded"
+  ],
+  "benefits": [
+    "Credentials become composable: a DeFi protocol can gate on a licence without a bespoke integration.",
+    "Non-transferability is machine-checkable, so a verifier does not have to trust the issuer's off-chain claims.",
+    "Multi-owner issuance (ERC-5516) lets a whole cohort be credentialed in one transaction.",
+    "The burn-authorisation model handles revocation honestly instead of pretending a permanent credential never needs to be withdrawn.",
+    "Backwards compatible with ERC-721 tooling via the parallel `Issued` event."
+  ],
+  "tradeoffs": [
+    "Key loss means credential loss — the holder cannot move the SBT, only burn and have it reissued.",
+    "Credentials are as trustworthy as their issuer; a compromised issuer key can extend or re-issue credentials.",
+    "Any issuer can mint a conforming contract; verifiers must obtain the contract address out of band or a forged credential passes every structural check.",
+    "Revocation is issuer-side and therefore coercive — an issuer can remove a credential unilaterally when the burn authority allows.",
+    "Wallet UX still under-supports SBTs: wallets treat them as NFTs and show them as collectibles rather than credentials.",
+    "Privacy is inverted: binding a credential to an address publishes that association on-chain permanently."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 6,
+    "scalability": 6,
+    "decentralization": 5,
+    "composability": 7,
+    "liquidity": 2,
+    "simplicity": 6,
+    "privacy": 3
+  },
+  "known_attacks": [
+    "Impersonation: an attacker deploys a conforming SBT contract with metadata that imitates a legitimate issuer; `deriveTokenId` and `issuerOf` return attacker-controlled values that pass structural checks.",
+    "Issuer key compromise extending existing credentials via re-issuance.",
+    "Over-scoping metadata: putting sensitive personal data in an on-chain SBT that is permanently public and un-deletable.",
+    "Batch issuance ambiguity where a partial success in `issue` leaves observers unsure which addresses were actually credentialed.",
+    "Renunciation bypass via a new tokenId derived from a different metadataURI, re-attaching a credential the holder renounced."
+  ],
+  "mitigations": [
+    "Verifiers MUST obtain the contract address out of band — a known deployment registry or a signed issuer statement — and must never accept an address supplied alongside the credential.",
+    "Verifiers should compute the expected tokenId as `deriveTokenId(expectedIssuer, expectedMetadataURI)` and compare `issuerOf` against the expected issuer.",
+    "Use multisig or smart-contract wallets as the issuing `msg.sender` so issuer identity is governance-bound rather than an EOA.",
+    "Make issuance atomic: revert the whole `issue` call if any recipient already holds or has renounced the tokenId.",
+    "Treat on-chain SBT metadata as public and permanent — put only what is intended to be public there.",
+    "Implement burn-and-reissue as the documented key-rotation path, and tell holders it exists."
+  ],
+  "audit_checklist": [
+    "Do all transfer functions revert, and does `locked(tokenId)` report the correct value?",
+    "Is the burn authorisation declared before issuance and immutable afterwards (ERC-5484)?",
+    "Is an `Issued` event emitted alongside `Transfer`, and do indexers process both?",
+    "Is tokenId derivation deterministic from (msg.sender, metadataURI) where the spec requires it?",
+    "Is issuance atomic — does one already-credentialed recipient revert the whole batch?",
+    "Can the holder burn and be reissued to a new address, and is that documented for key rotation?",
+    "Are issuers multisig or contract-controlled rather than single EOAs?",
+    "Does the contract leak sensitive data in metadata, URI, or events?"
+  ],
+  "related_patterns": ["erc6551-tba", "erc721", "erc721-burnable", "erc721a", "royalty-enforcement", "real-estate-tokenization"],
+  "design_principles": [
+    "Non-transferability must be a checkable property, not an absence of implementation.",
+    "Issuance is consensual: both issuer and receiver agree to the burn authority before the token exists.",
+    "Bind to a persona, not to a person — keys get lost and rotated, identities do not.",
+    "A credential must be verifiable by someone who does not trust the issuer's client."
+  ],
+  "best_practices": [
+    "Implement ERC-5192 (`locked`) and ERC-5484 (`burnAuth`) together so verifiers have both the property and the policy.",
+    "Use ERC-5516 for cohort issuance to avoid one transaction per recipient and to derive ids deterministically.",
+    "Keep the issuing address a multisig so credentials are governance-bound.",
+    "Document the out-of-band verification path for your credential — integrators cannot infer trust from the contract alone.",
+    "Design the burn/reissue flow first; it is the key-rotation story and users need to know it exists.",
+    "Store only public metadata on-chain; anything sensitive belongs behind a credential presentation, not an SBT field."
+  ],
+  "ecosystem": [
+    "ERC-5192 Minimal Soulbound Token interface",
+    "ERC-5484 Consensual Soulbound Tokens with the BurnAuth enum",
+    "ERC-5516 Soulbound Multi-owner Tokens for cohort issuance",
+    "ERC-5114 Soulbound Badge for NFT-bound credentials",
+    "ERC-6239 Semantic Soulbound Tokens with RDF metadata",
+    "ERC-6551 Token Bound Accounts so an SBT can own assets and act on-chain"
+  ],
+  "references": [
+    "Tim Daubenschütz and Anders, ERC-5192: Minimal Soulbound NFTs, 2022 — https://ercs.ethereum.org/ERCS/erc-5192",
+    "ERC-5484: Consensual Soulbound Tokens, 2023 — https://ercs.ethereum.org/ERCS/erc-5484",
+    "Lucas Martín Grasso Ramos and Matias Arazi, ERC-5516: Soulbound Multi-owner Tokens, 2022 — https://eips.ethereum.org/EIPS/eip-5516",
+    "ERC-5114: Soulbound Badge, 2023 — https://ercs.ethereum.org/ERCS/erc-5114",
+    "Jessica Chang, ERC-6239: Semantic Soulbound Tokens, 2022 — https://eips.ethereum.org/EIPS/eip-6239",
+    "Jayden Windle, Benny Giang, Steve Jang, Druzy Downs, Raymond Huynh, Alanah Lam, Wilkins Chung, Paul Sullivan, ERC-6551: Non-fungible Token Bound Accounts, 2023 — https://ercs.ethereum.org/ERCS/erc-6551"
+  ],
+  "version": "1.0.0"
+}

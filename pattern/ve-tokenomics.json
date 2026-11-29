@@ -1,0 +1,137 @@
+{
+  "name": "ve-tokenomics",
+  "aliases": ["vote-escrowed-tokenomics", "vecrv-model", "gauge-directed-emissions", "lock-weighted-governance"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "A DeFi protocol that mints inflationary emissions needs to decide where they go, and plain token governance fails at this: a one-token-one-vote holder who has never provided liquidity has the same say as one who supplied all of it, and short-term speculators vote the same as committed participants. Vote-escrowed tokenomics inverts that. A holder locks the protocol token for a chosen term; in return they receive a non-transferable, linearly decaying balance — veTOKEN — whose size is amount × years-remaining ÷ maxYears. That balance is the only thing that votes and the only thing that earns. Because veTOKEN decays toward zero as the lock expires, voting power is continuously re-priced by time remaining: a holder with one week left has almost no influence, while one with four years has full influence. Curve launched this with veCRV in 2020 and it became the template for a large family of protocols.",
+  "mechanism": "VotingEscrow holds locked tokens and tracks each account's weight as a linear function `w_i(t) = slope_i * (t_unlock - t)`, recorded as a (bias, slope) pair in `user_point_history`; the global supply `W(t)` gets its own (bias, slope) in `point_history`, and every write bumps a global `epoch`. Expiries are rounded down to whole weeks and scheduled in advance in `slope_changes`, so no user ever has to check in periodically and reads are proportional to weeks elapsed rather than to the number of users — the contract never iterates holders. veCRV is deliberately not a real ERC-20: its 'balance' is a decaying weight, not a transferable amount. On top of the escrow sit three consumers. (1) Gauge weight voting: users allocate veCRV across gauges; weights are snapshotted at the start of each weekly epoch, and the GaugeController records per-gauge (bias, slope) points with changes scheduled for the next epoch — a change is stored once and takes effect a week later, so a user's cost scales with weeks elapsed, not with other users' interactions. (2) Emission routing: the Minter mints CRV per gauge in proportion to gauge weight; gauge weights then decide which pools receive the protocol's inflation. (3) Boost: a user's working balance is scaled by `min(2.5, 1 + 1.5 * (veCRV_user / veCRV_total) / (value_user / value_gauge))`, evaluated at the last user action and held until the next one — locking raises your share of emissions, and because the weight is snapshotted at an action, someone can 'kick' a user by checkpointing them after their lock expires and collapsing their boost. Because the decay is continuous, the voting supply shrinks automatically as locks expire, and gauge voting uses an epoch snapshot plus a per-gauge cooldown (10 days on Curve) rather than a per-tick read.",
+  "invariants": [
+    "veTOKEN is non-transferable and cannot be withdrawn before `unlock_time`; locking is one-way until expiry.",
+    "Voting power equals locked amount × years-remaining ÷ maxYears, decaying linearly to zero at expiry — it is a weight, never an owned quantity.",
+    "veTOKEN balance MUST equal zero once the lock has expired; a stale nonzero balance is a fund-locking bug.",
+    "An account has at most one lock; more tokens can be added and the term extended, but expiry is not shortened.",
+    "Unlock times are rounded down to whole weeks, and slope changes are pre-scheduled — reads are proportional to missed weeks, never to the holder count.",
+    "Gauge weight votes take effect at the next epoch boundary and can be changed at most once per cooldown period per gauge; a vote is never applied retroactively.",
+    "Boost is bounded by 2.5x and is computed from a snapshot taken at the user's last action, so it does not drift continuously.",
+    "A boost calculation must not leave a user's boost above the raw balance — `b*_u = min(0.4*b_u + 0.6*S*(w_i/W), b_u)` caps at `b_u`."
+  ],
+  "participants": [
+    {"role": "Locker / veTOKEN holder", "responsibility": "Locks tokens for a term, receives decaying voting power, and re-locks (adding or extending) to maintain or grow it."},
+    {"role": "VotingEscrow contract", "responsibility": "Holds the locked tokens and serves w_i(t) and W(t) for any timestamp from bias/slope history without iterating users."},
+    {"role": "GaugeController", "responsibility": "Holds gauge weights and types, schedules epoch-boundary changes, and exposes the current weights used by the Minter."},
+    {"role": "Liquidity gauge", "responsibility": "Tracks a user's staked LP balance over time and streams the emissions its weight earns, adjusted by the user's boost."},
+    {"role": "Minter", "responsibility": "Mints new protocol tokens at a rate determined by gauge weights and distributes them to stakers."},
+    {"role": "Boost calculator", "responsibility": "Computes the ≤2.5x multiplier from a user's share of the gauge's voting supply relative to their share of staked value."}
+  ],
+  "use_cases": [
+    "Directing a protocol's inflation to specific pools or markets rather than letting it follow raw TVL",
+    "Aligning governance with capital provision — only lockers vote, and locking requires giving up liquidity for a term",
+    "Boosting rewards for long-term locked holders without a separate loyalty program",
+    "Splitting protocol revenue among the governance participants who have locked",
+    "Creating a secondary market for governance attention: bribes market pays votes, and gauge weight becomes the asset being bought"
+  ],
+  "avoid_when": [
+    "You need liquid governance power — veTOKEN cannot be sold, delegated, or transferred, so it cannot be used as collateral and creates a hard illiquidity",
+    "Users will not lock: without committed capital there is no gauge weight, no boost, and no emissions routing",
+    "Governance must be fast — a term measured in weeks is incompatible with emergency decisions",
+    "You need vote delegation or transferability, which the model deliberately removes",
+    "Supply is unbounded and you want per-user voting power to be stable — the total voting supply shrinks continuously as locks expire, so a holder's relative weight drifts without any action"
+  ],
+  "anti_patterns": [
+    "Treating veTOKEN as an ERC-20 balance — it is a decaying weight; sending it or expecting a fixed amount is a category error",
+    "Reading every holder on demand instead of keeping bias/slope history and scheduled slope changes, which turns an O(1) read into an O(n) one",
+    "Not rounding unlock times to whole weeks, which reintroduces per-user bookkeeping and breaks the bounded-read property",
+    "Applying gauge weight votes immediately instead of at the next epoch boundary, which destroys the 'cost per user is independent of other users' property",
+    "Allowing vote resets as a way to lower weight — on Curve, writing 0% triggers the cooldown, so a weight change must be a direct new value (80% → 60%, never 80% → 0% → 60%)",
+    "Recomputing boost continuously instead of snapshotting at the last user action — which also makes the boost kickable by anyone, a feature with real strategic value",
+    "Ignoring L2 veCRV oracles when computing a gauge's voting supply, so Ethereum locks are credited to L2 gauges that do not benefit from them"
+  ],
+  "known_attacks": [
+    "Gauge-weight bribery market abuse — veCRV is concentrated among protocols that buy votes, so 'organic' weights can be purchased with the token's own emissions",
+    "Boost kick griefing — anyone can call a checkpoint for a user whose lock has expired, collapsing their boost to zero and re-routing rewards to everyone else",
+    "Weight-churn manipulation — changing a gauge weight more often than the cooldown requires, or splitting weight changes around an epoch boundary to influence a specific week's emissions",
+    "Cross-chain veTOKEN accounting — L2 gauges rely on an L2 veCRV oracle, which lags Ethereum locks; a stale oracle misprices boosts and weights",
+    "Lock-expiry cliff — if many locks expire simultaneously, total voting supply collapses and the remaining holders' relative weight jumps without any action on their part",
+    "Inflation capture — a user who locks early and holds LP gains the largest boost, so a small number of early lockers can dominate the boost distribution"
+  ],
+  "mitigations": [
+    "Require a deposit when creating a proposal and allow a challenge window before execution, so a gauge-weight change that only benefits one proposer can be contested",
+    "Document the boost kick as intended behaviour and let users checkpoint deliberately; do not treat it as a bug to be patched away",
+    "Enforce the per-gauge cooldown in the GaugeController contract and validate that every submitted weight change respects it",
+    "Use a consistent, documented L2 voting-supply oracle policy and surface its staleness to users in the boost calculator",
+    "Publish the full bias/slope and slope_changes history so the voting supply at any timestamp is independently auditable",
+    "Evaluate boost parameters (the 0.4/0.6 interpolation and 2.5x cap) against real distribution data before launch rather than copying them blindly"
+  ],
+  "audit_checklist": [
+    "Is `balanceOf` zero once the lock has expired, and is `unlock_time` rounded down to a whole week?",
+    "Is the (bias, slope) history sufficient to serve `balanceOfAt` and `totalSupplyAt` for any timestamp without iterating users?",
+    "Are slope changes pre-scheduled in `slope_changes` for every future expiry, so reads stay proportional to weeks elapsed?",
+    "Is there exactly one lock per account, with add/extend but never shorten?",
+    "Are gauge weight changes applied only at epoch boundaries, and is the per-gauge cooldown enforced in the contract?",
+    "Is the boost capped at 2.5x and never above the user's raw balance (`min(..., b_u)`)?",
+    "Does the boost calculation use the weight snapshot at the user's last action rather than live weight?",
+    "Is the L2 voting-supply oracle's staleness bounded and surfaced, or can it be manipulated to inflate boosts?",
+    "Are proposal deposits and a challenge period required before gauge weights can be changed?",
+    "Can the SmartWalletChecker (or its replacement) be used to restrict or arbitrarily allow contract lockers?"
+  ],
+  "related_patterns": ["erc20-votes", "conviction-voting", "erc4626-vault", "snapshot-governance", "on-chain-governance"],
+  "design_principles": [
+    "Price commitment in the voting unit itself — a token that decays makes time the scarce resource, not balance",
+    "Separate the economic claim from the voting weight: veTOKEN is deliberately not a transferable token",
+    "Make state O(1) to read: bias/slope history plus scheduled changes, so reads scale with elapsed time rather than participant count",
+    "Defer rather than recompute — epoch-boundary application of weight changes makes a user's cost independent of other users' activity",
+    "Snapshot derived quantities at user actions; continuous recomputation is both more expensive and strategically worse"
+  ],
+  "best_practices": [
+    "Keep the bias/slope history and pre-scheduled slope changes; never iterate holders to compute total voting supply",
+    "Round unlock times down to whole weeks and apply gauge weight changes only at the next epoch",
+    "Enforce the per-gauge change cooldown in the contract, and never implement a weight change by resetting to zero first",
+    "Let users see their boost before they deposit and explain that boosts are snapshotted at the last action",
+    "Document the L2 voting-supply oracle policy and its staleness",
+    "Add proposal deposits plus a challenge period around gauge-weight changes",
+    "Verify the boost formula caps at 2.5x and never exceeds the user's raw balance"
+  ],
+  "ecosystem": [
+    "Curve VotingEscrow (`VotingEscrow.sol`, Aragon/DAO) — the reference implementation of veCRV; bias/slope history, weekly-rounded expiries, scheduled slope changes, SmartWalletChecker",
+    "Curve GaugeController / Minter / LiquidityGauge — gauge weights, epoch snapshots, bias/slope per gauge with scheduled changes, boost formula `min(2.5, 1 + 1.5 * (veCRV share / gauge LP share))`",
+    "Curve Knowledge Hub — 'What is veCRV?', 'Gauge Weights', 'Boosting CRV Rewards' documentation",
+    "The ve(3,3) family — numerous DeFi protocols that adopted vote-escrowed tokenomics with gauge-directed emissions"
+  ],
+  "benefits": [
+    "Governance weight is priced by commitment, so long-term participants dominate without any explicit delegation or reputation system",
+    "Capital efficiency for the protocol: locking requires surrendering liquidity, which is exactly the capital the gauges need",
+    "Inflation routing becomes a live, weekly decision rather than a passive TVL-weighted split",
+    "Emissions follow provable commitment — a gauge with more veTOKEN weight reliably receives more of the protocol's inflation",
+    "The boost gives existing liquidity providers a concrete reason to lock, subsidising long-horizon liquidity without a separate loyalty programme",
+    "O(1) reads regardless of holder count, via bias/slope history and pre-scheduled slope changes",
+    "Non-transferability makes the voting power non-rentable — it cannot be bought for a single transaction and returned"
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 7,
+    "scalability": 7,
+    "decentralization": 6,
+    "composability": 9,
+    "liquidity": 5,
+    "simplicity": 4,
+    "privacy": 6
+  },
+  "tradeoffs": [
+    "Hard illiquidity: veTOKEN cannot be sold, transferred or used as collateral, so governance power is genuinely locked for the full term",
+    "Voting supply shrinks continuously as locks expire, so relative weights drift without any holder action — a holder can lose influence while doing nothing",
+    "Requires users to provide liquidity to earn, so a governance-only participant gets power without rewards and a liquidity-only participant gets rewards without power; the two are deliberately coupled but this excludes pure governance users",
+    "Gauge weight becomes a bribe market, so 'organic' weights are often purchased with the protocol's own emissions, concentrating influence",
+    "Boost can be collapsed by anyone once a lock expires, which is an intended kick but is also griefing against users who forget to re-lock",
+    "Cross-chain voting-supply oracles lag, mispricing boosts and weights on L2s",
+    "Complex: bias/slope history, epoch scheduling, cooldowns, and boost snapshots are a large amount of machinery with many edge cases",
+    "A cap on lock duration of four years (one week to four years on Curve) means very long-horizon commitment cannot be expressed, and extending requires repeated action"
+  ],
+  "references": [
+    "Curve DAO, Voting Escrow (veCRV) — VotingEscrow contract, bias/slope point history, week-rounded expiries, scheduled slope changes, https://docs.curve.finance/developer/curve-dao/voting-escrow/",
+    "Curve Knowledge Hub, What is veCRV? — veCRV = CRV locked × years until unlock / 4, non-transferability, decay to zero, https://docs.curve.finance/user/vecrv/what-is-vecrv",
+    "Curve DAO for Developers, Gauges overview — GaugeController/Minter/LiquidityGauge, gauge weights, epoch snapshots, boost formula, https://docs.curve.finance/developer/gauges/overview",
+    "Curve Knowledge Hub, Gauge Weights — weekly Thursday 00:00 UTC snapshots, 10-day per-gauge change cooldown, https://docs.curve.finance/user/dao/gauge-weights",
+    "Curve Knowledge Hub, Boosting CRV Rewards — boost = min(2.5, 1 + 1.5 × (veCRV share / future gauge LP share)), snapshot on last action, https://docs.curve.finance/user/vecrv/boosting.md"
+  ],
+  "version": "1.0.0"
+}

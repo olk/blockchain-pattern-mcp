@@ -1,0 +1,108 @@
+{
+  "name": "paymaster-pattern",
+  "aliases": ["gas-sponsorship", "erc4337-paymaster", "fee-abstraction"],
+  "category": "account-abstraction",
+  "layer": "execution",
+  "context": "A native transaction must be signed by the payer and paid for by the payer in the gas token. That single constraint forces every new user to acquire and hold ETH before they can do anything — a fatal onboarding problem for consumer applications, for chains whose gas token nobody wants, and for dApps that want to subsidise a specific flow. The paymaster pattern breaks the link: an unrelated contract pays the gas, while its own validation function decides whether to sponsor this particular operation. It is the piece that turns account abstraction from a technical capability into a business model, because 'this app pays for this user's action' is expressible on-chain rather than assumed.",
+  "mechanism": "A UserOperation names a paymaster via split fields (`paymaster`, `paymasterVerificationGasLimit`, `paymasterPostOpGasLimit`, `paymasterData`) in EntryPoint v0.7+, packed into the `paymasterAndData` bytes on-chain (v0.6 used the packed form directly). When a paymaster is present, the account's `validateUserOp` is called with `missingAccountFunds` of 0 because the account's deposit is not being spent, and the EntryPoint calls `validatePaymasterUserOp(userOp, userOpHash, maxCost)`. The paymaster returns a validationData code (0 = valid, 1 = invalid) plus optional `context` bytes. If validation fails, the whole operation is rejected during bundler simulation and never reaches a block. If it returns context, the EntryPoint calls `postOp(mode, context, actualGasCost, actualUserOpFeePerGas)` after execution — with `opSucceeded` or `opReverted`, because a paymaster that sponsored a reverted operation still pays. The paymaster holds a deposit at the EntryPoint that is debited for gas, plus a separate stake that is locked but not slashed; the stake is a Sybil-cost deterrent that also gates looser storage-access and reputation rules, so an attacker cannot spin up thousands of throwaway paymasters to grief bundlers.",
+  "invariants": [
+    "Both `validatePaymasterUserOp` and `postOp` MUST only accept calls from the trusted EntryPoint — otherwise anyone can invoke them directly.",
+    "Gas is debited against the paymaster's EntryPoint deposit; if the deposit is insufficient the operation MUST fail validation rather than reverting after execution has already happened.",
+    "The paymaster's `validatePaymasterUserOp` MUST be side-effect free with respect to state other than its own bounded accounting, because bundlers call it repeatedly during simulation.",
+    "`postOp` is called even when the operation reverted, so any accounting logic in `postOp` must be correct on both paths.",
+    "A sponsored operation must be reproducible during bundler simulation, otherwise inclusion is non-deterministic and the bundler will simply not include it."
+  ],
+  "participants": [
+    {"role": "Paymaster contract", "responsibility": "Deposits ETH at the EntryPoint, decides which operations to sponsor, and settles or refunds the cost in postOp."},
+    {"role": "EntryPoint", "responsibility": "Singleton contract that calls validatePaymasterUserOp, executes the operation, then calls postOp with the actual gas cost."},
+    {"role": "Bundler", "responsibility": "Simulates the operation, estimates gas, and refuses operations whose paymaster validation fails or whose deposit is insufficient."},
+    {"role": "Off-chain paymaster service", "responsibility": "For verifying paymasters, holds the signing key and issues EIP-712 sponsorship signatures with a validAfter/validUntil window."}
+  ],
+  "use_cases": [
+    "Gasless first-run UX: a dApp sponsors a user's first transaction so they never touch ETH",
+    "Paying gas in an ERC-20 stablecoin instead of the native asset (pre-charge max, refund remainder in postOp)",
+    "Business-logic gating: an operation is free only if the user completed a task (watched an ad, signed up, held a token for N days)",
+    "Policy-controlled sponsorship with per-sender, per-operation and global spend caps, expiry times, and allowlists",
+    "Relayer-side fee abstraction where the paymaster converts a fiat payment into gas"
+  ],
+  "benefits": [
+    "Decouples the signer from the payer, so onboarding no longer requires holding the gas token.",
+    "Lets fee policy be enforced on-chain instead of in a backend that can be bypassed.",
+    "Supports ERC-20 fee payment, which is what most users actually hold.",
+    "Sponsorship conditions are auditable and verifiable by anyone reading the paymaster contract.",
+    "The pattern composes: a session key + paymaster is the standard 'no popups, no gas' UX for games and exchanges."
+  ],
+  "tradeoffs": [
+    "The paymaster is a funded liability — an underfunded deposit turns every sponsored operation into a denial of service for its users.",
+    "If validation reads flippable on-chain state, an attacker can manipulate the condition in the same bundle the bundler simulated, causing validation and execution to diverge.",
+    "A malicious or buggy paymaster can grief bundlers by invalidating operations shared in the same bundle (shared storage across a bundle is a DoS vector), which is why stake exists.",
+    "Only the optional v0.9 `paymasterSignature` suffix sits outside the userOpHash (the base paymasterAndData is covered by the PackedUserOperation EIP-712 hash), so parallel-signed sponsorship approvals must carry their own domain separation and validity window or they are replayable.",
+    "Gas estimation moves from the wallet to the paymaster service; wrong postOpGasLimit estimates produce out-of-gas failures in production.",
+    "Sponsor abuse is economically real: an ungated paymaster is a free transaction relay for whoever finds it."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 8,
+    "scalability": 6,
+    "decentralization": 5,
+    "composability": 8,
+    "liquidity": 5,
+    "simplicity": 6,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Paymaster griefing / storage-collision DoS: one paymaster operation mutating state that other operations in the same bundle depend on, causing valid operations to fail validation.",
+    "Gas-griefing: an operation that consumes far more gas than `preVerificationGas` predicted, shifting the cost onto the bundler.",
+    "Signature replay of sponsorship approvals across operations, because the v0.9 `paymasterSignature` suffix is outside the userOpHash and needs EIP-712 binding to the operation plus a `validAfter`/`validUntil` window.",
+    "Front-running of sponsored token payments — an attacker copying the sponsorship signature and calling `transferWithAuthorization` themselves.",
+    "Oracle/price manipulation in ERC-20 paymasters where the ETH:token rate can be moved between validation and postOp.",
+    "Sybil paymaster creation to amplify griefing, addressed only by the stake requirement, not prevented by it."
+  ],
+  "mitigations": [
+    "Set `paymasterVerificationGasLimit` and `paymasterPostOpGasLimit` explicitly and generously; never let a bundler estimate postOp gas.",
+    "Sign sponsorship with EIP-712 bound to chainId, verifyingContract, and the operation itself (sender, nonce, gas fields), with a `validAfter`/`validUntil` window; the operation's own nonce is the replay binding, no separate paymaster nonce needed.",
+    "Implement hard spend caps per sender, per operation, globally, and per time window, and monitor the deposit with automatic refills.",
+    "Use the pre-charge/refund model for token paymasters: charge maxCost in validation, refund the unused remainder in postOp.",
+    "Require the paymaster to be a top-level contract with current code and sufficient deposit; reject paymasters mid-constructor.",
+    "Use EIP-7677 (paymaster web service) rather than the ad-hoc `pm_sponsorUserOperation` RPC, and return stub data of the same length as the final data with no more zero-bytes."
+  ],
+  "audit_checklist": [
+    "Does every entry point on the paymaster check `msg.sender` is the trusted EntryPoint?",
+    "Is the paymaster's deposit monitored and refilled automatically, with an alert before it reaches zero?",
+    "Are per-sender and global spend caps enforced, and can an attacker exceed them by rotating senders?",
+    "Is the sponsorship signature bound to chainId, verifying contract, and the operation (sender, nonce, call/gas fields), with a validity window?",
+    "Can any state read during validation be modified by the operation's own call or by another operation in the same bundle?",
+    "Is `postOp` correct on the `opReverted` path, and does it avoid assuming the operation's effects landed?",
+    "Are gas limits for verification and postOp explicitly set with headroom rather than estimated by the caller?"
+  ],
+  "related_patterns": ["erc4337", "user-operations-erc4337", "session-keys-pattern", "smart-contract-pattern", "reentrancy-guard", "meta-transactions-erc2771"],
+  "design_principles": [
+    "Separate authorisation to pay from the act of paying; the paymaster decides during validation and settles during postOp.",
+    "Make the sponsorship rule on-chain and auditable rather than in an off-chain allowlist.",
+    "Assume the sponsored operation may revert — the paymaster still owes the gas.",
+    "Bound the liability explicitly: caps, windows, allowlists, stake, deposit."
+  ],
+  "best_practices": [
+    "Keep validation deterministic and side-effect-free; put all state-changing logic in postOp.",
+    "Simulate every sponsored operation before forwarding it to the bundler, and compare revert reasons against expected ones.",
+    "Set `paymaster` and `paymasterData` flags deliberately in session-key validators so a malicious agent cannot drain the user's gas budget.",
+    "Monitor the deposit balance as an operational metric with alerting; an empty deposit is an outage.",
+    "Prefer one audited paymaster implementation (e.g. OpenZeppelin's PaymasterSigner / PaymasterERC20) over hand-rolled ones.",
+    "Use EIP-7677 for the sponsorship service interface so wallets can request paymaster fields without a bespoke RPC."
+  ],
+  "ecosystem": [
+    "ERC-4337 EntryPoint v0.7 through v0.9 as the execution hub (v0.9 latest, ABI-compatible for paymasters; v0.6 legacy)",
+    "OpenZeppelin community Paymaster contracts (PaymasterSigner, PaymasterERC20, PaymasterERC20Guarantor)",
+    "Alchemy Gas Manager, Gelato, Pimlico, Biconomy as production paymaster infrastructure",
+    "EIP-7677 Paymaster Web Service Capability standard for app-wallet paymaster negotiation",
+    "Coinbase Onramp / ERC-4337 sponsored flows in production wallets"
+  ],
+  "references": [
+    "Vitalik Buterin, Yoav Weiss, Dror Tirosh, Shahaf Nacson, Alex Forshtat, ERC-4337: Account Abstraction Using Alt Mempool, 2021 — https://eips.ethereum.org/EIPS/eip-4337",
+    "Lukas Rosario, Dror Tirosh, Wilson Cusack, Kristof Gazso, Hazim Jumali, ERC-7677: Paymaster Web Service Capability, 2024 — https://eips.ethereum.org/EIPS/eip-7677",
+    "OpenZeppelin, Paymasters, 2025 — https://docs.openzeppelin.com/community-contracts/paymasters",
+    "ERC-4337 Documentation, Paymasters, 2024 — https://docs.erc4337.io/paymasters/index.html",
+    "Alchemy, What are Paymasters (ERC-4337), 2024 — https://www.alchemy.com/overviews/what-is-a-paymaster"
+  ],
+  "version": "1.0.0"
+}

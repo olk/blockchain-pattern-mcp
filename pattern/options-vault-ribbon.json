@@ -1,0 +1,121 @@
+{
+  "name": "options-vault-ribbon",
+  "aliases": ["theta-vault", "automated-options-vault", "covered-call-vault", "options-selling-vault"],
+  "category": "defi-trading",
+  "layer": "defi-trading",
+  "context": "An options vault (Ribbon's 'Theta Vault') pools deposits into a single, continuously-run European options-selling strategy so that retail users can earn premium without understanding options. The design problem is that an option writer is short gamma and short vega — profitable while nothing happens, catastrophic in a single large move — and the mechanics of writing options per user (mint, collateralise, list, auction, settle) are far too expensive to run individually. The vault solves the cost problem by socialising gas across all depositors (three or four transactions per week for thousands of users instead of per user) and it solves the gamma problem not by hedging but by *choosing strikes far out of the money* and by rolling weekly so the position's directional expectation is re-examined every seven days. Ribbon's own framing is that the vault yields weekly from writing OTM options and collecting premiums; the depositor never sees an option.",
+  "mechanism": "The vault holds all deposits and follows a strict weekly loop. Depositors deposit and receive vault shares (the docs note the vault mints and holds custody of the user's shares on `address(this)` by default, which `redeem`/`maxRedeem` lets contracts take custody of instead — a deliberate accommodation for meta-vaults and protocols that want the shares themselves). On Friday 08:00 UTC the vault closes the round, mints one oToken per unit of deposits against 100% of its funds, and locks that collateral in Opyn (Opyn oTokens are ERC-20 representations of an option contract with a strike and expiry, so owning them is functionally owning the option). The vault then auctions the oTokens (historically on Paradigm, with blind-auction variants); at close it collects the premiums in ETH. Any oTokens left unsold are burned, redeeming one oToken for one unit of collateral from Opyn. Because Opyn options are cash-settled, an ITM expiry transfers no underlying — the difference between strike and market price is covered by liquidating part of the vault's deposits — and they self-exercise at expiry if ITM. Strike selection runs off-chain immediately before each auction, fixed at **10 delta**, computed on a Black-Scholes model with historical volatility derived from Uniswap and implied volatility from a proprietary algorithm (Deribit 10-delta IV for ETH/BTC, custom for alts). Fees are 2% annualised management plus 10% performance, charged only in profitable weeks.",
+  "invariants": [
+    "Collateral backing must be maintained for the full lifetime of every minted option: the vault must never unlock collateral before the corresponding oToken expires or is settled.",
+    "The vault must be able to settle every outstanding option in cash without relying on the availability of an external counterparty at expiry.",
+    "Unsold oTokens must be burned (redeemed for collateral) rather than left outstanding, or the vault carries naked short exposure it did not intend.",
+    "Deposits must be pausable/resumable per user so a depositor can opt out of a specific weekly round without exiting the vault.",
+    "Management and performance fees must be charged only on positive performance, and withdrawn fees must never come from locked option collateral.",
+    "Strike selection must remain out-of-the-money relative to expected price movement over the option's life, or the vault's tail exposure exceeds its premium income."
+  ],
+  "participants": [
+    {"role": "Depositor", "responsibility": "Deposits underlying, receives vault shares, and optionally pauses/resumes participation in weekly rounds."},
+    {"role": "Vault", "responsibility": "Mints and sells oTokens, locks collateral in Opyn, collects premiums, settles and redeems, and charges management/performance fees."},
+    {"role": "Opyn (option protocol)", "responsibility": "Issues oTokens as ERC-20 option representations, custodies collateral, and settles/self-exercises options (cash-settled)."},
+    {"role": "Auctioneer (e.g. Paradigm)", "responsibility": "Runs the periodic auction of minted oTokens to buyers (options buyers), maximising premium."},
+    {"role": "Option buyer / auction participant", "responsibility": "Buys the written options in the auction (or via Dutch auctions), taking the long-gamma side opposite the vault."},
+    {"role": "Owner / governance", "responsibility": "Sets key parameters (feeRecipient, performanceFee, managementFee, deposit cap) and can trigger commitAndClose/rollToNextOption."}
+  ],
+  "use_cases": [
+    "Retail and passive yield: earn options premium without holding an options account or managing positions.",
+    "Covered-call / cash-secured-put yield strategies for long-term holders who are willing to cap upside.",
+    "Socialising the gas and operational cost of an options-selling programme across many depositors.",
+    "Delta-neutral structured yield where a separate delta-hedging leg offsets the vault's short gamma."
+  ],
+  "benefits": [
+    "Options premium as a passive yield source with no per-user options account, margin, or expiry management.",
+    "Gas and operational cost socialised: three or four transactions per week for the whole vault instead of per depositor.",
+    "Weekly rolling keeps the directional expectation short — the vault re-examines its view of ETH every seven days rather than holding a long-dated naked short.",
+    "Cash settlement means no physical delivery and no need to source the underlying at expiry.",
+    "Depositors can pause/resume per round, giving optionality over participation in a specific weekly strategy.",
+    "Vault shares are a standard (redeemable) token, so the strategy is composable into meta-vaults and lending markets."
+  ],
+  "tradeoffs": [
+    "Short gamma and short vega: the vault profits from premium in quiet markets and loses sharply in a single large move. Weekly rolling limits but does not remove this tail.",
+    "Off-chain strike selection is a centralisation and trust assumption — the 10-delta Black-Scholes computation runs off-chain (gas and rounding make it impractical on-chain), so depositors trust the strike algorithm.",
+    "Weekly rolling caps upside: a rally through the strike means the vault sells at exactly the wrong time, and the weekly reset means constant turnover and realised loss of any trending move.",
+    "Cash settlement means ITM expiry is paid from depositors' principal (liquidating part of the deposits), so the loss is socialised across all depositors regardless of their own timing.",
+    "Settlement is asynchronous with a dispute period (~1 hour around Friday 08:00 UTC; collateral claimable after 9/10 am), creating a window where positions are frozen.",
+    "Operator dependency on Opyn (option issuance) and the auctioneer (Paradigm) — two external single points of failure for the entire strategy.",
+    "Fees (2% annualised management + 10% performance) are taken on top of premiums; neither is charged in an unprofitable week, so the cost is concentrated in winning weeks."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 8,
+    "scalability": 7,
+    "decentralization": 4,
+    "composability": 7,
+    "liquidity": 7,
+    "simplicity": 5,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Short-gamma blowup: a large directional move through the strike turns weekly premium into a large realised loss; because settlement is cash and socialised, it comes out of every depositor's principal.",
+    "Strike mis-selection / front-running the auction: if strike selection or implied vol is manipulable or run off-chain with a stale price, strikes can be set too close (10-delta mispriced) and the vault systematically sells at the wrong price.",
+    "Collateral lock-up insolvency: if collateral is locked in Opyn but the vault needs it for a different obligation (e.g. withdrawals) it cannot release it; a liquidity crunch or a large redemption during a locked week strands funds.",
+    "Auction manipulation: if the auctioneer or the oToken auction can be front-run or the pricing is not competitive, premiums are systematically under-collected.",
+    "Unsold-oToken exposure: if unsold oTokens are not correctly burned/redeemed, the vault retains unintended naked short options.",
+    "Settlement-timing exploit: the dispute window around Friday 08:00 UTC is a period where option state is in flux; reentrancy or double-processing of a round around the boundary is a risk if round-closing is not idempotent.",
+    "Settlement-oracle manipulation: Ribbon's legacy DOV vaults were drained of ~$2.7M in December 2025 when an oracle upgrade let anyone set expiry prices for newly added assets (wstETH, AAVE, LINK, WBTC); the attacker pushed arbitrary prices into the shared Opyn/Ribbon oracle and withdrew. All Ribbon vaults were halted and decommissioned after the incident."
+  ],
+  "mitigations": [
+    "Fix strikes out-of-the-money at a fixed delta (10-delta) computed from a Black-Scholes model, rather than at-the-money, to bound gamma exposure per round.",
+    "Roll the position weekly so the short gamma is repeatedly reset and no single long-dated move dominates.",
+    "Burn any unsold oTokens (redeem for collateral) at auction close so the vault never carries unintended naked short options.",
+    "Keep 100% of deposits locked as collateral for the minted options for the option's full life; only premiums are free.",
+    "Use cash-settled options so no physical delivery or counterparty sourcing is needed at expiry.",
+    "Make round close/roll idempotent and carefully guard the Friday 08:00 UTC boundary against double-processing.",
+    "Restrict settlement-oracle price feeds to trusted updaters per asset and freeze the feed registry before expiry; unauthorised price-setting on any asset in the shared oracle drains every vault that settles against it.",
+    "Provide per-user pause/resume so depositors can opt out of a specific round, and a deposit cap to limit new exposure."
+  ],
+  "audit_checklist": [
+    "Is collateral for every minted option fully locked in Opyn for the option's life, and is it never used for another obligation?",
+    "Are unsold oTokens burned/redeemed at auction close, not left outstanding?",
+    "Is strike selection out-of-the-money at a fixed delta, and is the delta convention documented?",
+    "Is the weekly roll idempotent and safe around the settlement/dispute boundary?",
+    "Can a depositor pause/resume participation in a round, and does the deposit cap bound new short exposure?",
+    "Are management and performance fees taken only on positive performance, and can fee withdrawal ever touch locked collateral?",
+    "What is the operator dependency on the option protocol (Opyn) and the auctioneer, and what happens if either is unavailable at expiry/settlement?",
+    "Is there any delta-hedging leg, and if so is it sized and rebalanced correctly (a mis-sized hedge removes the neutrality)?",
+    "Who can set or add settlement-oracle prices per asset, and can an oracle upgrade expose price-setting to unauthorised callers (the December 2025 Ribbon DOV exploit vector)?"
+  ],
+  "related_patterns": ["erc4626-vault", "perpetual-futures", "staking-rewards", "constant-product-amm", "uniswapx-pattern"],
+  "design_principles": [
+    "Pool many small option-writing intents into one large position so per-trade gas and operational cost are amortised across all depositors.",
+    "Short-gamma risk is managed by strike distance and roll frequency, not by hedging — accept the tail and bound it with OTM strikes.",
+    "Cash settlement removes delivery and counterparty risk at expiry, letting the loss be socialised cleanly from depositors' principal.",
+    "Deposit/withdraw and pause/resume are share-based; the depositor holds vault shares, not individual options.",
+    "Performance and management fees only on profitable weeks align the operator; losing weeks accrue no fees at all (neither management nor performance)."
+  ],
+  "best_practices": [
+    "Select strikes by a fixed delta convention (e.g. 10-delta) with a documented model, rather than discretionary at-the-money selection.",
+    "Roll weekly to keep directional exposure short and re-evaluate the market view frequently.",
+    "Burn unsold options at close and keep collateral locked for the full option life.",
+    "If adding delta hedging, size and rebalance it correctly and account for the added basis and gas risk.",
+    "Set a deposit cap and pause/resume so a surge of deposits does not create outsized short-gamma exposure.",
+    "Document the operator dependencies (option protocol, auctioneer) and their failure modes explicitly for depositors."
+  ],
+  "ecosystem": [
+    "Ribbon Finance Theta Vaults (V2: algorithmic 0.1-delta strike selection; V1: ETH call/put selling vaults) on Opyn oTokens, auctions on Paradigm",
+    "Opyn (oToken ERC-20 option representations, collateral locking, cash settlement, self-exercise at expiry) as the option primitive",
+    "Delta Vaults (Ribbon's separately-hedged variant) as the delta-neutral counterpart",
+    "Auto-compounding / meta-vault wrappers that hold Ribbon vault shares as composable positions",
+    "Aevo (Ribbon's successor since the 2023 RGP-33 merger: RBN migrated 1:1 to AEVO, structured products rebranded; legacy Ribbon DOV vaults halted and decommissioned after the December 2025 $2.7M oracle exploit)"
+  ],
+  "references": [
+    "Ribbon Finance, Introduction to Theta Vaults (automated European options-selling, weekly covered-call/put vaults, deposit/pause/resume), 2022 — https://docs.ribbon.finance/theta-vault/theta-vault",
+    "Ribbon Finance, Options Architecture (Opyn oTokens, mint/short/lock collateral, cash settlement, self-exercise), 2022 — https://docs.ribbon.finance/theta-vault/theta-vault/options-architecture",
+    "Ribbon Finance, Ribbon V2 (weekly round loop, mint oTokens, auction on Paradigm, burn unsold oTokens, initiate/complete withdraw, fee params), 2022 — https://docs.ribbon.finance/theta-vault/ribbon-v2",
+    "Ribbon Finance, DOV Trading and Options (2% management + 10% performance fees, cash settlement, 0.1-delta strike selection off-chain, settlement timing), 2022 — https://docs.ribbon.finance/faq/dov-trading-and-options",
+    "Ribbon Finance, Strike Selection and Expiry (10-delta Black-Scholes, Uniswap historical vol, proprietary/deribit implied vol, off-chain computation), 2022 — https://docs.ribbon.finance/theta-vault/theta-vault/strike-selection-and-expiry",
+    "Ribbon Finance governance, RGP-33: Merge Ribbon Finance into Aevo (rebrand, 1:1 RBN to AEVO migration, Ribbonomics wind-down), 2023 — https://gov.ribbon.finance/t/rgp-33-merge-ribbon-finance-into-aevo/709",
+    "GNcrypto, Aevo to shut legacy Ribbon vaults after $2.7M exploit (Dec 6 oracle upgrade allowed arbitrary expiry prices for new assets; vaults halted and decommissioned; 19% haircut claim window), 2025 — https://www.gncrypto.news/news/aevo-shut-legacy-ribbon-finance-vaults-oracle-exploit/",
+    "OpenZeppelin, Ribbon Finance Audit (Theta vaults writing via Opyn/Gamma and Gnosis auctions; Delta Vaults hedging by buying from Theta auctions; withdrawInstantly accounting findings), 2021 — https://www.openzeppelin.com/news/ribbon-finance-audit"
+  ],
+  "version": "1.0.0"
+}

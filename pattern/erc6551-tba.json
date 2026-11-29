@@ -1,0 +1,112 @@
+{
+  "name": "erc6551-tba",
+  "aliases": ["token-bound-account", "nft-account", "tba"],
+  "category": "nft",
+  "layer": "nft",
+  "context": "An NFT is a passive deed: it can be held and transferred, but it cannot hold assets, sign anything, or interact with a protocol. That stops NFTs from representing anything with ongoing agency — a game character that accumulates gear, a car made of component NFTs, an investment portfolio, a membership punch card with a usage history. ERC-6551 gives every NFT an account, without requiring any change to the NFT contract itself or to the infrastructure that already understands Ethereum accounts.",
+  "mechanism": "A singleton, immutable, ownerless registry computes a deterministic account address for the tuple (implementation, salt, chainId, tokenContract, tokenId) using the ERC-1167 minimal-proxy CREATE2 formula; the tuple is stored as ABI-encoded constant data appended to the proxy bytecode. `account(...)` is a view returning the address; `createAccount(...)` is a permissionless transaction that deploys the proxy if it does not already exist and otherwise returns the existing address — so the address is known before anything is deployed, and repeated calls are idempotent. Control of the account is derived rather than stored: `execute` succeeds if and only if the caller is a valid signer, which by default means the current owner of the bound NFT, resolved by calling `ownerOf(tokenId)` on the token contract. There is no stored owner variable to desynchronise. Because the account is a real contract at a real address, it can hold ERC-20s, ERC-721s and ERC-1155s, call DeFi protocols, and be recognised by every protocol and indexer that already supports accounts — including ERC-1271 signature validation, so the TBA itself can authorise actions without ever owning a key. Transferring the NFT transfers control of the account, atomically and with no extra transaction.",
+  "invariants": [
+    "The registry is permissionless, immutable and has no owner — anyone may create any TBA, and no admin can revoke or redirect one.",
+    "By default, control is derived from the NFT's current owner, so TBA authority tracks NFT ownership unless the implementation adds other signers.",
+    "`account(implementation, salt, chainId, tokenContract, tokenId)` returns a valid account address whether or not the account has been deployed yet.",
+    "`createAccount` is idempotent: calling it for an already-deployed account succeeds without changing state.",
+    "The chain ID is part of the derivation tuple, so an account address is chain-specific; the registry is specified for EVM-compatible chains.",
+    "An unowned (burned) NFT has no controller — the account remains queryable but no party can authorise execution."
+  ],
+  "participants": [
+    {"role": "NFT holder", "responsibility": "Acts as the controller of the bound account; can execute operations and transfer the NFT, which transfers control."},
+    {"role": "Token Bound Account", "responsibility": "Holds assets and interacts with protocols on behalf of the NFT."},
+    {"role": "Registry", "responsibility": "Permissionless singleton deriving and deploying TBA addresses; holds no state about them."},
+    {"role": "NFT contract", "responsibility": "Unmodified — only an `ownerOf(uint256)` call is required."},
+    {"role": "Third-party protocol", "responsibility": "Treats the TBA as an ordinary account; EIP-1271 lets it verify TBA-issued authorisations."}
+  ],
+  "use_cases": [
+    "On-chain game characters that own their inventory, abilities and progression state",
+    "Vehicles or assets composed of multiple component NFTs, with the composite asset owning the parts",
+    "Investment portfolios issued as an NFT, where the NFT owns the underlying positions",
+    "Membership and loyalty cards that accrue a verifiable history of interactions",
+    "Granting an NFT the full rights of an Ethereum account without migrating it to a smart wallet"
+  ],
+  "benefits": [
+    "Zero migration: works with every existing ERC-721 and with unmodified collections already deployed.",
+    "Control is derived from `ownerOf`, so there is no owner variable to update and no possibility of desynchronisation between the NFT and its account.",
+    "Deterministic address computation means the account address is known off-chain before deployment, so it can be pre-funded and pre-authorised.",
+    "Automatic inheritance on transfer — selling the NFT sells control of the account's assets with no extra transaction.",
+    "Full account capability: the TBA can hold, approve, stake and transact like any other account, and works with EIP-1271 signature verification.",
+    "Compatible with every existing asset standard and with nearly all infrastructure that already supports accounts, including off-chain indexers."
+  ],
+  "tradeoffs": [
+    "The account must be deployed before it can act — address derivation is free, but the first operation pays deployment gas; counterfactual prefunding is supported by design since the address is known before deployment.",
+    "Control granularity is all-or-nothing: whoever owns the NFT controls every asset in the TBA, so there is no per-asset permission inside the account itself.",
+    "Assets in a TBA can be harder to reach than in an EOA — if the TBA implementation only supports `execute`, there is no recovery path when the NFT is burned or the collection is abandoned.",
+    "Protocols that assume an account is either an EOA or a known smart wallet may behave differently with an ERC-1167 clone they cannot identify.",
+    "Each extra dimension in the derivation tuple is a real complexity cost, and choosing an implementation that is later deprecated strands accounts at their old implementation address.",
+    "The binding is one-way — control flows from NFT owner to account, and an ownership cycle (token transferred into its own TBA) renders both token and assets permanently inaccessible."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 7,
+    "scalability": 8,
+    "decentralization": 9,
+    "composability": 9,
+    "liquidity": 5,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Ownership cycles: if a TBA owns the NFT that controls it, control becomes unrecoverable — creating a cycle between a token and its bound account must be prevented in the account implementation.",
+    "Phishing via implementation confusion: because the implementation address is part of the derivation, an attacker who convinces a user to deploy against a malicious implementation gets a fully funded account.",
+    "Assets stranded in the unbound direction — an NFT transferred to a dead address or burned leaves its account's assets permanently unreachable.",
+    "Protocol incompatibility: integrations that branch on `msg.sender` code size or assume a standard wallet interface may mis-handle a minimal-proxy TBA.",
+    "Cross-chain address sameness: the canonical registry deploys at the same address on every EVM chain, so a TBA address can exist on multiple chains and integrations must check which chain's account they are talking to.",
+    "Marketplace bait-and-switch: a seller drains the TBA after a buyer places an order on the NFT, so the buyer receives an empty account — the EIP leaves prevention to marketplace-level safeguards."
+  ],
+  "mitigations": [
+    "Use the canonical registry at 0x000000006551c19487814612e58FE06813775758, deployed via Nick's factory with the specified salt, rather than an owned or upgradable reimplementation.",
+    "Choose an audited TBA implementation deliberately and treat its address as permanent; the derivation means a change strands existing accounts.",
+    "Guard the account against self-ownership cycles — refuse operations that would make the account the owner of its own controlling NFT.",
+    "Implement `isValidSigner(address,bytes)` (IERC6551Account) for signer checks and ERC-1271 `isValidSignature` so protocols can verify authorisations the account issues without a private key.",
+    "Attach the account's `state()` or an asset-commitment list to marketplace orders so offers void if the account changed since the order was placed.",
+    "Require the NFT contract to implement a non-reverting `ownerOf` that returns a real owner, since the account has no fallback when the token is not compliant."
+  ],
+  "audit_checklist": [
+    "Does the account resolve control purely via `ownerOf`, with no stored owner variable?",
+    "Is the registry permissionless, immutable, and free of any owner or upgrade path?",
+    "Is the derivation tuple (implementation, salt, chainId, tokenContract, tokenId) exactly as specified, with the tuple appended as bytecode constant data?",
+    "Can a cycle be created where the TBA owns its own controlling NFT?",
+    "Does the implementation support `isValidSigner` (IERC6551Account), ERC-165 detection, and ERC-1271 `isValidSignature`?",
+    "Does the account implement and ERC-165-signal an execution interface (`execute`, batch variant, or equivalent), with signer validation on every call?",
+    "Is the account creation path safe when the target address already has code or is already funded?",
+    "Are held assets recoverable if the controlling NFT is burned — or is permanent loss an accepted and documented property?"
+  ],
+  "related_patterns": ["erc721", "erc721a", "erc998-composable", "soulbound-token", "smart-contract-pattern", "clone-factory-eip1167", "create2-deterministic", "erc4337", "multisig"],
+  "design_principles": [
+    "Derive authority, do not store it — control is a pure function of the NFT's current owner.",
+    "Computation is free, creation is optional — the address is valid before the account exists.",
+    "Bind without modifying — the token contract needs no awareness of the pattern.",
+    "Permissionless and immutable — no admin can redirect, revoke or upgrade an account."
+  ],
+  "best_practices": [
+    "Always call `createAccount` before the first operation; do not assume an address is live.",
+    "Use the canonical registry at 0x000000006551c19487814612e58FE06813775758 so tooling can recognise TBAs across chains.",
+    "Implement a locking mechanism if the account will be listed on marketplaces, so assets cannot be extracted while an order is open.",
+    "Implement EIP-1271 so DeFi protocols accept the account as an authority.",
+    "Keep the implementation immutable in practice — the derivation hash means upgrades are not an option.",
+    "Warn integrators that a TBA's assets inherit the NFT's transferability, including its irreversibility."
+  ],
+  "ecosystem": [
+    "Canonical registry at 0x000000006551c19487814612e58FE06813775758",
+    "ERC-1167 minimal proxy as the account bytecode",
+    "Manifold as a principal contributor and reference tooling",
+    "ERC-1271 signature validation for account-level authorisation",
+    "ERC-721 collections as the unmodified control surface"
+  ],
+  "references": [
+    "Jayden Windle, Benny Giang, Steve Jang, Druzy Downs, Raymond Huynh, Alanah Lam, Wilkins Chung, Paul Sullivan, Auryn Macmillan, et al., ERC-6551: Non-fungible Token Bound Accounts (Review), 2023 — https://eips.ethereum.org/EIPS/eip-6551",
+    "Peter Murray, Nate Welch, Joe Messerman, ERC-1167: Minimal Proxy Contract, 2018 — https://eips.ethereum.org/EIPS/eip-1167",
+    "William Entriken, Dieter Shirley, Jacob Evans, Nastassia Sachs, ERC-721: Non-Fungible Token Standard, 2018 — https://eips.ethereum.org/EIPS/eip-721",
+    "OpenZeppelin, ERC721 API Reference, v5.x — https://docs.openzeppelin.com/contracts/5.x/api/token/erc721",
+    "ERC-6551 reference implementation (registry v0.3.1, account examples) — https://github.com/erc6551/reference"
+  ],
+  "version": "1.0.0"
+}

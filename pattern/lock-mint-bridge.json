@@ -1,0 +1,132 @@
+{
+  "name": "lock-mint-bridge",
+  "aliases": ["lock-and-mint", "lock-and-release", "escrow-backed-bridge", "custodial-mint-bridge", "canonical-backed-wrapped"],
+  "category": "bridge",
+  "layer": "bridge",
+  "context": "Lock-and-mint is the default bridge shape and the one almost every description of 'bridging' actually means: the canonical token moves into a bridge-controlled vault on the source chain and an equal-amount wrapped token is minted on the destination, so the wrapped supply is a claim on escrow the bridge can be shown to hold. Polygon's Unified Bridge documentation describes it as the two-way case — 'your asset is locked on one chain and a matching token is minted on the other, so value crosses chains without a central custodian holding your funds' — and the asset table makes the distinction from burn-and-mint explicit: for a token *native to the source chain* the source-chain action is a transfer into the bridge contract and the destination action is a transfer out of it, whereas a foreign ERC-20 is burned instead. What makes this a pattern rather than a default is that escrow introduces a specific and underappreciated accounting obligation. A lock-and-mint bridge mints wrapped tokens against a vault, and nothing about the ERC-20 standard ties the wrapped supply to that vault's balance — so `wrapped.totalSupply() <= vault.balanceOf(canonical)` is an invariant the bridge must enforce and monitor, not one the token system provides. The wrapped token is therefore a liability of the bridge, denominated in an asset the bridge also custodies, and the two must be reconciled on a schedule. Swap that structure for one liquidity provider (a mint-and-burn exchange) and you get instant finality; swap it for many (a liquidity network) and you get better rates and no vault at all. The vault is what you are trading away.",
+  "mechanism": "Inbound: the user approves the predicate contract and calls `depositFor` on the root chain manager; the predicate pulls the tokens via `transferFrom` into itself and emits a lock event (`LockedEther` / `LockedERC20` / `LockedERC721`); a StateSender `syncState` call emits a `StateSynced` event that Heimdall validators relay to the child chain, which calls `onStateReceive` on the target contract; the child-side manager then mints the wrapped token to the user. Outbound: the user calls `withdrawStart` on the child token contract, which burns the wrapped tokens; after a checkpoint covering that burn is submitted to the root chain, anyone calls `exit` on the RootChainManager with a burn proof and the predicate releases the locked original. The important structural detail is in the exit leg: for locked ETH and ERC-721 the release is signalled by dedicated events (`ExitedEther`, `ExitedERC721`), whereas locked ERC-20s are simply returned through the ordinary `Transfer` event — a difference that matters to any indexer reconciling vault balances against exits. Under the Unified Bridge the same structure generalises into a Local Exit Tree / Global Exit Root scheme: the source chain locks or burns by token type, records the transaction as a leaf and emits a bridge event; the destination verifies a Merkle proof against the Global Exit Root and then transfers or mints by token type, marking the message claimed. A liquidity-network variant keeps the same entry and exit interfaces but routes settlement through third-party pools instead of the vault, which is what converts a bridge from an escrow system into a market.",
+  "invariants": [
+    "The vault's canonical balance must always be at least the wrapped supply attributable to it, per asset and per chain — this is the invariant the ERC-20 standard does not provide",
+    "Wrapped tokens must be minted only against a lock that has already been recorded, and released only against a burn that has already been recorded",
+    "A withdrawal must be provable exactly once: the burn proof must not release the locked original twice",
+    "Vault accounting must be reconcilable from events alone (lock events in, exit events out) so an indexer can detect divergence without privileged access",
+    "The vault must never be used as a working balance for protocol operations (lending, re-investment) — it is a liability account, and mixing the two is how wrapped tokens depeg",
+    "If the bridge switches from a vault to liquidity providers, the two models must not both be live for the same asset unless their supplies are separately accounted"
+  ],
+  "participants": [
+    {"role": "User", "responsibility": "Approves the predicate, deposits the canonical token, receives the wrapped representation, and burns it to exit."},
+    {"role": "Predicate contract", "responsibility": "Custodies the canonical asset and signals locks and exits; the vault itself."},
+    {"role": "RootChainManager", "responsibility": "Entry point for `depositFor` and `exit`; coordinates predicates and proof submission."},
+    {"role": "ChildChainManager", "responsibility": "Mints the wrapped representation on the child-chain side and processes burns on withdrawal."},
+    {"role": "Wrapped token contract", "responsibility": "The claim. Its total supply is the bridge's outstanding liability and must be reconcilable against the vault."},
+    {"role": "State sync / validators", "responsibility": "Relay the deposit across the trust boundary; on PoS chains this signer set is the trust assumption."},
+    {"role": "Liquidity provider (variant)", "responsibility": "In the liquidity-network variant, fronts the destination side so the vault is bypassed entirely."}
+  ],
+  "use_cases": [
+    "Bridging assets whose canonical form should stay where it is and whose remote representation is a wrapped claim (WBTC on other chains, bridged stablecoins)",
+    "Assets native to the source chain, where Polygon's asset table routes them through a transfer into and out of the bridge rather than a burn",
+    "Chains where minting the canonical token is not permitted, so escrow is the only available backing",
+    "Routes where a liquidity provider's inventory converts a slow canonical withdrawal into an instant one",
+    "Multi-asset bridges that need per-asset accounting, which the escrow model makes explicit and a pure burn model makes implicit"
+  ],
+  "avoid_when": [
+    "The asset can be minted natively on the destination chain, because then escrow is an unnecessary custody layer and supply fragmentation",
+    "The wrapped token must be indistinguishable from the canonical token to users and tooling, since a claim is always observably a claim",
+    "The bridge operator cannot credibly commit to never operating on the vault balance, because a re-invested vault is the canonical wrapped-token depeg",
+    "Regulatory or audit requirements make holding a pooled asset position undesirable",
+    "You need exit liquidity to scale: a vault can only release what it holds, so a run outpaces the vault's ability to honour claims"
+  ],
+  "anti_patterns": [
+    "Treating the wrapped token as a normal ERC-20 and ignoring that its supply is a bridge liability requiring reconciliation",
+    "Lending, re-investing or otherwise operating on the vault balance — the mechanism most often cited for wrapped-asset depegs",
+    "Building a bridge with no on-chain reconciliation between `wrapped.totalSupply()` and `vault.balanceOf()`",
+    "Running a vault-backed bridge and a liquidity-network route for the same asset without separating the two supplies",
+    "Ignoring that locked ERC-20s exit via ordinary `Transfer` while ETH and ERC-721 exit via dedicated events, which breaks naive indexers",
+    "Assuming the vault ratio can be restored after a run by minting more wrapped tokens, which converts a liquidity problem into an insolvency one",
+    "Treating the custodian claim as absent — the vault holds user assets, and its compromise is a total loss regardless of the messaging layer"
+  ],
+  "known_attacks": [
+    "Vault compromise: the bridge's own keys or an upgradeability bug let an attacker drain the custodied canonical assets, making every wrapped token unredeemable at once",
+    "Wrapped-token depeg from operating on the vault, the mechanism most commonly cited for bridged-asset failures",
+    "Accounting divergence: minting wrapped tokens without a matching lock, or releasing a lock twice, producing a supply that no vault can cover",
+    "Run / bank-run on the exit side, where withdrawal demand outpaces the vault and claims are pro-rated or delayed",
+    "Relayer or state-sync compromise in a PoS-style bridge, where a malicious signer set releases locks that were never locked",
+    "Indexer-level attack exploiting the exit-event asymmetry (ordinary `Transfer` for ERC-20 vs dedicated events for ETH/ERC-721) to make divergence invisible"
+  ],
+  "mitigations": [
+    "Publish and monitor `wrapped.totalSupply() <= vault.balanceOf()` per asset per chain, with alerting on divergence",
+    "Keep the vault strictly segregated from protocol operations and enforce it in code review and upgrade procedures",
+    "Reconcile from events alone (lock in, exit out) so an independent party can verify solvency",
+    "Make proof submission idempotent so a burn proof cannot release the original twice",
+    "Gate exits through a liquidity provider rather than draining the vault under run conditions",
+    "Document the exit-event asymmetry so indexers handle both forms",
+    "Use a threshold signer set or on-chain proof for the message layer, and state which it is"
+  ],
+  "audit_checklist": [
+    "Is `wrapped.totalSupply()` provably at most the vault balance, per asset and per chain?",
+    "Can any code path operate on, lend against or re-invest the vault balance?",
+    "Can a withdrawal be executed twice against the same burn proof?",
+    "Does reconciliation work from events alone, including the ETH/ERC-721 dedicated exit events versus plain ERC-20 `Transfer`?",
+    "What happens to claims if the vault is under water — pro-rata, delay, or bridge failure?",
+    "Is the message layer a threshold signer set, an on-chain proof, or a committee — and is it documented?",
+    "If a liquidity route exists for the same asset, are the vault-backed and liquidity-backed supplies separately accounted?",
+    "Is the upgrade path for the predicate and the vault disclosed and constrained?"
+  ],
+  "related_patterns": ["burn-mint-bridge", "layerzero-omnichain", "wormhole-messaging", "ccip-messaging", "optimistic-bridge", "light-client-bridge"],
+  "design_principles": [
+    "The vault is a liability account: reconcile the claim supply against it, and never operate on the balance",
+    "Escrow makes the trust model legible — the bridge holds real assets, so its compromise is total and its balance is checkable",
+    "A wrapped token is observably a claim; do not pretend otherwise in docs or integrations",
+    "Liquidity providers convert a custody problem into a counterparty problem; that is a trade, not an improvement",
+    "Asset classification, not bridge identity, decides the mechanism: one bridge is routinely both lock-and-mint and burn-and-mint",
+    "Solvency must be reconcilable from public events, not from an internal dashboard"
+  ],
+  "best_practices": [
+    "Enforce and alert on `wrapped.totalSupply() <= vault.balanceOf()` per asset per chain",
+    "Segregate the vault from protocol operations and document the constraint in the contracts",
+    "Reconcile lock and exit events independently of the bridge's own accounting",
+    "Make exit proof submission idempotent",
+    "Handle the ETH/ERC-721 dedicated exit events versus plain ERC-20 transfers correctly in indexers",
+    "Publish the signer set or proof mechanism backing the message layer",
+    "Route exits through liquidity providers when demand can outpace the vault, and say so plainly",
+    "Do not operate vault funds"
+  ],
+  "ecosystem": [
+    "Polygon PoS bridge — RootChainManagerProxy, ChildChainManagerProxy, ERC20/ERC721/ERC1155 predicates",
+    "Polygon Unified Bridge / AggLayer (Local Exit Tree → Global Exit Root)",
+    "Liquidity-network bridges (Socket, LI.FI) as the vault-free variant"
+  ],
+  "benefits": [
+    "The backing is checkable: wrapped supply has a visible custodial claim, so solvency is a balance comparison rather than a trust statement",
+    "Works for assets that cannot be minted on the destination chain, where escrow is the only available option",
+    "No mint authority on the underlying token, so the asset's own security model is unchanged",
+    "The vault is a pool users can inspect, which makes a divergence detectable before it becomes a depeg",
+    "A liquidity-network variant on top keeps the same interfaces while removing the vault from the hot path"
+  ],
+  "tradeoffs": [
+    "The wrapped token is observably a second-order claim, so it can and does trade below par",
+    "A vault is a honeypot for the operator: any upgrade that lets it operate on the balance is a depeg waiting to happen",
+    "Exits are limited by the vault's contents, so a run produces pro-rata loss or delay rather than a clean failure",
+    "The compromise scenario is total and immediate — draining the vault makes every wrapped token worthless at once",
+    "Liquidity-provider routes reintroduce counterparty risk that the vault model avoided",
+    "Event asymmetry between token types makes naive indexers under-report exits and hide divergence"
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 8,
+    "scalability": 8,
+    "decentralization": 6,
+    "composability": 8,
+    "liquidity": 8,
+    "simplicity": 8,
+    "privacy": 6
+  },
+  "references": [
+    "Polygon Bridge documentation — 'a two-way lock-and-mint bridge — your asset is locked on one chain and a matching token is minted on the other', plus the burn-and-unlock exit and the checkpoint/validity-proof delay, https://polygonbridge.org/",
+    "Polygon Developer Docs, State Transfer — deposit flow (approve ERC20Predicate, depositFor on RootChainManager), withdrawal flow (withdrawStart to burn, checkpoint, then exit on RootChainManager with the burn proof) and the contract address table, https://docs.polygon.technology/pos/how-to/bridging/l1-l2-communication/state-transfer",
+    "Polygon Developer Docs, AggLayer Unified Bridge — Asset Bridging — the per-token-type action table distinguishing lock/burn on the source and transfer/mint on the destination, https://docs.polygon.technology/interoperability/agglayer/core-concepts/unified-bridge/asset-bridging",
+    "Tracing Cross-chain Transactions between EVM-based Blockchains: An Analysis of Ethereum-Polygon Bridges, arXiv:2504.15449 — the lock-and-mint deposit path with LockedEther/LockedERC20 events and the StateSyncer call, the burn-and-withdraw exit via the Null Contract, and the asymmetry where locked ERC-20s exit via plain `Transfer` while ETH and ERC-721 exit via `ExitedEther`/`ExitedERC721`, https://arxiv.org/html/2504.15449v1",
+    "Polygon Developer Docs, Polygon Portal — locking on deposit with 1:1 minting and burning/unlocking on withdrawal, with no change to circulating supply, https://docs.polygon.technology/pos/how-to/bridging/ethereum-polygon/portal-ui"
+  ],
+  "version": "1.0.0"
+}

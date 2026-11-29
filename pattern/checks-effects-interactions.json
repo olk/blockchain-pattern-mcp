@@ -1,0 +1,114 @@
+{
+  "name": "checks-effects-interactions",
+  "aliases": ["cei", "reentrancy-safe-ordering", "cei-pattern"],
+  "category": "security",
+  "layer": "security",
+  "context": "The Checks-Effects-Interactions pattern organises every statement in a state-changing function into one of three categories and enforces a strict order: all validation first, then all state writes, then any external interaction. It is the baseline defence against reentrancy and it is recommended verbatim in the Solidity documentation, but its real significance is narrower than it first appears. Post-Istanbul, gas stipends can no longer be relied on, so the old 2300-gas `transfer` trick no longer works and external calls are unavoidable — the EVM hands control to the callee on every call and every token transfer, so the callee can re-enter the caller before the caller's own bookkeeping has finished. CEI does not prevent re-entry; it makes re-entry harmless by ensuring that when the callee calls back, the caller's state is already consistent and the invariant that the function protects has already been consumed. It is a *structural* defence, not a guard — and the Solidity docs make the key point: because a call to a known contract can in turn reach unknown contracts, you should probably apply the pattern everywhere rather than only where you are currently aware of a re-entrant path.",
+  "mechanism": "Checks: validate caller, arguments, balances, deadlines, slippage bounds, and re-verify any precondition the function depends on. Effects: write every storage change the function will make — decrement the balance, mark the claim consumed, bump nonces, update the accumulator — before any call leaves the contract. Interactions: only then transfer tokens, make external calls, or emit the callbacks. The crucial property is that the state the function is *spending* is already spent by the time control leaves the contract, so a re-entrant call observes the post-effect state and fails its own checks rather than double-spending. The Solidity documentation describes the pattern as 'a common foolproof way to prevent reentrancy attacks ... by using logic that calls back into the original contract before it has finalized its transaction', and classifies every statement accordingly. It composes with two other defences rather than replacing them: `ReentrancyGuard` (a `nonReentrant` mutex that reverts on nested entry, which does not require restructuring and is useful when interactions must come first), and **pull payments** (credit an internal balance and let the recipient withdraw separately, so no push ever happens inside a state-changing operation — OpenZeppelin notes that after v3.0 `withdrawPayments` forwards full gas and reentrancy is possible but safe because PullPayment does not invalidate any of its own invariants).",
+  "invariants": [
+    "Every external call and every token transfer must occur after all state changes the function makes — no interaction may precede a relevant effect.",
+    "All validation that guards the function's core action must complete before any state change, using the same values the effects rely on.",
+    "The state a function 'spends' (a balance, a claim, a nonce, a reward debt) must be updated before control leaves the contract, so a re-entrant call cannot re-spend it.",
+    "Re-entrancy must be *safe*, not merely *absent*: a re-entrant call should revert or no-op on its own checks, never observe an inconsistent intermediate state.",
+    "Cross-contract invariants must be respected too — a called contract may modify the state of another contract the caller depends on.",
+    "CEI must be applied to known-contract calls as well as unknown ones, since a call to a trusted contract can transitively reach an untrusted one.",
+    "If a reentrancy guard is also used, functions marked `nonReentrant` must not call one another (single-guard limitation); use a private worker plus external entry points."
+  ],
+  "participants": [
+    {"role": "Caller / user", "responsibility": "Initiates the state-changing operation and supplies the arguments validated in the Checks phase."},
+    {"role": "Contract A (the function being reordered)", "responsibility": "Performs checks, applies all effects, then interacts; its invariant must already hold when control leaves."},
+    {"role": "Contract B (the external callee)", "responsibility": "Receives control during the Interaction phase and may call back into A — must find A's state consistent."},
+    {"role": "Token contract", "responsibility": "An ERC-20 (or ERC-777, which adds transfer hooks) is just another contract B: transfers hand over control and can be a re-entry point."}
+  ],
+  "use_cases": [
+    "Any function that transfers ETH or tokens after decrementing a balance (withdrawals, refunds, payouts, reward claims).",
+    "Vault deposits/withdrawals where share accounting must be final before tokens move.",
+    "Staking reward claims and bonding-curve mints that compute a payout then send it.",
+    "Callbacks (flash loans, ERC-777 hooks, token receiver hooks) where the protocol must be re-entrancy-safe by construction."
+  ],
+  "benefits": [
+    "Structural rather than defensive: correctness follows from ordering, so it does not depend on identifying every possible re-entrant path in advance.",
+    "No gas cost and no state (a guard needs a storage slot read/write; CEI is free).",
+    "Composes with guards and pull payments — it is the baseline, not a competing technique.",
+    "Systematically applicable: the same three-phase shape works for every state-changing function, including ones with no currently known external call.",
+    "Makes audits tractable: the invariant-spending effects are all visible before the first external call."
+  ],
+  "tradeoffs": [
+    "Restructuring cost and awkwardness: when the value to send is only known after calling another contract, CEI forces you to compute it in advance, store intermediate results, or switch to pull payments.",
+    "It is necessary but not sufficient — CEI prevents the classic state-reentrancy drain, but cross-function reentrancy (re-entering a *different* function that shares state) can still violate invariants unless every function is reordered.",
+    "Read-only reentrancy remains possible: a callback can read stale or post-effect state and act on it in another contract even when no double-spend occurs.",
+    "It can be silently violated: moving one `safeTransfer` up 'for gas reasons', or adding a callback before the state write, reintroduces the vulnerability with no compile-time warning.",
+    "Some designs genuinely need interactions before effects (e.g. calling out to compute a price or an amount), in which case CEI cannot apply cleanly and a reentrancy guard is the appropriate tool.",
+    "Single-guard `nonReentrant` functions cannot call one another, which forces awkward private-worker/external-entry refactoring when combined with a guard.",
+    "It does not address read-only or cross-contract reentrancy, nor off-chain/integrator assumptions — only the in-function state-spend ordering."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 10,
+    "scalability": 10,
+    "decentralization": 8,
+    "composability": 7,
+    "liquidity": 1,
+    "simplicity": 7,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Classic reentrancy (state-after-interaction): calling out (or transferring) before decrementing the balance lets the callee re-enter and withdraw repeatedly — the canonical `withdraw()` bug OWASP SCWE-102 illustrates.",
+    "Cross-function reentrancy: CEI is applied correctly inside function A, but a callback re-enters a *different* function B that reads or writes the same state, violating an invariant A's ordering does not protect.",
+    "Read-only reentrancy: a callback reads state mid-transaction (post-effect) and uses it in a *different* contract to make a decision based on a temporarily inconsistent view.",
+    "Single-transaction read-only manipulation: reordering A does not stop a callee from reading A's public state at a moment when it is momentarily inconsistent with the rest of the protocol's state.",
+    "Ordering regression: a later edit that moves a token transfer above a state write (for gas or readability) silently reintroduces the vulnerability; nothing in the compiler flags it.",
+    "Gas-forwarding changes post-Istanbul: relying on the old 2300-gas `transfer` stipend to bound re-entrancy no longer works, so any code that assumed `transfer` was 'safe' is now exposed."
+  ],
+  "mitigations": [
+    "Apply the three-phase order to every state-changing function, even those with no known external call — a known contract can transitively reach an unknown one.",
+    "Where the amount to send depends on an external call, compute it first and store it, or switch to a pull-payment (credit an internal balance, let the recipient withdraw separately).",
+    "Add a `nonReentrant` guard as defence in depth on functions that move value or call untrusted contracts; use a private worker function so guarded entry points do not call each other.",
+    "Do not return to `transfer` as a 'safe' transfer post-Istanbul; treat every external call and every token transfer as a re-entry point.",
+    "Audit for cross-function and read-only reentrancy explicitly: CEI fixes within-function ordering, not shared-state invariants across functions.",
+    "Add invariant/fuzz tests that attempt re-entry from the callee's callback at every external call site, and assert the post-condition holds after re-entry.",
+    "Add a lint/checklist rule or code-review template requiring the Checks/Effects/Interactions comment blocks, so a later edit cannot silently reorder them."
+  ],
+  "audit_checklist": [
+    "Does every state-changing function classify its statements as check / effect / interaction, and are they strictly in that order?",
+    "Is every external call and token transfer strictly after all state changes the function makes?",
+    "Does any function compute a value via an external call and then use it to update state (i.e. interaction before effect)? If so, is it guard-protected or restructured as a pull payment?",
+    "Are cross-function and read-only reentrancy considered, not just within-function ordering?",
+    "If a reentrancy guard is used, do guarded functions avoid calling each other (single-guard limitation), and is the guard on every value-moving entry point?",
+    "Are pull payments used where pushing funds would be unsafe, and is the pull withdrawal itself re-entrancy-safe (it may forward full gas post-v3.0 but must not invalidate its own invariants)?",
+    "Are ERC-777 / transfer-hook tokens accounted for as re-entry points on every transfer path?",
+    "Are there invariant tests that attempt re-entry from the callback at each external call and assert the post-condition holds?",
+    "Does the codebase avoid the obsolete assumption that `transfer`'s gas stipend makes it reentrancy-safe?"
+  ],
+  "related_patterns": ["reentrancy-guard", "pull-over-push", "ownable", "cdp-maker", "over-collateralized-lending", "erc4626-vault", "flash-loan"],
+  "design_principles": [
+    "Validate everything, then write everything, then only then call out — the order itself is the defence.",
+    "Make re-entry harmless rather than attempting to prevent it: consume the spent state before control leaves.",
+    "Treat every external call and every token transfer as a re-entry point (post-Istanbul, gas stipends no longer bound control).",
+    "Apply the pattern universally, because a call to a known contract can transitively reach an unknown one.",
+    "Compose with guards and pull payments; CEI is the structural baseline, not the only tool.",
+    "Keep the invariant-spending effects visible before the first external call so correctness is auditable at a glance."
+  ],
+  "best_practices": [
+    "Structure every state-changing function into explicit Checks / Effects / Interactions blocks, and comment the boundaries so a later edit cannot silently reorder them.",
+    "Where an amount depends on an external call, compute-and-store it or use a pull payment; do not push funds inside a state-changing operation.",
+    "Add `nonReentrant` as defence in depth on value-moving functions, using a private worker so guarded entry points do not call one another.",
+    "Treat read-only and cross-function reentrancy as in-scope during audit; CEI does not cover them.",
+    "Write invariant/fuzz tests that re-enter from the callback at each external call and assert the post-condition.",
+    "Never rely on the 2300-gas `transfer` stipend as a reentrancy bound; it was removed by repricing."
+  ],
+  "ecosystem": [
+    "Solidity documentation (Security Considerations: Reentrancy; 'Use the Checks-Effects-Interactions Pattern') as the canonical reference",
+    "OpenZeppelin ReentrancyGuard / ReentrancyGuardTransient (nonReentrant modifier, single-guard limitation, transient-storage variant) and PullPayment / withdrawPayments",
+    "OWASP Smart Contract Security, SCWE-102: Missing Checks-Effects-Interactions Pattern (canonical vulnerable vs fixed withdraw())",
+    "OpenZeppelin blog, 'Reentrancy After Istanbul' (the three techniques — CEI, reentrancy guard, pull payments — and why pull payments are often best practice)"
+  ],
+  "references": [
+    "Solidity Documentation, Security Considerations: Reentrancy (Use the Checks-Effects-Interactions Pattern; reentrancy is not only about Ether transfer but any function call; multi-contract situations), 2024 — https://docs.solidity.org/en/latest/security-considerations.html",
+    "OpenZeppelin Contracts, ReentrancyGuard.sol (nonReentrant modifier, single-guard limitation, ReentrancyGuardTransient note, deprecation in v6), 2024 — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/utils/ReentrancyGuard.sol",
+    "OpenZeppelin, Reentrancy After Istanbul (CEI, reentrancy guard, and pull payments as the three techniques; pull payments as best practice), 2019 — https://www.openzeppelin.com/news/reentrancy-after-istanbul",
+    "OWASP Smart Contract Security, SCWE-102: Missing Checks-Effects-Interactions Pattern (vulnerable vs fixed withdraw example), 2024 — https://scs.owasp.org/SCWE/SCSVS-GOV/SCWE-102/",
+    "OpenZeppelin Docs, Security (PullPayment, ReentrancyGuard, Pausable; forward-all-gas note), v4.x — https://docs.openzeppelin.com/contracts/4.x/api/security"
+  ],
+  "version": "1.0.0"
+}

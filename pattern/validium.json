@@ -1,0 +1,111 @@
+{
+  "name": "validium",
+  "aliases": ["zk-validium", "zkevm-validium"],
+  "category": "l2-scaling",
+  "layer": "data-availability",
+  "context": "A ZK-rollup posts its transaction data to L1 so that anyone can reconstruct the state, prove their balance, and withdraw without asking anyone. That guarantee costs real money: calldata was the dominant expense of rollups, capping throughput at the base layer's data bandwidth. A validium keeps the cryptographic validity proof but moves the data off L1, storing only a commitment to the batch on-chain. The result is a chain that inherits Ethereum's *validity* guarantee but not its *data availability* guarantee — the proof says the state transition was correct, but it says nothing about whether the underlying data still exists.",
+  "mechanism": "A validium has two contracts on L1: the main (state) contract holding the Merkle root of the state, and the verifier contract checking the validity proof and an availability proof. The operator executes transactions off-chain, computes a new state root, and submits it with a proof. Block producers must also send the batch data to data availability managers, who sign each batch; those signatures constitute an availability proof that the on-chain verifier contract checks before approving the state update. Validity proofs are STARKs or SNARKs; a StarkEx instance can operate as either a ZK-rollup (data posted on Ethereum) or a validium (data held by a Data Availability Committee), and a volition lets users choose per transaction. Because only the block header and the DAC attestations cross L1, the on-chain footprint is fixed regardless of transaction volume — and the cost advantage over rollups is large. Volitions exist because the trade-off is not uniformly preferable: confidential applications want off-chain data, while users wanting guaranteed exit need it on-chain.",
+  "invariants": [
+    "A state update MUST be accompanied by both a validity proof and an availability proof over the batch data.",
+    "The DAC signature threshold MUST be high enough that an attacker cannot assemble a quorum to attest to data that does not exist.",
+    "Data retained by the DAC MUST cover at least the full period in which a withdrawal could be requested.",
+    "If the DAC withholds data, users MUST be able to detect it and MUST not be silently unable to prove ownership.",
+    "A volition MUST NOT allow switching DA mode in a way that retroactively changes the guarantees of an already-executed transaction."
+  ],
+  "participants": [
+    {"role": "Operator / block producer", "responsibility": "Executes transactions, batches them, dispatches data to the DAC, and submits the state update with its proof."},
+    {"role": "Prover", "responsibility": "Generates the validity proof for the batch; produces the STARK or SNARK the verifier accepts."},
+    {"role": "Data Availability Committee (DAC)", "responsibility": "Stores copies of the batch data, attests to availability by signing each batch, and serves the data on request."},
+    {"role": "Main contract (state)", "responsibility": "Stores the state root, processes deposits and withdrawals, and rejects updates lacking a valid availability proof."},
+    {"role": "Verifier contract", "responsibility": "Checks the validity proof and the DAC availability attestations on L1."},
+    {"role": "Users", "responsibility": "Depend on the DAC for withdrawal proofs and inherit its availability risk."}
+  ],
+  "use_cases": [
+    "High-volume applications where data cost dominates, such as consumer payments and exchange settlement",
+    "Confidential applications that specifically want transaction data hidden from the chain",
+    "Applications that can accept a documented availability trust assumption (institutional, permissioned use)",
+    "Volitions, where some transactions need guaranteed exits and others prioritise privacy or cost"
+  ],
+  "benefits": [
+    "Lowest per-transaction cost in the validity-proof family, because no batch data is written to L1.",
+    "Throughput is not bounded by L1 data bandwidth — validiums can process thousands of transactions per second.",
+    "Validity is cryptographically enforced: an invalid state transition is rejected by the L1 verifier contract, unlike optimistic systems.",
+    "No challenge period, so withdrawals are fast once the availability proof passes.",
+    "Confidentiality as a side effect: per-account balances are not public when data stays off-chain."
+  ],
+  "tradeoffs": [
+    "Users can be frozen: if DAC members withhold the off-chain data, users cannot build the Merkle proof needed to withdraw.",
+    "The security model rests on a trust assumption or a bonded committee rather than purely on cryptographic guarantees.",
+    "If the DAC threshold is colluded, the attacker can evolve the state using data no user can retrieve — a ransomware scenario, not just a freeze.",
+    "Prover hardware requirements create their own centralisation: producing proofs needs specialised, expensive hardware.",
+    "EVM-equivalent execution is hard because proving EVM opcodes in a circuit is costly; most validiums run custom VMs and are limited to simple applications like swaps and payments.",
+    "Not a true L2 by the strict data-availability definition — it is a purely offchain protocol, and integrations should say so."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 10,
+    "scalability": 9,
+    "decentralization": 5,
+    "composability": 6,
+    "liquidity": 6,
+    "simplicity": 6,
+    "privacy": 8
+  },
+  "known_attacks": [
+    "Data withholding by the DAC: signatures are produced, but the underlying data is never served, permanently freezing withdrawals.",
+    "DAC collusion above the signature threshold, letting an attacker commit to unavailable data and hold user funds hostage.",
+    "Prover unavailability halting the chain entirely — unlike an optimistic rollup, a ZK chain cannot advance without a proof.",
+    "Availability-proof forgery: signing over a batch commitment without ever storing the data (lazy DAC members).",
+    "Withdrawal-proof dependency — even with a valid state root on L1, a user needs off-chain data to produce their proof, so data availability is on the critical path for every exit.",
+    "Confidentiality misconfiguration where a volition's DA mode can be switched after a transaction executes."
+  ],
+  "mitigations": [
+    "Use a bonded DAC with slashing for proven failure to store or serve data, rather than an unbonded trusted committee.",
+    "Use erasure coding / verifiable information dispersal so any k-of-n subset can reconstruct the data, rather than full replication by every member.",
+    "Publish the DAC membership and threshold on-chain so users can assess the collusion assumption themselves.",
+    "Run multiple independent provers and, where supported, recursive proof aggregation so one prover outage does not halt the chain.",
+    "For volitions, bind the DA mode into the transaction so it cannot change retroactively.",
+    "Document the availability trust assumption in the same places security claims are made; do not label a validium 'secured by Ethereum'.",
+    "Use a modular DA layer with sampling (Celestia, Avail) instead of a pure DAC where the budget allows."
+  ],
+  "audit_checklist": [
+    "Does the L1 verifier require BOTH a validity proof and an availability proof before accepting a state update?",
+    "What is the DAC membership, signature threshold, and bonding requirement?",
+    "Is data stored with erasure coding so partial committee compromise cannot destroy retrievability?",
+    "Is there a defined retention period, and does it exceed the withdrawal window users can be expected to claim in?",
+    "Are there multiple independent provers, and what happens if all go offline?",
+    "Does the execution VM support the applications intended, or is it limited to simple transfers and swaps?",
+    "For volitions: can the DA mode be changed after execution, and is it bound into the transaction?",
+    "Is the availability trust assumption disclosed alongside the validity guarantee, not instead of it?"
+  ],
+  "related_patterns": ["zk-rollup", "optimistic-rollup", "plasma", "eip4844-blob", "rollup-as-a-service", "sidechain-validator"],
+  "design_principles": [
+    "Separate validity from availability — they are different guarantees and conflating them is how validiums get oversold.",
+    "Availability is a liveness property, so it needs economic enforcement, not just a signature.",
+    "Move data off the base layer only when the application's cost or confidentiality needs outweigh the loss of trustless exits.",
+    "Make the trust assumption explicit and quantified: who can withhold, and what do users lose."
+  ],
+  "best_practices": [
+    "Prefer a bonded DAC with verifiable information dispersal over an unbonded multisig committee.",
+    "Disclose DAC membership, threshold, and bonding publicly; the assumption should be auditable by users.",
+    "Run at least two independent prover operators to avoid a single point of liveness failure.",
+    "Use a volition rather than choosing one mode for all users if your traffic is mixed.",
+    "Do not call a validium an L2 in marketing material without qualification — it keeps transaction data off-chain.",
+    "Document that withdrawals depend on data served by the committee, not merely on the L1 state root."
+  ],
+  "ecosystem": [
+    "StarkWare StarkEx as the reference implementation operating in both rollup and validium modes",
+    "Polygon CDK validium configuration with its own DA option",
+    "zkSync ZK Stack validium mode with Elastic Chain interoperability",
+    "Celestia, Avail, and EigenDA as external DA layers that can replace or back a DAC",
+    "The 'volition' pattern (StarkEx, zkPorter) letting users choose DA per transaction"
+  ],
+  "references": [
+    "Ethereum Community, Validium, 2025 — https://ethereum.org/developers/docs/scaling/validium/",
+    "StarkWare, Rollup, Validium, Volition — Where is Your Data Stored?, 2022 — https://starkware.co/blog/rollup-validium-volition-where-is-your-data-stored/",
+    "Celestia, The Ethereum Off-Chain Data Availability Landscape, 2022 — https://blog.celestia.org/ethereum-off-chain-data-availability-landscape/",
+    "Ertem Nusret Tas and Dan Boneh, Cryptoeconomic Security for Data Availability Committees, 2022 — https://arxiv.org/abs/2208.02999",
+    "Kamilla Nazirkhanova, Joachim Neu, and David Tse, Information Dispersal with Provable Retrievability for Rollups (Semi-AVID-PR), 2021 — https://eprint.iacr.org/2021/1544"
+  ],
+  "version": "1.0.0"
+}

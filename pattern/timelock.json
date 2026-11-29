@@ -1,0 +1,110 @@
+{
+  "name": "timelock",
+  "aliases": ["timelock-controller", "governance-timelock", "compound-timelock", "operation-delay"],
+  "category": "governance",
+  "layer": "governance",
+  "context": "A DAO or multisig that can change a protocol's parameters, upgrade its contracts, or move its treasury the instant a vote passes has no meaningful governance: a compromised proposer, a flash-loan-boosted vote, or a simple majority acting in bad faith executes instantly and nobody can react. The timelock inserts a mandatory waiting period between the moment an action is approved and the moment it becomes executable. That window is not idle — it is the period during which users can exit, observers can detect a hostile action, and a second vote can cancel. It is the difference between a governance system that is theoretically decentralised and one that is practically reversible.",
+  "mechanism": "An operation is identified by a hash of its contents — target, value, calldata, predecessor, and salt — and passed through schedule → wait → execute. Scheduling records `_timestamps[id] = block.timestamp + delay` and rejects if the delay is below `_minDelay` or if the id is already known. Execution is possible only once `block.timestamp >= _timestamps[id]`; before that, any holder of `CANCELLER_ROLE` (granted to the initial proposers by default at construction) can cancel it. OpenZeppelin's `TimelockController` makes this self-administered: `DEFAULT_ADMIN_ROLE` is granted to the contract itself, so changing the minimum delay or the role set requires going through the timelock like any other operation. `GovernorTimelockControl` binds an OpenZeppelin Governor to a TimelockController — the Governor schedules proposals with `scheduleBatch`, `execute` runs `executeBatch`, and proposal state is derived from the timelock (`Queued`, `Executed`, `Canceled`). The Compound Timelock variant instead queues each transaction separately with an `eta` and applies a `GRACE_PERIOD` after which the proposal is `Expired`.",
+  "invariants": [
+    "The minimum delay MUST only be changeable through the timelock itself — an admin able to lower the delay bypasses the entire mechanism.",
+    "An operation MUST NOT be executable before `block.timestamp >= scheduledAt`, and this check MUST be on-chain, not in a UI.",
+    "The operation id MUST cover every field that changes the operation's effect, including predecessor and salt, or a caller can replay a different action under an approved id.",
+    "A canceller MUST be able to cancel a queued operation at any point before execution.",
+    "Assets and permissions intended to be governed MUST be held by the timelock, not by the Governor — Governor-held assets are unreachable from a proposal.",
+    "Adding additional proposers or cancellers to a Governor-bound timelock is dangerous: they can execute operations directly and veto approved proposals."
+  ],
+  "participants": [
+    {"role": "Proposer", "responsibility": "Schedules an operation with a delay of at least the minimum; also holds the canceller role by default."},
+    {"role": "Executor", "responsibility": "Triggers execution once the delay has elapsed; may be open (address(0)) so anyone can execute."},
+    {"role": "Canceller", "responsibility": "Cancels a scheduled operation during the waiting window."},
+    {"role": "Governor", "responsibility": "Runs the voting process and, when timelock-bound, queues and executes proposals through the timelock."},
+    {"role": "Users", "responsibility": "Monitor the queue and exit or react during the delay window."}
+  ],
+  "use_cases": [
+    "Protocol parameter changes that users need time to adapt to (fee changes, collateral factors)",
+    "Contract upgrades on a live protocol",
+    "Treasury movements requiring a public waiting period",
+    "Emergency response design where a guardian multisig can pause instantly (e.g. Aave Protocol Emergency Guardian) while routine parameter changes still route through the timelock",
+    "Bonded validator add/remove schedules in staking systems"
+  ],
+  "benefits": [
+    "Users always have a known window to exit before any governance action takes effect.",
+    "Gives observers time to detect and publicise a hostile proposal and for the community to cancel it.",
+    "Removes flash-vote execution risk, because a vote cannot be staked and executed within the same block.",
+    "Self-administered minimum delay means no back door to shorten the window.",
+    "The scheduled queue is a public, auditable ledger of pending actions."
+  ],
+  "tradeoffs": [
+    "Every governance action is delayed by the minimum delay, including beneficial ones — slow emergency response is the direct cost.",
+    "Additional proposers or cancellers on a Governor-bound timelock create a veto and a direct-execution path, which OpenZeppelin flags as very risky.",
+    "A very long delay can render a bug fix ineffective, pushing teams toward emergency paths that bypass governance.",
+    "Changing the timelock instance while proposals are queued is unsafe and is explicitly cautioned against.",
+    "Users must actually monitor the queue; the delay only helps if somebody is watching.",
+    "Extra gas and complexity: the Governor must hold proposer (and ideally executor and canceller) roles and route every operation through the timelock."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 6,
+    "scalability": 6,
+    "decentralization": 7,
+    "composability": 7,
+    "liquidity": 5,
+    "simplicity": 7,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Minimum-delay reduction bypassing the timelock, if the admin role can update the delay outside the timelock process.",
+    "Governance capture executing a malicious upgrade immediately after a token-flash-boosted vote passes.",
+    "Operation-id collision: a different action executed under an already-approved id because predecessor or salt were omitted from the hash.",
+    "Emergency paths that in practice bypass the delay, making the timelock decorative.",
+    "Canceller abuse: an unauthorised canceller vetoes legitimate proposals indefinitely, freezing governance.",
+    "Timelock swap during queued operations, leaving proposals pointing at a contract the owner no longer controls."
+  ],
+  "mitigations": [
+    "Make the timelock self-administered and renounce any external admin after initial role configuration.",
+    "Grant `PROPOSER_ROLE` only to the Governor; treat extra proposers or cancellers as a governance-critical change.",
+    "Include predecessor and salt in the operation hash, as `TimelockController` does, to prevent id reuse for different actions.",
+    "Require `delay >= getMinDelay()` and derive the ETA from `block.timestamp`, never from an optimistic UI.",
+    "Put all governed assets and permissions in the timelock; anything held by the Governor is unreachable from a proposal.",
+    "Apply a bounded grace period (Compound style) so a queue does not accumulate stale operations, and handle the `Expired` state explicitly.",
+    "Monitor the `CallScheduled` / `CallSalt` events and alert on unexpected operations."
+  ],
+  "audit_checklist": [
+    "Is `DEFAULT_ADMIN_ROLE` held by the timelock itself, with any deployer admin renounced?",
+    "Is the minimum delay only changeable via a timelocked operation targeting the timelock?",
+    "Does `hashOperation`/`hashOperationBatch` include predecessor and salt?",
+    "Are the proposer, executor, and canceller roles the expected addresses — no unexpected multisigs?",
+    "Are all governed assets and upgradeable contracts owned by the timelock rather than the Governor or an EOA?",
+    "Is the delay enforced on-chain with `block.timestamp`, and is the minimum delay long enough for users to react?",
+    "Is there an emergency path, and if so is it itself delayed?",
+    "Can the timelock instance be changed, and is that blocked while proposals are queued?"
+  ],
+  "related_patterns": ["on-chain-governance", "multisig", "erc20-votes", "snapshot-governance", "quadratic-voting", "conviction-voting"],
+  "design_principles": [
+    "Delay is the product: the waiting window is what converts a vote into a reversible, observable action.",
+    "The delay parameter must be self-governed, or the mechanism is decorative.",
+    "Cover every effect in the operation hash — otherwise the approval does not constrain what runs.",
+    "Governed assets belong to the timelock; assets parked anywhere else are outside the governance boundary."
+  ],
+  "best_practices": [
+    "Use OpenZeppelin's `TimelockController` and `GovernorTimelockControl` rather than a bespoke timelock.",
+    "Renounce the optional admin role immediately after configuring proposers and executors.",
+    "Pick the delay against the reaction time users need — for AMMs, parameter changes need longer than routine ops.",
+    "Derive the timelock salt with the governor address so two governors cannot collide on one timelock.",
+    "Monitor `CallScheduled` events and build a public queue UI; the delay only protects users who can see it.",
+    "Keep the proposers set minimal; every additional proposer is a direct execution path around the Governor."
+  ],
+  "ecosystem": [
+    "Compound Timelock as the original widely-adopted implementation",
+    "OpenZeppelin `TimelockController` and `GovernorTimelockControl` / `GovernorTimelockCompound` extensions",
+    "Aave, Compound, and Uniswap governance as production deployments",
+    "ERC-20 / ERC20Votes holders as voters whose approved proposals feed scheduled operations",
+    "Bug-bounty / security-council multisigs that must themselves operate through the timelock"
+  ],
+  "references": [
+    "OpenZeppelin, contracts/governance/TimelockController.sol, 2025 — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/governance/TimelockController.sol",
+    "OpenZeppelin, GovernorTimelockControl.sol, 2025 — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/governance/extensions/GovernorTimelockControl.sol",
+    "OpenZeppelin, GovernorTimelockCompound.sol, 2025 — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v5.6.1/contracts/governance/extensions/GovernorTimelockCompound.sol"
+  ],
+  "version": "1.0.0"
+}

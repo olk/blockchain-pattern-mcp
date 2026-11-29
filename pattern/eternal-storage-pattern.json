@@ -1,0 +1,126 @@
+{
+  "name": "eternal-storage-pattern",
+  "aliases": ["permanent-storage", "permaweb", "storage-endowment", "pay-once-store-forever", "blockweave"],
+  "category": "storage",
+  "layer": "storage",
+  "context": "Off-chain content storage — including the metadata behind essentially every NFT — has no guarantee at all: objects are garbage-collected when a node fills up, pinning services can shut down, and a gateway URL in a token's metadata is a promise by an unnamed company. The eternal storage pattern answers with a prepaid endowment. The user pays once, at upload, a fee large enough to cover 200 years of replicated storage at current prices; a fraction goes to the miner who includes the transaction, and the remainder is locked in a protocol-controlled storage endowment. From then on miners are paid from that endowment for as long as they keep proving they hold the data, so no subscription, renewal, or uploader liveness is ever required. This is Arweave's design: a blockweave (rather than a linear chain) plus a Proof-of-Access consensus plus a tokenomics that converts a one-off payment into indefinite custody.",
+  "mechanism": "Two halves. Technical: instead of a linear chain, Arweave stores data in a blockweave — a DAG-like structure where each block links to its sequential predecessor plus a pseudorandomly selected recall block from history — and miners prove custody with SPoRA (Succinct Proofs of Random Access). To produce a block a miner must include one or two 256 KiB Recall Chunks chosen pseudorandomly from the whole historical dataset, hash the chunk plus metadata, and find a hash above the network difficulty. Only the miner's own packed representation is eligible, and packs are partitioned into 3.6 TB partitions seeded by the miner's unique address, so only that miner can be rewarded for recalling from that partition — this is what forces even replication of the whole dataset instead of a popular subset. SPoRA is paired with a Verifiable Delay Function so mining is bottlenecked by storage volume rather than retrieval speed, letting miners use commodity HDDs. Economic: the upload fee splits into a miner payment and an endowment contribution. The endowment is a pool from which miners are paid over time as they supply replication proofs, so its purchasing power must grow to match a shrinking cost of storage. Arweave prices that with the Kryder+ rate (the observed rate of decline in the cost of storing a unit of data); users pay 200 years of storage, and assuming storage costs fall only 0.5% per year is sufficient to sustain the endowment indefinitely — historical decline has averaged roughly 38.5% per year. Bundling (ANS-104) amortises overhead: up to 1000 base-layer transactions per block, each of which can carry a bundle of many signed data items (data items only — AR transfers cannot be bundled), so a single protocol transaction can store an unbounded amount of data.",
+  "invariants": [
+    "A miner can only be rewarded for recall chunks from partitions packed with its own mining address — rewards are tied to unique physical copies, not to re-serving the popular subset.",
+    "Storage pricing must satisfy the endowment's solvency: the required endowment payout declines at least as fast as the Kryder+ rate of falling storage cost, or the reserve is exhausted.",
+    "Upload fees cover a sufficient number of physical replicas such that incidental data loss over time is extremely improbable — the fee is a replication budget, not a bandwidth bill.",
+    "Every transaction pays a base fee even when it transfers no data, because every transaction increases block-processing overhead for the network.",
+    "Data added to the weave is immutable — nothing in the dataset can be deleted once written.",
+    "A bundle is atomic with its parent base-layer transaction: an item that is not settled by the parent is never settled, so bundlers must re-post until the parent confirms."
+  ],
+  "participants": [
+    {"role": "Uploader / data owner", "responsibility": "Pays the upfront storage fee once; never pays again, and never has to keep a service running to retain the data."},
+    {"role": "Miner (storage provider)", "responsibility": "Stores the weave, packs its own partitions, supplies Recall Chunks for SPoRA, and is paid from the endowment as it proves continued custody."},
+    {"role": "Storage endowment", "responsibility": "Protocol-controlled AR pool that pays miners over time; the solvency of this pool is the permanence guarantee."},
+    {"role": "Bundler", "responsibility": "Aggregates many signed data items into a single ANS-104 bundle and re-posts it until the parent base-layer transaction confirms."},
+    {"role": "Gateway / AR.IO network", "responsibility": "Indexes the weave and serves content over HTTP/SmartWeave; access layer, not the durability layer."}
+  ],
+  "use_cases": [
+    "NFT metadata and media that must remain resolvable for the lifetime of the token (metadata JSON pinned to Arweave rather than a mutable gateway URL)",
+    "Website and application hosting on the permaweb — deploy once, no server, no renewal",
+    "Archival datasets, research artifacts, and legal records where deletion or loss is unacceptable",
+    "Decentralised frontends and mirrors that must keep serving even when their operator disappears",
+    "Storage for decentralized compute (Arweave AO) where messages and results must be permanently addressable"
+  ],
+  "avoid_when": [
+    "The data is mutable — content addressing makes every edit a new object, so mutable sites need an indirection layer (IPNS-style pointers, or a database on top)",
+    "The data is private — everything on Arweave is public and permanently retrievable once the tx id is known",
+    "The data is very large or frequently rewritten — the fee is per byte uploaded, so high churn is expensive even though storage is 'free' afterwards",
+    "You need deletion or a right to be forgotten, which permanence structurally forbids",
+    "You need instant global availability of reads; the weave is optimised for durability, and retrieval depends on gateway indexers"
+  ],
+  "anti_patterns": [
+    "Treating 'permanent' as a technical guarantee rather than an economic one — permanence is only as good as the endowment's solvency under the Kryder+ assumption and the token price",
+    "Assuming 200 years is guaranteed — it is the minimum the pricing model targets at current prices; if costs fall slower than 0.5%/year or the token loses value, the runway shortens",
+    "Putting frequently-updated data directly on Arweave instead of a pointer structure, which burns fees on every rewrite",
+    "Assuming retrieval is instant — reads go through gateways and indexers, and data is only queryable once the parent transaction is confirmed",
+    "Ignoring bundling and paying full per-transaction overhead for thousands of small files"
+  ],
+  "known_attacks": [
+    "Endowment insolvency — a prolonged fall in the AR token price relative to storage costs shrinks the endowment's purchasing power faster than the Kryder+ model assumes, shortening effective retention",
+    "Replication shortfall — if fees are underpriced relative to actual storage cost, miners stop filling drives evenly and the dataset becomes unevenly replicated, degrading retrievability for cold data",
+    "Mining centralisation — SPoRA's VDF deliberately penalises fast storage to enable commodity hardware, but economics can still concentrate hash-equivalent power",
+    "Data availability at the tail — items that are never retrieved may be pruned by poorly-configured nodes unless explicitly replicated and pinned to a full partition",
+    "Bundler liveness — an item in a bundle that never settles is permanently unsettled; a malicious or offline bundler can censor a submission at zero cost to the network"
+  ],
+  "mitigations": [
+    "Size the upload fee for the intended retention horizon and re-evaluate against the current Kryder+ rate and token price, not the historical one",
+    "Anchor critical data through multiple independent paths (Arweave plus IPFS pinning, or a multi-provider set) rather than a single permanent-storage network",
+    "Use gateways/indexers that keep full partitions rather than relying on hot-path caching",
+    "Submit through bundlers that re-post until the parent confirms, and verify settlement by tx id before treating the data as durable",
+    "Use content addressing plus a pointer (ENS/IPNS-style) for anything that will change, so writes stay rare and cheap",
+    "Monitor endowment solvency as a protocol-level health metric, not a treasury metric"
+  ],
+  "audit_checklist": [
+    "Does the storage fee actually reflect the intended retention years at the current Kryder+ assumption?",
+    "Is the endowment contribution separated from the miner payout, and is solvency monitored?",
+    "Is data replicated across partitions by independent miners, or concentrated on one?",
+    "Are bundles settled by a confirmed parent transaction before the data is treated as durable?",
+    "Is anything mutable being written directly instead of behind a pointer?",
+    "Is any sensitive data being written to a permanently public network?",
+    "Does retrieval depend on a single gateway or indexer?"
+  ],
+  "related_patterns": ["ipfs-storage", "arweave-permanent", "calldata-storage", "snapshot-governance"],
+  "design_principles": [
+    "Pay once, retain forever — convert a recurring subscription into a one-time endowment contribution",
+    "Price the decay of the cost of storage, not the storage itself — the Kryder+ rate is the model parameter that makes the reserve solvent",
+    "Prove custody, not hash power — SPoRA makes the resource being secured (held data) the scarce thing being demonstrated",
+    "Separate availability from durability — gateways serve; the weave retains",
+    "Bundle aggressively — protocol overhead, not bytes, is the scarce resource per upload"
+  ],
+  "best_practices": [
+    "Pin NFTs and app metadata to Arweave and store the tx id (not a gateway URL) in the token",
+    "Put mutable content behind a pointer so you pay per publish, not per edit",
+    "Use bundlers for bulk uploads and confirm the parent transaction settled",
+    "Verify and document the retention assumption you are relying on; 200 years is the model's floor at today's prices",
+    "Keep a second, independently operated copy for anything whose loss would be unrecoverable",
+    "Serve reads through an indexed gateway; do not expect the miner network to serve low-latency reads"
+  ],
+  "ecosystem": [
+    "Arweave protocol (blockweave, SPoRA, endowment, ANS-104 bundling) — the reference implementation",
+    "AR.IO network and IO token — gateway layer, ArNS naming, SmartWeave contracts, and the AR Data Fund",
+    "ArDrive — permaweb file storage on Arweave",
+    "ANS-104 bundle specification — the data-item packaging standard for batched uploads",
+    "Arweave AO — decentralised compute layered on permanent message storage"
+  ],
+  "benefits": [
+    "A single upfront payment with no renewal, subscription, or keeper obligation — retention does not depend on the uploader remaining alive",
+    "Durability is economically secured: miners are paid from an endowment for continuing to prove replication, so they have a direct incentive to retain",
+    "Content is immutable and permanently addressable by transaction id, so metadata behind a token cannot silently change or vanish",
+    "Cost per byte falls over time automatically as storage hardware gets cheaper, because the endowment's purchasing power grows as the Kryder+ rate declines",
+    "Bundling makes bulk upload cheap by amortising per-transaction overhead across thousands of data items",
+    "SPoRA + VDF deliberately shifts mining toward commodity hard drives rather than fast SSDs, reducing the capital cost of running a miner"
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 7,
+    "scalability": 8,
+    "decentralization": 7,
+    "composability": 7,
+    "liquidity": 3,
+    "simplicity": 6,
+    "privacy": 1
+  },
+  "tradeoffs": [
+    "Permanence is economic, not absolute — it holds only while the endowment's purchasing power outpaces the cost of storage, and a token price collapse shortens the runway",
+    "Everything is public and permanent; there is no privacy and no deletion, so the pattern is categorically wrong for anything confidential or subject to erasure",
+    "Uploads are paid per byte, so high-churn data (logs, mutable state) is expensive even though nothing is paid for reads",
+    "Mutable content needs a pointer layer on top, adding a moving part that can itself break",
+    "Reads depend on gateways and indexers rather than the protocol, so availability is separate from durability and can be much worse",
+    "Bundled items depend on a bundler re-posting until the parent confirms; a non-settling bundle is censored at zero protocol cost",
+    "Replication evenness depends on miners behaving honestly about packing partitions, which is an incentive rather than an enforced invariant"
+  ],
+  "references": [
+    "ArweaveTeam, Protocol overview: blockweave, SPoRA, VDF, partitions and the storage endowment, https://github.com/ArweaveTeam/docs.arweave.org-info/blob/master/development/protocol/overview.md",
+    "AR.IO, What is Arweave? — permanent storage, the permaweb, blockweave and Proof of Access, 2025, https://ar.io/articles/what-is-arweave/",
+    "AR.IO Foundation / Permanent Data Solutions, Network + Token White Paper — endowment, 200-year target, Kryder+ rate, https://stmnnh3s5hfbfaxxskvhx3d4l5vkbdxnep34ginzy5bsrlzzxxha.arweave.net/lNjWn3LpyhKC95Kqe-x8X2qgju0j98MhucdDKK85vc4",
+    "ar.io documentation, What are Bundles? — ANS-104 bundle specification and batching rationale, https://docs.ar.io/learn/ans-104-bundles/",
+    "ar.io Permaweb Cookbook, Transactions — gateways, bundlers, and settlement semantics, https://cookbook.ar.io/fundamentals/transactions/"
+  ],
+  "version": "1.0.0"
+}

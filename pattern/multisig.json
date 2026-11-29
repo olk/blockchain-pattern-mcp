@@ -1,0 +1,109 @@
+{
+  "name": "multisig",
+  "aliases": ["multi-signature", "threshold-signature-account", "smart-account-threshold", "safe", "gnosis-safe"],
+  "category": "security",
+  "layer": "wallet",
+  "context": "An EOA has exactly one key: lose it and the funds are gone; share it and a single compromise drains the account. Protocol treasuries, DAO funds, bridges and exchange hot wallets need a second condition — no single key can move funds, and no single key loss can freeze them. The multisig is a contract account that stores an owner set and a threshold in its own state and authenticates a transaction by verifying that many owners signed an EIP-712 hash of it. Because the account is a contract rather than an EOA, it also becomes the natural home for modules (recovery, allowances, spending policies) and guards (transaction policy checks), which is why Safe has become both the dominant multisig implementation and the base layer for account abstraction.",
+  "mechanism": "`Safe.execTransaction` takes `to, value, data, operation, safeTxGas, baseGas, gasPrice, gasToken, refundReceiver, signatures` and a `nonce`. It computes `getTransactionHash` as an EIP-712 struct whose domain carries `chainId` and the Safe's own address, checks the signatures, invokes the guard's `checkTransaction`, executes the call (or delegatecall when `operation == 1`) with `safeTxGas` (or nearly all remaining gas when `gasPrice == 0`), pays the refund when `gasPrice > 0`, emits `ExecutionSuccess` if the inner call succeeded or `ExecutionFailure` if it failed — a failed inner call does not revert the outer one — and finally calls the guard's `checkAfterExecution`. Signature verification accepts packed ECDSA (r‖s‖v), EIP-1271 contract signatures from other smart accounts, pre-approved hashes via `approveHash`, and eth_sign messages, and requires signatures to be sorted by owner address so duplicate confirmations can be detected cheaply. The nonce is post-incremented before execution, so a failed inner call still consumes it — replay protection that does not depend on the call succeeding. Configuration changes — adding owners, changing the threshold — are themselves Safe transactions, so there is no privileged owner path that bypasses the threshold (an enabled module is the exception). Underneath, the core logic is a singleton `Safe` contract used through a `SafeProxy` via delegatecall, so all Safes share one deployed implementation while keeping separate storage.",
+  "invariants": [
+    "A transaction executes only if at least `threshold` distinct current owners' signatures verify against the EIP-712 transaction hash; the count is of distinct owners, not of signature blobs.",
+    "Signatures must be sorted by owner address, which is what makes duplicate confirmations detectable during verification.",
+    "The nonce increments on every `execTransaction`, including ones whose inner call reverted, so a failed attempt cannot be replayed.",
+    "Only a threshold-approved transaction — or an enabled module acting through `execTransactionFromModule` — can change owners, the threshold, modules, the guard or the fallback handler; there is no owner-only shortcut.",
+    "The threshold is always between 1 and the owner count; setting an unreachable threshold must be impossible.",
+    "A failed inner call still emits an event and still pays the relayer refund when `gasPrice > 0`, so the account never loses track of an attempt."
+  ],
+  "participants": [
+    {"role": "Owner", "responsibility": "Signs transactions; may be an EOA, another contract account, or a passkey-controlled signer. Owners — or an enabled module — can change the owner set and threshold."},
+    {"role": "Safe account (proxy)", "responsibility": "Holds assets and state, enforces the threshold, executes calls and delegatecalls."},
+    {"role": "Safe singleton", "responsibility": "Shared implementation containing OwnerManager, ModuleManager, GuardManager, FallbackManager and the execution logic."},
+    {"role": "Executor / relayer", "responsibility": "Submits `execTransaction` on behalf of owners once signatures are collected; cannot bypass the signature check."},
+    {"role": "Module", "responsibility": "Executes transactions without owner signatures once enabled; this is the primary attack surface of any account."},
+    {"role": "Guard", "responsibility": "Runs `checkTransaction` before and `checkAfterExecution` after every Safe transaction; can block execution."}
+  ],
+  "use_cases": [
+    "Protocol and DAO treasuries requiring multi-party authorisation",
+    "Bridge and exchange hot wallets where a single key is unacceptable risk",
+    "Shared control of an NFT or token position among several holders",
+    "Foundation and corporate custody with an offline signer in the threshold",
+    "Base account for recovery modules, spending limits and passkey signers"
+  ],
+  "benefits": [
+    "No single point of failure: compromise or loss of one key below the threshold neither steals nor freezes funds.",
+    "Permissionless participation — signers can be other contracts, so a multisig can be composed with further multisigs or DAOs.",
+    "Extensible without upgrading core logic: modules add capabilities, guards add policy, both removable by a threshold transaction.",
+    "Transaction batching and meta-transaction signing reduce the number of on-chain approvals and enable gasless governance actions.",
+    "Deterministic, auditable configuration: every owner and threshold change is an on-chain event anyone can reconstruct."
+  ],
+  "tradeoffs": [
+    "Latency and coordination cost: every action needs N signatures, which is operationally painful for anything time-sensitive.",
+    "Modules are the real risk. An enabled module can move funds without owner signatures, so a module compromise defeats the threshold entirely.",
+    "A guard can permanently block execution, including recovery — a malicious or buggy guard bricks the account.",
+    "Signer diversity is hard in practice: many teams end up with several keys on one device or one multisig signer, which collapses the independence the threshold was supposed to provide.",
+    "Every transaction's calldata is more expensive than a plain EOA call, and every Safe transaction — even a batched MultiSend — still needs a full threshold of signatures.",
+    "Social recovery is out of scope for the base account; it has to be bolted on as a module, adding its own attack surface."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 5,
+    "scalability": 5,
+    "decentralization": 9,
+    "composability": 8,
+    "liquidity": 8,
+    "simplicity": 6,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Module compromise: an enabled module bypasses signature verification entirely, so a malicious upgradeable module is equivalent to full theft.",
+    "Guard bricking: a guard that reverts in `checkAfterExecution` can block every future transaction, including the one that would remove it.",
+    "Signature type confusion: a contract-signature (EIP-1271) path that trusts an arbitrary contract's `isValidSignature` without checking that the contract is an intended signer.",
+    "Owner-key compromise at threshold: a threshold of M means compromising any M owner keys is full theft — the threshold provides no protection once M keys are phished or collude.",
+    "Permit-based owner-key leakage: a Safe owner is often a smart contract wallet, and an unbounded ERC-20 permit to a third party can drain it without touching the Safe at all.",
+    "Cross-chain approval confusion: the EIP-712 domain binds `chainId` and the Safe address so a signature cannot replay on another chain, but an identical Safe address on a second chain with the same owners can be proposed the same transaction for a separately-collected threshold — signers must verify which chain they approve."
+  ],
+  "mitigations": [
+    "Treat every module and guard as security-critical: audit them, prefer immutable or non-upgradeable ones, and keep the enabled set minimal.",
+    "Use signer diversity across devices, custodians and organisations — a threshold of keys that all live in one place is one key.",
+    "Verify Safe transaction hashes with the chain id and Safe address in the domain, and use the official transaction service rather than hand-rolled signing UIs.",
+    "Check `isValidSignature` semantics of contract signers explicitly; never assume a contract signer is a Safe.",
+    "Restrict token approvals issued by owner smart accounts (Permit2 allowances, infinite approvals) so a leak does not equal a loss.",
+    "Set `safeTxGas` explicitly and require the inner call's success to be checked by the calling application, since ExecutionFailure does not revert."
+  ],
+  "audit_checklist": [
+    "Is every owner/threshold/module/guard/fallback change itself a threshold-approved transaction?",
+    "Are signatures required sorted by owner, and is duplicate detection implemented?",
+    "Does the nonce increment even when the inner call fails?",
+    "Are modules enumerable on-chain, minimal, and non-upgradeable (or governed by a timelock)?",
+    "Can the guard block execution indefinitely, and is there an emergency path that does not depend on it?",
+    "Are contract-signature (EIP-1271) signers explicitly allowlisted rather than trusted generically?",
+    "Does the integration check `ExecutionSuccess` rather than assuming a non-reverting outer call means success?"
+  ],
+  "related_patterns": ["eip712-typed-data", "nonce-management", "social-recovery-pattern", "session-keys-pattern", "erc4337", "layerzero-omnichain"],
+  "design_principles": [
+    "Authorisation lives in the account's own state, so no single key is authoritative.",
+    "Every configuration change is a transaction like any other — there is no privileged path around the threshold.",
+    "Failure is observable, not silent: a failed execution still emits an event and still consumes the nonce.",
+    "Extend through modules and guards rather than by rewriting core logic, so the account stays auditable."
+  ],
+  "best_practices": [
+    "Use Safe (or an equivalent audited implementation) rather than a bespoke multisig.",
+    "Pick a threshold with genuine independence: for 3 owners, 2-of-3; avoid 1-of-N configurations that add ceremony without security.",
+    "Keep an offline or hardware signer in the threshold for treasuries that cannot afford a single-key compromise.",
+    "Review the enabled module set on a schedule, and prefer guard-based policy over module-based permissions where possible.",
+    "Use the Safe transaction service or SDK for signing so the EIP-712 domain (chainId + Safe address) is always correct."
+  ],
+  "ecosystem": [
+    "Safe (formerly Gnosis Safe) smart account: Safe.sol singleton, SafeProxy, OwnerManager, ModuleManager, GuardManager, FallbackManager",
+    "EIP-1271 contract signatures enabling other smart accounts as owners",
+    "EIP-712 typed structured data for Safe transaction hashing with a Safe-specific domain",
+    "Safe Modules ecosystem: Allowance Module, Passkey module, Zodiac-style policy modules",
+    "Account-abstraction stacks (Safe 4337 module, ERC-7579 plugins) layered on the same core"
+  ],
+  "references": [
+    "Safe, Smart Account Concepts (owners, threshold, execTransaction, modules, guards), 2026 — https://docs.safe.global/advanced/smart-account-concepts",
+    "Safe, execTransaction reference (parameters, refund handling, ExecutionSuccess/ExecutionFailure), 2026 — https://docs.safe.global/reference-smart-account/transactions/execTransaction",
+    "Safe, contracts/Safe.sol (signature verification, nonce post-increment, guard hooks, setup), 2026 — https://github.com/safe-global/safe-smart-account/blob/main/contracts/Safe.sol",
+    "Safe, How do Safe Smart Accounts work? (threshold model, modules, guards, singleton + proxy), 2026 — https://docs.safe.global/advanced/smart-account-overview"
+  ],
+  "version": "1.0.0"
+}

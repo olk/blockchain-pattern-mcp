@@ -1,0 +1,109 @@
+{
+  "name": "erc4626-vault",
+  "aliases": ["tokenized-vault", "vault-share-standard"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "Yield-bearing wrappers proliferated faster than any interface could standardise: lending markets, aggregators, and interest-bearing wrappers all invented their own deposit/withdraw naming, their own share decimals, and their own return conventions. Every aggregator therefore shipped a bespoke adapter per protocol, and every integrator re-implemented rounding and fee logic. ERC-4626 fixes that by defining one minimal interface for a vault holding a single underlying ERC-20, with the view functions (`convertToShares`, `previewDeposit`, `maxDeposit`, …) separated from the state-changing ones precisely so a caller can price an action before committing to it.",
+  "mechanism": "The vault is an ERC-20 whose balances are *shares*; the token it holds is the *asset*. Four paired operations exist, and the distinction is the whole point of the standard: `deposit(assets)`/`mint(shares)` take assets and return shares, `withdraw(assets)`/`redeem(shares)` take shares and return assets, and each has a matching `preview*`/`max*` view that must return the identical value without mutating state. `maxDeposit`/`maxMint` are per-receiver while `maxWithdraw`/`maxRedeem` are per-owner, so a vault with per-user caps or a paused state can express that rather than reverting. The spec deliberately mandates rounding *down* on `convertToShares`/`convertToAssets` so the vault never rounds in the user's favour, and explicitly forbids fee inclusion and per-caller variation in the convert functions — they describe the average user's rate, not a quote. The mutable legs round in the vault's favour directionally: deposit/redeem outputs round down, while mint/withdraw input quotes round up. It also requires `totalAssets` to be inclusive of fees charged against assets, which stops vaults from reporting a flattering figure. The critical implementation consequence is that `deposit(assets)` mints no fewer shares than `previewDeposit(assets)` and `withdraw(assets)` burns no more shares than `previewWithdraw(assets)` in the same transaction — the previews are directional bounds, not exact equalities — so integrators can compose with either, but only within the same transaction. The security difficulty is entirely in `totalAssets`: it is the vault's claim on its own balance, and whoever controls that number controls the share price.",
+  "invariants": [
+    "For every deposit of a non-zero amount, `sharesReceived > 0` — a deposit that mints zero shares is a pure loss to the depositor.",
+    "`previewDeposit(x)` must return no more shares than `deposit(x)` mints in the same transaction; `previewMint`/`previewWithdraw` must return no fewer assets/shares than their mutations consume; `previewRedeem` no more assets than `redeem` pays.",
+    "Rounding always favours the vault directionally: deposit/redeem outputs and both `convertTo*` functions round down, while mint/withdraw input quotes round up; the vault must never round in the user's favour.",
+    "`convertToShares` and `convertToAssets` must not include fees, must not vary by caller, and must not reflect slippage.",
+    "`totalAssets` must include fees charged against assets and should include compounding yield.",
+    "The sum of all individually redeemable assets must never exceed `totalAssets`, and `totalSupply` is at least the sum of user shares.",
+    "A round trip (mint N shares then immediately redeem them) must burn at least the value of N shares — it must never be profitable."
+  ],
+  "participants": [
+    {"role": "Depositor", "responsibility": "Supplies assets and receives shares; bears exchange-rate risk and rounding loss."},
+    {"role": "Vault contract", "responsibility": "Holds assets, issues shares, computes the exchange rate and enforces caps."},
+    {"role": "Strategy / underlying protocol", "responsibility": "Deploys the vault's assets to generate yield, which is what makes totalAssets grow."},
+    {"role": "Integrating protocol (aggregator, lending market)", "responsibility": "Consumes the interface and is exposed to exchange-rate manipulation if it prices the share token itself."}
+  ],
+  "use_cases": [
+    "Yield aggregators composing several underlying strategies behind one share token",
+    "Lending market deposit receipts that can be collateralised elsewhere",
+    "Liquid staking tokens that expose a uniform deposit/withdraw interface",
+    "A strategy wrapper presenting a single stable entry point to ordinary users"
+  ],
+  "benefits": [
+    "One adapter instead of N: an aggregator integrates a whole class of vaults through a single, stable interface.",
+    "Quote-before-commit (`preview*`) lets integrators price an action and enforce slippage bounds without simulating the state change.",
+    "Per-receiver (`maxDeposit`/`maxMint`) and per-owner (`maxWithdraw`/`maxRedeem`) limit functions let a vault express caps, allowlists and pause states instead of reverting opaquely.",
+    "Explicit rounding direction removes an entire class of integrator-side accounting disagreements.",
+    "The `deposit`/`mint` symmetry means a caller can pick whichever leg is convenient for their accounting."
+  ],
+  "tradeoffs": [
+    "The interface says nothing about safety, only shape — a compliant vault can still be completely insecure, and ERC-4626 conformance is routinely mistaken for audit.",
+    "`totalAssets` is the single point of failure for the entire exchange rate, and any code path that can change it independently of `totalSupply` is an exploit.",
+    "Virtual shares and a decimals offset add real complexity and a non-obvious share price, and `_decimalsOffset()` defaults to 0 — safe as a baseline (the virtual shares alone make the first-deposit attack unprofitable) but worth raising for high-value assets; inheriting the base contract without reviewing the offset leaves cheap protection on the table.",
+    "Preview consistency is unenforceable across transactions, so any slippage tolerance must be supplied by the caller.",
+    "The single-underlying constraint rules out multi-asset vaults, index funds and baskets.",
+    "Share tokens still need their own price discovery in downstream markets, which reintroduces oracle risk outside the standard."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 6,
+    "scalability": 7,
+    "decentralization": 7,
+    "composability": 10,
+    "liquidity": 8,
+    "simplicity": 7,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Inflation / first-deposit attack: an attacker deposits 1 wei, donates a large amount directly to the vault (raising totalAssets without minting shares), and frontruns the first real deposit so it rounds to zero shares — the attacker then withdraws the victim's assets.",
+    "Direct donation attack: because `totalAssets` is often just `asset.balanceOf(vault)`, anyone can inflate the share price with a plain `transfer` to the vault, with no shares issued. This is the CREAM Finance mechanism and it recurred against protocols using ERC-4626 tokens as collateral.",
+    "Stealth donation attack: repeated small deposit/withdraw cycles leave rounding remainders inside the vault, compounding the exchange rate exponentially and manipulating it without any single dramatic donation.",
+    "Flash-loan amplification: the donation capital is borrowed and returned within one transaction, so the attacker's only cost is gas and the vault can be drained in a single atomic transaction.",
+    "Cross-function reentrancy: a callback during `deposit` invoking `withdraw` before share minting completes, redeeming at a stale exchange rate.",
+    "Permanence of the inflation: unlike an ordinary ERC-20 mispricing, an inflated vault exchange rate cannot be arbitraged away, because redeeming to restore the rate requires withdrawing everything."
+  ],
+  "mitigations": [
+    "Use virtual assets and virtual shares plus a decimals offset sized to the asset (OpenZeppelin's analysis works through 3 and 6 as examples, larger for high-value assets). The default of 0 already makes first-deposit attacks unprofitable via the virtual shares, but raising it multiplies the attacker's cost.",
+    "Compute `totalAssets()` from internal accounting rather than the live token balance, so a donation cannot move the rate. This eliminates direct donation attacks entirely.",
+    "Revert on a deposit that would mint zero shares — this alone blocks the first-deposit variant.",
+    "Require per-operation share minimums or caller-supplied slippage bounds so rounding losses stay below a defined threshold.",
+    "Seed an empty vault atomically at deployment (mint dead shares) rather than leaving it empty for the first depositor.",
+    "For protocols that price ERC-4626 shares downstream, use a rate-limited oracle such as a Correlated-Asset Price Oracle (CAPO) and a kill switch rather than trusting the raw conversion rate.",
+    "Add an invariant test suite whose handler starts from an empty vault and includes an explicit raw-donation action — without that action the harness cannot reach the counterexample at all."
+  ],
+  "audit_checklist": [
+    "Is `_decimalsOffset()` overridden to a non-zero value, or is the vault silently running at 0?",
+    "Does `totalAssets()` read internal accounting, and is the difference from the raw balance explicitly accounted for?",
+    "Do deposits revert when the computed share amount is zero?",
+    "Do the four `preview*` functions satisfy their directional bounds against the state-changing functions in the same transaction (deposit/redeem outputs no worse than preview, mint/withdraw inputs no better)?",
+    "Are `maxDeposit`/`maxMint` receiver-specific and `maxWithdraw`/`maxRedeem` owner-specific, all non-reverting, with `maxDeposit`/`maxMint` returning `2**256-1` only when genuinely unlimited?",
+    "Is `convertToShares` guaranteed to round down, including in the empty/initialisation case?",
+    "Does an invariant test harness start from an empty vault and expose a raw-donation action?",
+    "Can a callback during deposit/withdraw reach another vault function with inconsistent accounting?"
+  ],
+  "related_patterns": ["auto-compounding", "staking-rewards", "over-collateralized-lending", "oracle-pattern", "flash-loan", "reentrancy-guard", "concentrated-liquidity"],
+  "design_principles": [
+    "Separate quote from action — every mutation has a non-mutating preview with matching semantics.",
+    "Rounding always favours the vault, so no depositor can extract value through integer division.",
+    "Express limits as data (`max*`) rather than as reverts, so integrators can branch without simulating failure.",
+    "One underlying asset keeps the exchange rate a single scalar, which is what makes composability tractable."
+  ],
+  "best_practices": [
+    "Inherit OpenZeppelin's ERC4626 and set `_decimalsOffset()` deliberately; never deploy without reviewing the default of 0.",
+    "Use internal balance accounting wherever rebasing assets are not a requirement.",
+    "Never deploy an empty vault to production — seed it atomically or use a large offset.",
+    "Enforce slippage bounds in the calling contract by comparing against a caller-supplied minimum, since preview results go stale across blocks.",
+    "Re-run the invariant suite on every new vault deployment, not just the initial audit — a new market is new attack surface even behind an audited vault contract.",
+    "If the vault deploys to external strategies, verify that strategy-reported values cannot be manipulated by flash loans."
+  ],
+  "ecosystem": [
+    "OpenZeppelin Contracts ERC4626 base with virtual shares and offset",
+    "Yearn vaults, Morpho Vaults, Beefy and TokenSets as production implementations",
+    "YieldBox virtual-asset construction as the origin of the offset defence",
+    "Aggregator integrations treating ERC-4626 as the universal yield interface"
+  ],
+  "references": [
+    "Joey Santoro, t11s, Jet Jadeja, Alberto Cuesta Cañada, Señor Doggo, ERC-4626: Tokenized Vaults, 2021 — https://eips.ethereum.org/EIPS/eip-4626",
+    "OpenZeppelin, ERC-4626 Integration Guide, v5.x — https://docs.openzeppelin.com/contracts/5.x/erc4626",
+    "Euler Finance, Exchange Rate Manipulation in ERC4626 Vaults, 2024 — https://www.euler.finance/blog/exchange-rate-manipulation-in-erc4626-vaults",
+    "Henrique Scocco, OpenZeppelin, ERC-4626 Tokens in DeFi: Exchange Rate Manipulation Risks, 2025 — https://www.openzeppelin.com/news/erc-4626-tokens-in-defi-exchange-rate-manipulation-risks"
+  ],
+  "version": "1.0.0"
+}

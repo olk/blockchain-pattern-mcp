@@ -1,0 +1,116 @@
+{
+  "name": "user-operations-erc4337",
+  "aliases": ["useroperation", "pseudo-transaction", "userop", "alt-mempool-transaction"],
+  "category": "account-abstraction",
+  "layer": "execution",
+  "context": "An Ethereum transaction binds the signer to the payer, to the gas token, and to a single call. Everything users actually want — sponsor my gas, batch these three approvals, sign with a passkey, delegate this narrow permission — violates one of those bindings. ERC-4337 solves this without a hard fork by introducing a *pseudo-transaction*: the `UserOperation`. It lives in its own permissionless mempool, is validated by a singleton EntryPoint contract rather than by the consensus layer, and is bundled into an ordinary transaction before inclusion. That separation of validation from execution is what makes account abstraction deployable on any EVM chain today. EIP-7702 delegation is complementary, not competing: EIP-4337 lists EIP-7702 as a required companion and EntryPoint v0.8+ natively validates EIP-7702 authorizations.",
+  "mechanism": "A UserOperation carries `sender`, `nonce`, `callData`, `signature`, plus — in the unpacked mempool form — `factory` + `factoryData` for counterfactual deployment, separate gas limits (`callGasLimit`, `verificationGasLimit`), fee fields (`maxFeePerGas`, `maxPriorityFeePerGas`), and paymaster fields; on-chain the EntryPoint receives the packed form where `initCode` is the concatenation of factory and factoryData, `accountGasLimits` packs the two gas limits, `gasFees` packs the two fee fields, and `paymasterAndData` concatenates the paymaster fields. (`SenderCreator` is an EntryPoint helper contract, not a UserOperation field.) Bundlers gossip operations, run them through EntryPoint simulation, estimate `preVerificationGas`, and pack profitable ones into `handleOps`. For each operation the EntryPoint first deploys the sender from `initCode` if it has no code yet, then calls `sender.validateUserOp`, which returns a packed `validationData` word (authorizer/aggregator plus `validAfter`/`validUntil`), collects the prefund, then executes the call, then calls `postOp` on the paymaster if one is attached, and finally refunds the deposit excess and pays the bundler. Time-bounded validity is expressed through `validationData`: the account or paymaster packs a 6-byte `validUntil` and 6-byte `validAfter` alongside the authorizer, so it can expire an operation without revoking it; v0.9 also allows block-number ranges when the top bit of both bounds is set. Bundlers must drop operations that would expire before inclusion and must decode the packed return from simulation. Error attribution is by call-tracing — the last entity the EntryPoint called before a revert is the one that caused it — and error codes are namespaced `AA1` (sender creation), `AA2` (sender validation), `AA3` (paymaster validation).",
+  "invariants": [
+    "`validateUserOp` MUST NOT modify state, read its own balance, or call untrusted code — it is invoked off-chain during bundler simulation.",
+    "The account MUST validate that its caller is the trusted EntryPoint it declares.",
+    "The signature MUST bind the `userOpHash`, which itself incorporates `chainId` and the EntryPoint address.",
+    "Total gas consumed MUST be bounded by `preVerificationGas + accountGasLimits`; the EntryPoint refunds before paying the bundler.",
+    "`nonce` MUST follow the two-dimensional scheme — a 192-bit key plus a 64-bit sequence — enforced for every operation by the EntryPoint's NonceManager; accounts wanting classic sequential nonces MUST additionally require the key to be zero.",
+    "The EntryPoint MUST create the sender from `initCode` before running validation, and MUST fail the operation if the sender still has no code; since v0.9, `initCode` for an already-deployed sender is ignored (with an event) rather than reverting."
+  ],
+  "participants": [
+    {"role": "Smart Contract Account (sender)", "responsibility": "Implements validateUserOp and the execution logic; decides what its signature means."},
+    {"role": "EntryPoint (v0.7/v0.8/v0.9, ABI-compatible)", "responsibility": "Singleton contract performing initCode deployment, validation, execution, gas refund, and bundler payment; v0.9 is current."},
+    {"role": "Bundler", "responsibility": "Collects operations from the mempool, simulates, estimates gas, and bundles profitable sets into handleOps."},
+    {"role": "Paymaster", "responsibility": "Optional sponsor that gates and pays for operations, with a stake to deter Sybil griefing."},
+    {"role": "Account factory", "responsibility": "Deploys counterfactual accounts via CREATE2 so the address is valid before first use."},
+    {"role": "Mempool node", "responsibility": "Propagates operations and maintains pending pool state per nonce key."}
+  ],
+  "use_cases": [
+    "Gasless onboarding where a dApp or paymaster sponsors the user's first operation",
+    "Atomic batching — approve, deposit, and stake in one operation",
+    "Passkey and biometric signing flows that cannot produce a single secp256k1 signature",
+    "Session keys granting a game or exchange bounded, expiring authority",
+    "Social recovery, where a guardian threshold rotates the account's signer",
+    "Fee payment in an ERC-20 stablecoin instead of the native asset"
+  ],
+  "benefits": [
+    "Account abstraction with no protocol change — deployable on any EVM chain that accepts arbitrary calls.",
+    "Permissionless participation: anyone can bundle, and the priority fee is the only incentive required.",
+    "Signature semantics are defined entirely by the account, so ECDSA, passkeys, multisig, a session key, or a ZK proof are all interchangeable behind the same envelope.",
+    "Batching and sponsorship are expressible in one pseudo-transaction rather than a sequence of transactions.",
+    "Time-bounded validity and gas refunds are handled by the EntryPoint rather than each integration."
+  ],
+  "tradeoffs": [
+    "Users must route through a bundler endpoint, reintroducing the metadata and IP dependency native transactions removed.",
+    "Inclusion is probabilistic — an unprofitable operation can sit in the pool indefinitely.",
+    "Every operation pays `preVerificationGas` plus calldata for fields a native transaction does not have, so a simple operation is more expensive than a plain transaction.",
+    "Bundler centralisation is an emergent risk that the specification does not prevent, and no bundler is obliged to include any particular operation.",
+    "`validateUserOp` restrictions — no reentrancy, no state writes, no external calls — are a genuine constraint on account design.",
+    "Signature malleability and nonce handling in custom accounts are a recurring source of critical bugs the protocol does not validate for you.",
+    "EIP-7702 gives EOAs delegated code alongside the UserOperation flow; integrators supporting both must decide how delegated EOAs interact with bundlers and paymasters (EntryPoint v0.8+ handles both natively)."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 6,
+    "scalability": 8,
+    "decentralization": 6,
+    "composability": 9,
+    "liquidity": 4,
+    "simplicity": 5,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Validation/execution divergence: an account that reads state in `validateUserOp` lets an attacker change the outcome between a bundler's simulation and the actual `handleOps` call.",
+    "Bundler censorship and liveness dependence — if public bundlers refuse to include, the operation waits; the user can always self-bundle or pay a block builder directly, so the recourse is cost, not impossibility.",
+    "Paymaster griefing and bundle-level DoS: shared paymaster storage means one operation's validation can invalidate others in the same bundle.",
+    "Signature replay and malleability where `ecrecover` is used without binding `chainId` and the EntryPoint into the digest.",
+    "Gas griefing via an operation consuming far more gas than `preVerificationGas` predicted, shifting cost onto the bundler.",
+    "Non-sequential nonce handling letting one operation invalidate or replay another within the same bundle."
+  ],
+  "mitigations": [
+    "Keep `validateUserOp` pure with respect to state: signature recovery, an own-storage view, and EIP-712 domain checks binding `chainId` and the EntryPoint address.",
+    "Use an audited account implementation (SimpleAccount, Safe 4337 module, Kernel, or an audited SDK) rather than implementing IAccount from scratch.",
+    "Run bundler-side simulation as a gate rather than an optimisation — it is the only place divergence is detectable.",
+    "Have paymasters validate against state that cannot be flipped by the operation or by another operation in the same bundle.",
+    "Derive nonces from storage in strictly sequential order and reject out-of-order operations explicitly.",
+    "Pin the EntryPoint version per account; mixing v0.6 with v0.7+ semantics breaks gas accounting (v0.7/v0.8/v0.9 are ABI-compatible).",
+    "Attribute failures during simulation by call-tracing so the responsible entity is identifiable (`AA1`/`AA2`/`AA3`)."
+  ],
+  "audit_checklist": [
+    "Is `validateUserOp` free of state writes, external calls, and balance-dependent reads?",
+    "Does the account verify `msg.sender` is the EntryPoint before doing anything else?",
+    "Is the signature digest bound to `chainId` and the EntryPoint address via EIP-712?",
+    "Are nonces strictly sequential, and is out-of-order submission rejected rather than silently accepted?",
+    "Is `preVerificationGas` bounded and non-zero, and does the account cap its execution gas via `accountGasLimits`?",
+    "Can the sender be deployed counterfactually, so the address is valid before the first operation?",
+    "Are `validAfter`/`validUntil` returned in the packed `validationData` format the bundler can decode?",
+    "For paymasters: is the EntryPoint the only accepted caller, and is the deposit monitored?",
+    "Does the account survive re-entrancy between validation and execution, and is that rejection tested?",
+    "Is the EntryPoint version pinned and consistent between account, paymaster, and bundler configuration?"
+  ],
+  "related_patterns": ["erc4337", "paymaster-pattern", "session-keys-pattern", "social-recovery-pattern", "smart-contract-pattern", "transaction-status-tracking", "unchecked-math"],
+  "design_principles": [
+    "No consensus change — put the capability in userland so adoption does not wait on a hard fork.",
+    "Validation and execution are strictly separated, and that separation is what makes simulation sound.",
+    "Permissionless participation: anyone may bundle, and the priority fee is the only trust or incentive mechanism.",
+    "The account defines its own signature semantics; the protocol only delivers the envelope."
+  ],
+  "best_practices": [
+    "Never let `validateUserOp` call another contract — bundler simulation assumes it cannot.",
+    "Simulate locally before broadcasting and compare EntryPoint revert codes against expected ones.",
+    "Set a generous but bounded `preVerificationGas` and re-estimate rather than reusing across network conditions.",
+    "Use `eth_getUserOperationReceipt` rather than `eth_getTransactionReceipt` for lifecycle tracking, and handle the dropped-and-replaced case for UserOperations.",
+    "Fail closed on unsupported opcodes or unrecognised validation return formats rather than skipping validation.",
+    "Design paymasters with per-sender and global spend caps and alert on deposit balance."
+  ],
+  "ecosystem": [
+    "EntryPoint v0.7/v0.8/v0.9 singleton contracts as the execution hub (v0.9 current since Nov 2025; v0.6 legacy)",
+    "eth-infinitism account abstraction SDK and reference bundler implementations",
+    "Pimlico, Alchemy, Gelato, Biconomy, and Coinbase Smart Wallet as production bundler/paymaster infrastructure",
+    "SimpleAccount, Safe 4337 module, and ZeroDev Kernel v2/v3 as reference smart contract accounts",
+    "EIP-7702 as the complementary protocol-level delegation mechanism, and ERC-7677 for paymaster web services"
+  ],
+  "references": [
+    "Vitalik Buterin, Yoav Weiss, Dror Tirosh, Shahaf Nacson, Alex Forshtat, ERC-4337: Account Abstraction Using Alt Mempool, 2021 — https://eips.ethereum.org/EIPS/eip-4337",
+    "ERC-4337 Documentation, Paymasters, 2024 — https://docs.erc4337.io/paymasters/index.html",
+    "Lukas Rosario, Dror Tirosh, Wilson Cusack, Kristof Gazso, Hazim Jumali, ERC-7677: Paymaster Web Service Capability, 2024 — https://eips.ethereum.org/EIPS/eip-7677",
+    "Remco Bloemen, Leonid Logvinov, Jacob Evans, EIP-712: Typed structured data hashing and signing, 2017 — https://eips.ethereum.org/EIPS/eip-712"
+  ],
+  "version": "1.0.1"
+}

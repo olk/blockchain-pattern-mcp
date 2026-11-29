@@ -1,0 +1,96 @@
+{
+  "name": "flash-swap",
+  "aliases": ["atomic-swap-borrow", "uniswap-v2-flash-swap", "swap-with-callback"],
+  "category": "defi-trading",
+  "layer": "defi-trading",
+  "context": "A flash swap is the AMM-native cousin of the flash loan, and it is not the same pattern: the borrowed asset is the *output* of the swap, not a loan from a separate lending market. Flash swaps debuted in Uniswap V2 — Uniswap V1 has no swap callback at all: when the `data` field of `swap` is non-empty, the pair optimistically transfers the requested output tokens and then calls `uniswapV2Call` on the recipient, before any of the payment is settled. The caller must, before the transaction ends, either pay for the tokens withdrawn, pay for a percentage and return the rest, or return all tokens. Uniswap's own description gives the canonical examples: withdraw 1 ETH, sell it on Oasis for 220 DAI, pay Uniswap back with 200 DAI; or withdraw ETH from Uniswap, add user and Uniswap ETH at Maker, borrow DAI, return DAI. Uniswap V2 enforces the same 0.3% fee by subtracting it from input amounts even on returned tokens; Uniswap V3 kept the pattern as a dedicated `flash` function with a `uniswapV3FlashCallback`.",
+  "mechanism": "The swap function sends the requested output amounts to the recipient, then — only when `data` is non-empty — calls `uniswapV2Call(sender, amount0, amount1, data)` on the recipient. Repayment is checked *after* the callback returns: the pair derives the input amounts from its own post-callback token balances and requires the fee-adjusted invariant to hold (`balance0Adjusted * balance1Adjusted >= reserve0 * reserve1 * 1000**2`). Uniswap V2's blog states the three settlement options exactly — pay for all tokens withdrawn, pay a percentage and return the rest, or return all tokens. The fee is charged even when tokens are returned, because V2 subtracts 0.3% from all input amounts before the invariant update. Because the callback fires *after* the optimistic transfer but *before* payment is verified, any price derived from the pool's drained balances during the callback reflects a skewed, non-final state. That window is the entire attack surface, and it is why downstream protocols must never price off instantaneous pool state.",
+  "invariants": [
+    "After the callback returns, the pool's balance of both assets must cover what it is owed, or the transaction reverts — this is the whole credit model, identical in shape to a flash loan but internal to the pool.",
+    "The LP fee must be charged on the lent amount even when the tokens are returned in full; otherwise the callback is a free 0.3% skim.",
+    "The repayment invariant must be evaluated only after the callback completes; during the callback the pool's actual balances are deliberately inconsistent with its stored reserves.",
+    "The callback recipient must verify the caller is the legitimate pair contract (factory-derived pair-address check on `msg.sender`); `uniswapV2Call` receives only sender, amounts and data, so anything else must be re-derived, never trusted from arguments."
+  ],
+  "participants": [
+    {"role": "Swapper/borrower", "responsibility": "Calls the swap, receives the output asset via the callback, uses it, and settles principal + fee before the transaction ends."},
+    {"role": "Pool contract", "responsibility": "Optimistically transfers output tokens, invokes the callback, then derives inputs from post-callback balances and enforces the fee-adjusted invariant."},
+    {"role": "Callback recipient contract", "responsibility": "Implements `uniswapV2Call` (V2) or `uniswapV3FlashCallback` (V3) and performs the atomic multi-step operation — the pattern exists to enable exactly this."}
+  ],
+  "use_cases": [
+    "Arbitrage across pools within one transaction with no upfront capital.",
+    "Atomic collateral bootstrapping — Uniswap's canonical Maker example: withdraw ETH from Uniswap, add user and Uniswap ETH at Maker, borrow DAI, return DAI to Uniswap — collapsing a multi-step leverage loop into one transaction.",
+    "Atomic swaps and oracle bootstrapping without an intermediary.",
+    "Using borrowed pool reserves to seed a lending position in the same transaction."
+  ],
+  "benefits": [
+    "No upfront capital for an arbitrage or bootstrap, and no separate lender to negotiate with.",
+    "Enables multi-protocol atomic composition where the borrowed asset must literally be the pool's own reserves — no separate lender to negotiate with and no pre-funded capital needed.",
+    "Fee is the only cost, and the fee is the same 0.3% the swap would have charged anyway.",
+    "The canonical teaching case for why instantaneous AMM prices are unsafe as oracles — the 2020 spot-manipulation exploits were funded by the same shape of capital-free atomic borrowing."
+  ],
+  "tradeoffs": [
+    "Its capital-free atomic borrowing is the same shape of capital that funded every early spot-price manipulation exploit (bZx and Cheese Bank both used dYdX flash loans): reserves skewed and consumed within a single transaction.",
+    "Uniswap V3 reshaped the pattern into a dedicated `flash` function (with `uniswapV3FlashCallback`) rather than a swap side-channel; the ecosystem's broader answer was to fix oracles (TWAP, `observe`, Chainlink) rather than to guard any pool's spot price.",
+    "Requires implementing a bespoke callback, so it does not compose with the ERC-3156 borrower ecosystem."
+  ],
+  "quality_attributes": {
+    "security": 4,
+    "cost_efficiency": 8,
+    "scalability": 7,
+    "decentralization": 7,
+    "composability": 8,
+    "liquidity": 7,
+    "simplicity": 7,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Same-transaction spot-price read: skew a pool's reserves with a large swap funded by flash-borrowed capital, and have a victim contract that reads the pool's instantaneous price act on the skewed value in the same transaction. This is the exact mechanism behind the 2020 spot-price-oracle exploits (bZx, Cheese Bank — both funded via dYdX flash loans, not via flash swaps).",
+    "Price manipulation via atomic borrowing: borrow a large amount of tokens with no upfront capital, dump them into a thin venue to move its price, trigger a victim priced off that venue, reverse, repay — the canonical single-transaction attack. A V2 flash swap can supply the atomic capital the same way a flash loan does.",
+    "Forgotten-principal callback: implementing only the fee payment (the 'pay a percentage and return the rest' option) and unintentionally keeping the borrowed tokens, which reverts rather than draining — but the naive version of this pattern is a real footgun.",
+    "Token-hook reentrancy (the V1 lesson — V1 had no flash callback): V1-style exchanges trading an ERC-777 token are re-enterable mid-swap via the tokensToSend hook (OpenZeppelin's exploit-uniswap PoC; the April 2020 imBTC incident); V2's answer was the `lock` mutex on swap/mint/burn plus explicit ERC-777 support, which any AMM re-implementing flash callbacks must replicate since the callback hands control to arbitrary code before balances are verified."
+  ],
+  "mitigations": [
+    "Do not use the pool's instantaneous reserves as a price source; use Uniswap V2's cumulative-price TWAP (or V3's `observe`) which is weighted by time and therefore expensive to move within one block.",
+    "Burn the first MINIMUM_LIQUIDITY (1000 wei, i.e. 1e-15 LP tokens) to the zero address on first mint, as V2 does — this raises the cost of inflating LP share value via donation (roughly $100,000 permanently locked per $100 of share value), though it does not prevent reserve-ratio skew within a transaction.",
+    "Charge the LP fee on returned tokens (V2's approach), so a full return is not cheaper than the ordinary swap.",
+    "If implementing the callback, settle in full before returning; never rely on the partial-repayment option in production.",
+    "Verify balances after the callback returns, and reentrancy-guard the swap entry point (V2's lock) against token transfer hooks."
+  ],
+  "audit_checklist": [
+    "Does any contract value assets off this pool's instantaneous state (reserves, balances, or V3 `slot0`) in the same transaction in which a swap could skew it?",
+    "Is the LP fee charged on tokens returned as part of a flash swap, or can a borrower return principal fee-free?",
+    "Does the callback implementation verify `msg.sender` is the genuine pair (factory-derived address check) rather than trusting caller-supplied arguments?",
+    "Is the swap entry point reentrancy-guarded against ERC-777 / transfer-hook tokens?",
+    "Is the first MINIMUM_LIQUIDITY (1000 wei) permanently locked to the zero address on first mint?",
+    "If this is a V1-style pool, is it known-unsafe as an oracle source and is that documented for downstream integrators?"
+  ],
+  "related_patterns": ["flash-loan", "constant-product-amm", "uniswapx-pattern", "cow-protocol-pattern", "concentrated-liquidity"],
+  "design_principles": [
+    "The borrow is the swap output — that is what makes this distinct from a flash loan and what gives it access to pool reserves directly.",
+    "A callback window between debit and repayment is an inconsistent-state window; anything that reads reserves inside it is unsafe by construction.",
+    "The right fix for manipulation is a better price source (TWAP, oracle) and better liquidity, not guarding the pool's spot price.",
+    "The fee must be charged identically whether tokens are kept or returned, or the callback is an arbitrage against the LPs."
+  ],
+  "best_practices": [
+    "Prefer flash loans from a vetted lender (ERC-3156) for atomic capital; use flash swaps only when the borrowed asset must literally be the pool's output.",
+    "For any price dependency, sample a TWAP over a multi-block window, never the instantaneous reserve ratio.",
+    "When implementing a callback, settle the full amount and fee before returning; treat the partial-repayment option as a footgun.",
+    "If deploying a new AMM with flash callbacks, reentrancy-guard the entry point (V2's `lock` pattern), verify repayment from post-callback balances, and document that instantaneous pool state is unsafe as a price source."
+  ],
+  "ecosystem": [
+    "Uniswap V2 `uniswapV2Call` as the canonical implementation, carried forward in V3 as the dedicated `flash` function with `uniswapV3FlashCallback`",
+    "Uniswap's canonical MakerDAO leverage example (withdraw ETH, add user and pool ETH at Maker, borrow DAI, return DAI) as the canonical use case",
+    "The bZx (~$1m combined) and Cheese Bank (~$3.3m) exploits as the canonical spot-price manipulation attacks funded by the same atomic-borrow shape (both used dYdX flash loans)"
+  ],
+  "references": [
+    "Uniswap, Uniswap v2 Overview (Flash Swaps section: three repayment options, 0.3% fee, Maker/Oasis examples), 2020 — https://blog.uniswap.org/uniswap-v2",
+    "AkshayCHD, Why UniswapV1 is not good for oracle? (V1-unsafe-as-oracle explainer; quotes the 1e-15 / 1000-wei MINIMUM_LIQUIDITY burn rationale), 2020 — https://gist.github.com/AkshayCHD/44ecfa1e576fe2b37a0e1cf301f8beb6",
+    "Uniswap, Uniswap V1 Exchange Contract (uniswap_exchange.vy), 2019 — full source confirms V1 has no swap callback; flash swaps debuted in V2 — https://github.com/Uniswap/uniswap-v1/blob/master/contracts/uniswap_exchange.vy",
+    "TierZero.dev, bZx Flash-Loan Oracle (2020) — spot-price manipulation via flash-borrowed capital, 2023 — https://tierzero.dev/audits/bzx-flash-loan-oracle-2020",
+    "Uniswap, UniswapV2Pair.sol (optimistic transfer, uniswapV2Call(sender, amount0, amount1, data), post-callback invariant check, MINIMUM_LIQUIDITY), 2020 — https://github.com/Uniswap/v2-core/blob/master/contracts/UniswapV2Pair.sol",
+    "Uniswap, Get Started with Uniswap v3 Flash Swaps (dedicated flash function plus uniswapV3FlashCallback), 2021 — https://developers.uniswap.org/docs/protocols/v3/guides/flash-swaps/getting-started",
+    "Glassnode, DeFi Attacks: Flash Loans and Centralized Price Oracles (Cheese Bank: 21k ETH dYdX flash loan, $3.3m, per PeckShield analysis), 2020 — https://research.glassnode.com/defi-attacks-flash-loans-centralized-price-oracles/",
+    "OpenZeppelin, exploit-uniswap (ERC-777 tokensToSend reentrancy PoC against V1-style exchange), 2019 — https://github.com/OpenZeppelin/exploit-uniswap"
+  ],
+  "version": "1.0.1"
+}

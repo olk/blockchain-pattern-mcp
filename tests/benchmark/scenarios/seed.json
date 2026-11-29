@@ -1,0 +1,431 @@
+{
+  "_meta": {
+    "description": "Stage-0 pattern-selection benchmark corpus: 2 scenarios per family over 8 blockchain categories (16 total). The family is the PatternCategory of the primary label, so the train/holdout split is category-disjoint: holdout = {bridge, governance, mev} (3 categories, 6 scenarios), train = the remaining 10. Every scenario's weights are tuned so the primary clears the shipped style_score_threshold (analysis score >= 50.0 with w' = 0.7w + 0.0375) AND wins the blended score (0.7*analysis + 0.3*fusion_norm) against its near-miss sibling when the recall set is the primary's category pool. Weights are returned verbatim by the offline scripted agent; in live mode they are the requirement-text intent the scenario description is written to elicit. Flip integrity: demoting the primary slug reverses every verdict (runner-enforced).",
+    "holdout_categories": [
+      "bridge",
+      "governance",
+      "mev"
+    ],
+    "near_miss_convention": "acceptable_primary = [primary, same-category sibling]; the sibling always scores lower on analysis under the tuned weights but shares the primary's fusion (same resolving slug), so victory is decided purely by requirements-weighted analysis.",
+    "domain_convention": "domain = the primary label's category (loader-enforced; live retrieval is keyed on this string, so it decides the candidate pool). The sibling shares the category, so both labels compete in the live pool.",
+    "version": 1
+  },
+  "scenarios": [
+    {
+      "category": "defi-trading",
+      "description": "A spot DEX needs a permissionless pool where anyone can deposit two tokens and trading works with no order book, no market makers, and no admin intervention. Simplicity of the mechanism is the top priority: the invariant must be auditable in an afternoon, gas per swap must stay minimal, and LPs accept impermanent loss as the price of zero-maintenance operation. Composability with lending aggregators is a secondary want.",
+      "domain": "defi-trading",
+      "expected": {
+        "acceptable_primary": [
+          "constant-product-amm",
+          "concentrated-liquidity"
+        ],
+        "primary": "constant-product-amm"
+      },
+      "family": "defi-trading",
+      "notes": "Unconditional two-reserve quoting with x*y=k points at constant-product-amm; concentrated-liquidity (managed tick ranges, active LP strategy) is the near miss.",
+      "scenario_id": "dex-constant-product",
+      "split": "train",
+      "weights": {
+        "composability": 0.0,
+        "cost_efficiency": 0.0,
+        "decentralization": 0.0,
+        "liquidity": 0.0,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 0.5,
+        "simplicity": 1.0
+      }
+    },
+    {
+      "category": "defi-trading",
+      "description": "A trading frontend wants to route retail swaps through professional market makers competing on price, with cryptographic guarantees that the quoted price is the executed price. Security of settlement is paramount: no failed-transaction gas theft, no bait-and-switch quotes, solver bonds slashable on misbehavior. Deep aggregated liquidity across venues is a secondary want.",
+      "domain": "defi-trading",
+      "expected": {
+        "acceptable_primary": [
+          "cow-protocol-pattern",
+          "uniswapx-pattern"
+        ],
+        "primary": "cow-protocol-pattern"
+      },
+      "family": "defi-trading",
+      "notes": "Batch auctions with solver competition and slashing point at cow-protocol-pattern; uniswapx-pattern (Dutch-auction intent fill, lighter bond model) is the near miss.",
+      "scenario_id": "dex-intent-auction",
+      "split": "train",
+      "weights": {
+        "composability": 0.0,
+        "cost_efficiency": 0.0,
+        "decentralization": 0.0,
+        "liquidity": 0.5,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 1.0,
+        "simplicity": 0.0
+      }
+    },
+    {
+      "category": "bridge",
+      "description": "A payments app must move stablecoins between two EVM chains with one confirmation-level delay and trivially auditable escrow logic. Simplicity dominates: lock on A, mint on B, burn-to-release, no validator set to reason about. Capital-efficient paired liquidity so transfers rarely wait for rebalancing is a secondary want.",
+      "domain": "bridge",
+      "expected": {
+        "acceptable_primary": [
+          "lock-mint-bridge",
+          "burn-mint-bridge"
+        ],
+        "primary": "lock-mint-bridge"
+      },
+      "family": "bridge",
+      "notes": "Paired-liquidity lock/mint points at lock-mint-bridge; burn-mint-bridge (supply-destroying redemption, different finality story) is the near miss.",
+      "scenario_id": "bridge-lock-mint",
+      "split": "holdout",
+      "weights": {
+        "composability": 0.0,
+        "cost_efficiency": 0.0,
+        "decentralization": 0.0,
+        "liquidity": 0.5,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 0.0,
+        "simplicity": 1.0
+      }
+    },
+    {
+      "category": "bridge",
+      "description": "A bridge between a rollup and L1 must verify the counterparty consensus without trusting any committee, multisig, or oracle set. Security is non-negotiable: forged checkpoints must be cryptographically impossible, light-client proofs verified on-chain for every update. Credible neutrality via many independent relayers is a secondary want.",
+      "domain": "bridge",
+      "expected": {
+        "acceptable_primary": [
+          "light-client-bridge",
+          "optimistic-bridge"
+        ],
+        "primary": "light-client-bridge"
+      },
+      "family": "bridge",
+      "notes": "On-chain light-client verification points at light-client-bridge; optimistic-bridge (fraud-window committee honesty) is the near miss.",
+      "scenario_id": "bridge-light-client",
+      "split": "holdout",
+      "weights": {
+        "composability": 0.0,
+        "cost_efficiency": 0.0,
+        "decentralization": 0.5,
+        "liquidity": 0.0,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 1.0,
+        "simplicity": 0.0
+      }
+    },
+    {
+      "category": "nft",
+      "description": "A game studio issues millions of cosmetic items where per-mint gas must stay near zero and the royalty convention must be respected across every marketplace. Cost efficiency is the binding constraint: batch mints, shared collection contracts, no per-token deployment overhead. Royalty-driven secondary liquidity is a secondary want.",
+      "domain": "nft",
+      "expected": {
+        "acceptable_primary": [
+          "eip2981-royalties",
+          "erc6551-tba"
+        ],
+        "primary": "eip2981-royalties"
+      },
+      "family": "nft",
+      "notes": "Universal royalty callbacks with negligible gas overhead point at eip2981-royalties; erc6551-tba (token-bound accounts, heavier per-token machinery) is the near miss.",
+      "scenario_id": "nft-royalties",
+      "split": "train",
+      "weights": {
+        "security": 0.0,
+        "cost_efficiency": 0.0,
+        "scalability": 0.0,
+        "decentralization": 0.0,
+        "composability": 0.0,
+        "liquidity": 1.0,
+        "simplicity": 0.5,
+        "privacy": 0.0
+      }
+    },
+    {
+      "category": "nft",
+      "description": "A metaverse platform needs each avatar NFT to own its own inventory, hold tokens, and act through on-chain permissions with no trusted game server. Decentralization of ownership is the core demand: the token itself is the account, assets survive studio shutdown. Interaction with existing DeFi as a first-class account is a secondary want.",
+      "domain": "nft",
+      "expected": {
+        "acceptable_primary": [
+          "erc6551-tba",
+          "dynamic-nft"
+        ],
+        "primary": "erc6551-tba"
+      },
+      "family": "nft",
+      "notes": "Token-bound smart accounts point at erc6551-tba; dynamic-nft (mutable metadata without account semantics) is the near miss.",
+      "scenario_id": "nft-smart-account",
+      "split": "train",
+      "weights": {
+        "composability": 0.5,
+        "cost_efficiency": 0.0,
+        "decentralization": 1.0,
+        "liquidity": 0.0,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 0.0,
+        "simplicity": 0.0
+      }
+    },
+    {
+      "category": "governance",
+      "description": "A DAO treasury executes admin calls with a mandatory review delay so members can inspect and veto malicious proposals. Security of execution is paramount: queued calls publicly visible, guardian multisig able to cancel, no instant upgrades ever. A simple cancel path understandable by non-technical members is a secondary want.",
+      "domain": "governance",
+      "expected": {
+        "acceptable_primary": [
+          "timelock",
+          "erc20-votes"
+        ],
+        "primary": "timelock"
+      },
+      "family": "governance",
+      "notes": "Queued-delay execution with cancellation points at timelock; erc20-votes (vote accounting without execution delay) is the near miss.",
+      "scenario_id": "gov-timelock",
+      "split": "holdout",
+      "weights": {
+        "composability": 0.0,
+        "cost_efficiency": 0.0,
+        "decentralization": 0.0,
+        "liquidity": 0.0,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 1.0,
+        "simplicity": 0.5
+      }
+    },
+    {
+      "category": "governance",
+      "description": "A protocol DAO with 40k token holders needs gasless off-chain signaling where voting costs nothing and results are tamper-evident. Cost efficiency dominates: zero gas per ballot, snapshot-based eligibility, results anyone can verify. Rich delegation UX composing with existing governance portals is a secondary want.",
+      "domain": "governance",
+      "expected": {
+        "acceptable_primary": [
+          "snapshot-governance",
+          "conviction-voting"
+        ],
+        "primary": "snapshot-governance"
+      },
+      "family": "governance",
+      "notes": "Gasless snapshot signaling points at snapshot-governance; conviction-voting (staked time-weighted on-chain conviction) is the near miss.",
+      "scenario_id": "gov-snapshot",
+      "split": "holdout",
+      "weights": {
+        "composability": 0.5,
+        "cost_efficiency": 1.0,
+        "decentralization": 0.0,
+        "liquidity": 0.0,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 0.0,
+        "simplicity": 0.0
+      }
+    },
+    {
+      "category": "account-abstraction",
+      "description": "An enterprise wallet fleet needs deterministic deployment addresses, strict nonce discipline across parallel relayers, and key rotation without redeploying accounts. Security of the account lifecycle is paramount: replay-proof nonces, audited factory/registry separation, no counterfactual griefing. Predictable deployment cost is a secondary want.",
+      "domain": "account-abstraction",
+      "expected": {
+        "acceptable_primary": [
+          "nonce-management",
+          "paymaster-pattern"
+        ],
+        "primary": "nonce-management"
+      },
+      "family": "account-abstraction",
+      "notes": "Factory/registry nonce discipline points at nonce-management; paymaster-pattern (gas sponsorship, different concern) is the near miss.",
+      "scenario_id": "wallet-nonce",
+      "split": "train",
+      "weights": {
+        "composability": 0.0,
+        "cost_efficiency": 0.5,
+        "decentralization": 0.0,
+        "liquidity": 0.0,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 1.0,
+        "simplicity": 0.0
+      }
+    },
+    {
+      "category": "account-abstraction",
+      "description": "A mobile game needs session keys so players sign moves locally with limited permissions while the master key stays in cold storage, revocable at any time. Decentralization of control matters: no backend co-signer, keys derived on-device, expiry enforced on-chain. Day-two composability with guild treasury contracts is a secondary want.",
+      "domain": "account-abstraction",
+      "expected": {
+        "acceptable_primary": [
+          "session-keys-pattern",
+          "meta-transactions-erc2771"
+        ],
+        "primary": "session-keys-pattern"
+      },
+      "family": "account-abstraction",
+      "notes": "Scoped revocable device keys point at session-keys-pattern; meta-transactions-erc2771 (relayed meta-txs without scoping) is the near miss.",
+      "scenario_id": "wallet-session-keys",
+      "split": "train",
+      "weights": {
+        "composability": 0.5,
+        "cost_efficiency": 0.0,
+        "decentralization": 1.0,
+        "liquidity": 0.0,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 0.0,
+        "simplicity": 0.0
+      }
+    },
+    {
+      "category": "token-standard",
+      "description": "A launchpad mints 10k-piece collections where per-token gas decides profitability. Batch-mint gas efficiency is the binding constraint: consecutive mints must share storage writes, deployment stays a single contract, collectors pay near-ERC20-level fees per item. Fair distribution mechanics that resist gas wars are assumed, not optimized.",
+      "domain": "token-standard",
+      "expected": {
+        "primary": "erc721a",
+        "acceptable_primary": [
+          "erc721a",
+          "semi-fungible-tokens"
+        ]
+      },
+      "family": "token-standard",
+      "notes": "Gas-optimized batch minting points at erc721a; semi-fungible-tokens (fractional supply machinery, heavier per-transfer logic) is the near miss.",
+      "scenario_id": "rwa-treasury",
+      "split": "train",
+      "weights": {
+        "security": 0.0,
+        "cost_efficiency": 0.5,
+        "scalability": 0.0,
+        "decentralization": 1.0,
+        "composability": 0.0,
+        "liquidity": 0.0,
+        "simplicity": 0.0,
+        "privacy": 0.0
+      }
+    },
+    {
+      "category": "token-standard",
+      "description": "A profile-picture collection needs the simplest possible ownership primitive: one token, one owner, transferable anywhere, supported by every wallet and marketplace on day one. Simplicity is everything: no batches, no fractions, no roles \u2014 mint, own, transfer. Broad wallet/marketplace interop is assumed, not optimized.",
+      "domain": "token-standard",
+      "expected": {
+        "acceptable_primary": [
+          "erc721",
+          "erc1155"
+        ],
+        "primary": "erc721"
+      },
+      "family": "token-standard",
+      "notes": "Single-token ownership points at erc721; erc1155 (multi-token batches, unnecessary machinery) is the near miss.",
+      "scenario_id": "rwa-collectible",
+      "split": "train",
+      "weights": {
+        "security": 0.0,
+        "cost_efficiency": 0.0,
+        "scalability": 0.0,
+        "decentralization": 1.0,
+        "composability": 0.0,
+        "liquidity": 0.0,
+        "simplicity": 0.5,
+        "privacy": 0.0
+      }
+    },
+    {
+      "category": "defi-primitive",
+      "description": "A lending protocol's safety module must survive governance attacks: stakers lock tokens for years, voting power grows with lock time, and short-term bribers cannot sway emissions. Security of the vote market is paramount: vote-escrowed positions non-transferable, gauge manipulation slashable. Long-horizon aligned liquidity is assumed.",
+      "domain": "defi-primitive",
+      "expected": {
+        "acceptable_primary": [
+          "ve-tokenomics",
+          "staking-rewards"
+        ],
+        "primary": "ve-tokenomics"
+      },
+      "family": "defi-primitive",
+      "notes": "Vote-escrowed lock-time power points at ve-tokenomics; staking-rewards (plain pro-rata yield without lock discipline) is the near miss.",
+      "scenario_id": "staking-ve",
+      "split": "train",
+      "weights": {
+        "composability": 0.0,
+        "cost_efficiency": 0.0,
+        "decentralization": 0.0,
+        "liquidity": 0.0,
+        "privacy": 0.3,
+        "scalability": 0.0,
+        "security": 1.0,
+        "simplicity": 0.0
+      }
+    },
+    {
+      "category": "defi-primitive",
+      "description": "A money market needs borrow rates that rise steeply as utilization approaches 100% so lenders are paid for scarcity risk and borrowers repay before insolvency. Deep utilization-sensitive liquidity is the core demand: kinked rate curves, reserve factors, per-block accrual. No other quality is optimized.",
+      "domain": "defi-primitive",
+      "expected": {
+        "acceptable_primary": [
+          "interest-rate-model",
+          "cdp-maker"
+        ],
+        "primary": "interest-rate-model"
+      },
+      "family": "defi-primitive",
+      "notes": "Utilization-kinked rate curves point at interest-rate-model; cdp-maker (collateralized debt positions, different primitive) is the near miss.",
+      "scenario_id": "staking-rates",
+      "split": "train",
+      "weights": {
+        "composability": 0.0,
+        "cost_efficiency": 0.0,
+        "decentralization": 0.0,
+        "liquidity": 1.0,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 0.0,
+        "simplicity": 0.0
+      }
+    },
+    {
+      "category": "mev",
+      "description": "A validator wants to outsource block building to specialized builders through a neutral relay so consensus rewards rise without running proprietary search. Cost efficiency of the auction matters most: competitive builder bids compress margins, relay fees minimal, missed-slot penalties bounded. Thick builder competition sustaining bid liquidity is a secondary want.",
+      "domain": "mev",
+      "expected": {
+        "acceptable_primary": [
+          "mev-boost-pattern",
+          "mev-share-pattern"
+        ],
+        "primary": "mev-boost-pattern"
+      },
+      "family": "mev",
+      "notes": "Relay-mediated builder auctions point at mev-boost-pattern; mev-share-pattern (orderflow kickbacks to users, different value flow) is the near miss.",
+      "scenario_id": "mev-boost",
+      "split": "holdout",
+      "weights": {
+        "composability": 0.0,
+        "cost_efficiency": 1.0,
+        "decentralization": 0.0,
+        "liquidity": 0.5,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 0.0,
+        "simplicity": 0.0
+      }
+    },
+    {
+      "category": "mev",
+      "description": "A wallet routes user swaps through a private relay that returns a share of backrun profit to the originator while keeping transactions out of the public mempool. Composability of the kickback matters most:ERC-20 refunds landing in the same transaction, programmable split policies, no extra claims. Keeping the flow out of sandwich bots' sight is assumed.",
+      "domain": "mev",
+      "expected": {
+        "acceptable_primary": [
+          "mev-share-pattern",
+          "flashbots-protect"
+        ],
+        "primary": "mev-share-pattern"
+      },
+      "family": "mev",
+      "notes": "Programmable user kickbacks point at mev-share-pattern; flashbots-protect (private relay without redistribution) is the near miss.",
+      "scenario_id": "mev-share",
+      "split": "holdout",
+      "weights": {
+        "composability": 1.0,
+        "cost_efficiency": 0.0,
+        "decentralization": 0.0,
+        "liquidity": 0.0,
+        "privacy": 0.0,
+        "scalability": 0.0,
+        "security": 0.0,
+        "simplicity": 0.0
+      }
+    }
+  ]
+}

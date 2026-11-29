@@ -1,0 +1,140 @@
+{
+  "name": "interest-rate-model",
+  "aliases": ["utilization-curve", "kinked-rate-model", "borrow-rate-curve", "two-slope-curve", "kink-model", "borrow-apr-curve"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "A lending market is one shared pool of depositors' liquidity. Somebody can withdraw it at any moment, and if all of them try at once there is nothing left — so the borrow rate is not a price of money, it is the price of *withdrawal priority*. The model exists to hold utilisation near a target where suppliers can still exit, and it does that by making the rate a steep function of one variable. The canonical form is a piecewise linear curve with a kink. Below the optimal utilisation `U*` the borrow rate climbs gently: `R = R_base + (U / U*) · slope1`. Above it the slope changes by an order of magnitude: `R = R_base + slope1 + ((U − U*) / (1 − U*)) · slope2`, where slope2 is typically 15–75× slope1. Suppliers are paid the borrow rate pro-rated by utilisation and net of a reserve factor, so the same curve that prices borrowers funds depositors and the protocol. The design problem is that the parameters are set by governance and their effects are notoriously counter-intuitive, which Aave's own risk forum states plainly: the mechanism is effective 'provided appropriate parameters are determined', but because borrower and supplier behaviour responds through elasticity that is often non-linear and differs between the two sides, small parameter changes can be amplified. The concrete consequence shows up in the governance record — a proposal to move USDT's kink from 0.9 to 0.8 and raise slope2 from 0.6 to 0.75 was justified by measured data, not intuition: an analysis of how long each market spent above the kink and how long it took to return, concluding that 6 to 12 hours is the ideal recovery window and that TUSD repeatedly exceeded it. That is what makes this a pattern rather than a formula — the curve is simple, and getting its four numbers right against observed user elasticity is the whole job.",
+  "mechanism": "Four governance parameters define a market's curve, plus a fifth for the split. **Base rate** is the floor, charged regardless of utilisation; Aave later added a non-zero base specifically to reduce the gradient between zero and `U*`, accepting that borrowing becomes slightly more expensive at low utilisation. **Slope1** is the rate at `U*` when base is zero, i.e. the gentle slope below the kink; the rate at the kink is exactly `base + slope1`. **Optimal utilisation** `U*` is the target the protocol wants — typically 80–90% for stablecoins, 45–65% for volatile assets, which the risk literature reads as setting a baseline market rate appropriate to the asset's volatility while keeping debt recoverable through liquidations. **Slope2** is, in Aave's parametrization, normalised so the rate at full utilisation is exactly `base + slope1 + slope2` (Compound-style jump models parametrize the post-kink segment differently), and it is the emergency brake: it must be large enough that a utilisation spike past the kink is expensive enough to force repayment. **Reserve factor** splits the interest earned: suppliers receive `R_borrow × U × (1 − reserveFactor)`, and the remainder accrues to the protocol's reserves. Utilisation itself is borrows over withdrawable liquidity — Compound's WhitePaperInterestRateModel uses `borrows / (cash + borrows − reserves)`, while Aave uses `totalDebt / (availableLiquidity + totalDebt)` — either way the point is that the curve must measure genuine demand against genuinely withdrawable liquidity. Above the kink the curve's gradient is roughly 15–75× steeper, which is what a control-theoretic analysis of Aave's strategy identifies as the kink in the transfer function and the source of its nonlinearity. That nonlinearity is why parameters are hard to tune: elasticity differs for borrowers and suppliers and is itself non-linear, so the kink at `U*` can magnify small changes. Governance proposals accordingly argue from measured residency data — how long a market sits above the kink, and how long it takes to come back — rather than from the shape of the curve alone.",
+  "invariants": [
+    "The borrow rate must be continuous at `U*` — `base + slope1` on both sides — or the market experiences a discontinuous jump in APR at a point where nothing changed",
+    "On Aave-style curves the rate at full utilisation must equal `base + slope1 + slope2` exactly, since the normalisation is what makes slope2 interpretable — Compound-style jump models parametrize the post-kink segment differently, so check each model's own normalisation",
+    "Utilisation must be computed against withdrawable liquidity (Compound: `borrows / (cash + borrows − reserves)`; Aave: `totalDebt / (availableLiquidity + totalDebt)`), not against gross deposits, or the curve prices a liquidity the market does not have",
+    "Supply rate must never exceed borrow rate; the reserve factor is subtracted from the product, so any parameter change that violates this is an error",
+    "Slope2 must be large enough that a spike past `U*` is economically prohibitive for new borrows, otherwise the kink does not brake anything",
+    "`U*` must be set per asset class rather than globally — 80–90% for stablecoins, 45–65% for volatile assets — because it encodes the asset's liquidation behaviour",
+    "Rate changes must be applied through indexes, never by iterating depositors"
+  ],
+  "participants": [
+    {"role": "Borrowers", "responsibility": "Set utilisation by borrowing; their elasticity above the kink is the mechanism that returns the market to target."},
+    {"role": "Suppliers", "responsibility": "Provide liquidity, receive the supply rate, and depend on `U*` for their ability to exit."},
+    {"role": "Risk admin / governance", "responsibility": "Sets base, slope1, slope2, `U*` and the reserve factor, and is accountable for the measured recovery behaviour."},
+    {"role": "Protocol reserves", "responsibility": "Receive the reserve-factor slice; an input to the utilisation denominator, not just a sink."},
+    {"role": "Recursive/leveraged positions", "responsibility": "Their profitability depends on the supply rate offsetting the borrow rate, so parameter changes can move them abruptly."}
+  ],
+  "use_cases": [
+    "A pooled lending market where suppliers need a guaranteed exit window at normal utilisation",
+    "Stablecoin markets, where high `U*` (80–90%) is acceptable because volatility is low and liquidation is reliable",
+    "Volatile-asset markets, where `U*` is set lower (45–65%) so a smaller utilisation spike still leaves withdrawable liquidity",
+    "Recursive strategies (deposit wstETH, borrow wETH) where the supply rate and borrow rate must be set jointly",
+    "Markets where a stable-rate borrow mode exists alongside the variable curve (Aave v2 kept separate stableRateSlope1/2 parameters, set equal to the variable slopes in practice; v3 removed stable borrowing)"
+  ],
+  "avoid_when": [
+    "The market is isolated per position (CDP-style), because utilisation is per-user and a global curve has nothing to key on",
+    "Borrowing is peer-to-peer with individually negotiated terms, where there is no shared pool whose liquidity must be rationed",
+    "Rate parameters are not governance-adjustable, because the curve will need tuning against real elasticity and the data arrives after launch",
+    "A fixed or externally-benchmarked rate is required (rate pegged to an off-chain index), where utilisation is not the pricing variable",
+    "The asset's liquidation behaviour makes high `U*` unsafe — the target is a claim about how reliably debt can be recovered"
+  ],
+  "anti_patterns": [
+    "Copying mainnet parameters to a new market without measuring residency above the kink, which is the only evidence that the curve works",
+    "Setting slope2 close to slope1, which removes the kink's braking function and makes the 'target' meaningless",
+    "A non-zero base without understanding that it lowers the gradient below `U*` and raises the cost of low-utilisation borrowing",
+    "Computing utilisation against gross deposits rather than net of reserves, overstating available liquidity",
+    "Treating the curve as continuously tunable without accounting for recursive positions that can move in and out abruptly when rates shift",
+    "Setting `U*` globally across assets instead of per volatility class, encoding a liquidation assumption into an interest parameter",
+    "A discontinuity at `U*` from mis-normalising slope1 or slope2, so the rate jumps with no underlying change",
+    "Inferring market behaviour from the shape of the curve rather than from measured time spent above the kink and time to recovery"
+  ],
+  "known_attacks": [
+    "Liquidity crunch at the kink: utilisation crossing `U*` triggers mass repayment demand that suppliers cannot absorb, and withdrawals fail in practice",
+    "Rate-spike griefing: an attacker borrows to push utilisation past `U*`, spiking the borrow APR for every borrower and straining supplier withdrawals, then repays — the curve's brake is usable as an attack",
+    "Recursive-position cascade: leveraged loops unwind when rates move, amplifying the utilisation change that caused them",
+    "Parameter gaming: a large borrower manipulating utilisation to shape their own borrow rate, where position size is material relative to the pool",
+    "Reserve-factor misconfiguration creating a supply rate above the borrow rate, which would drain the reserve and is a hard invariant failure",
+    "Elasticity asymmetry: suppliers respond to rates far more slowly than borrowers, so the recovery window can far exceed the designed one"
+  ],
+  "mitigations": [
+    "Measure residency above the kink and time-to-recovery per market and tune against those numbers, not intuition",
+    "Keep slope2 an order of magnitude above slope1 so the kink genuinely brakes",
+    "Set `U*` per asset volatility class and document the liquidation assumption it encodes",
+    "Compute utilisation net of reserves so the curve prices withdrawable liquidity",
+    "Assert supply rate ≤ borrow rate on-chain and treat a violation as a critical failure",
+    "Cap position size or add borrow caps on markets where a single actor can materially move utilisation",
+    "Model recursive and leveraged positions explicitly before changing parameters, since they can move abruptly",
+    "Alert on utilisation pinned at or near `U*`, which means the curve is not controlling the market"
+  ],
+  "audit_checklist": [
+    "Is the rate continuous at `U*`, and does it reach the model's documented maximum at full utilisation (Aave-style: `base + slope1 + slope2`)?",
+    "Is utilisation computed against withdrawable liquidity (Compound: `borrows / (cash + borrows − reserves)`; Aave: `totalDebt / (availableLiquidity + totalDebt)`)?",
+    "Is slope2 at least roughly an order of magnitude above slope1, and has residency above the kink been measured?",
+    "Is `U*` set per asset class and justified by that asset's liquidation behaviour?",
+    "Is the reserve factor subtracted on the supply side, and is supply rate ≤ borrow rate enforced?",
+    "Are rate changes applied through indexes without iterating depositors?",
+    "Have recursive/leveraged positions been modelled, and can a single actor materially move utilisation?",
+    "Is there a base rate, and if so has the effect on low-utilisation borrowing been accepted deliberately?",
+    "Are stable-rate borrow modes (v2) parametrized with their own slopes and kept consistently above the variable curve?"
+  ],
+  "related_patterns": ["over-collateralized-lending", "cdp-maker", "erc4626-vault", "flash-loan", "liquidation-mechanism", "liquid-restaking-lrt"],
+  "design_principles": [
+    "The borrow rate prices withdrawal priority, not money — it exists to ration access to a shared pool",
+    "Put the kink where the market should sit, and make the slope beyond it prohibitive",
+    "Utilisation must be measured against liquidity that can actually leave",
+    "Parameters are empirical: residency above the kink and time-to-recovery are the evidence, the curve shape is not",
+    "Elasticity is asymmetric and non-linear, so small parameter changes are not small effects",
+    "The curve funds suppliers and the protocol simultaneously; the reserve factor is a policy choice inside a pricing formula"
+  ],
+  "best_practices": [
+    "Set `U*` per asset volatility class (80–90% stablecoins, 45–65% volatile) rather than globally",
+    "Keep slope2 roughly 15–75× slope1 so the kink has braking force",
+    "Measure how long each market sits above the kink and how long recovery takes; tune to a 6–12 hour recovery window",
+    "Compute utilisation net of reserves",
+    "Assert supply rate ≤ borrow rate on-chain",
+    "Add a base rate deliberately, accepting the lower gradient below `U*`",
+    "Model recursive strategies before changing parameters, and watch for abrupt inflows and outflows",
+    "Alert on utilisation pinned at `U*`, which means the mechanism has stopped controlling anything"
+  ],
+  "ecosystem": [
+    "Aave v2/v3 InterestRateStrategy (calculateInterestRates, getVariableRateSlope1/2, getBaseVariableBorrowRate, getMaxVariableBorrowRate)",
+    "Aave governance interest-rate-curve proposals (ARFC/ARC) and Gauntlet's parameter guidance",
+    "Compound v2 WhitePaperInterestRateModel (base rate plus a linear function of utilisation) and JumpRateModelV2 (base rate, multiplier, jump multiplier, kink)",
+    "Morpho Blue AdaptiveCurveIRM"
+  ],
+  "benefits": [
+    "Suppliers retain a withdrawable window at normal utilisation, which is the whole liquidity promise of a pooled market",
+    "The kink gives an automatic brake: past `U*` the rate rises fast enough to force repayment without any keeper",
+    "One curve funds borrowers, suppliers and the protocol's reserves, so the incentive structure is internally consistent",
+    "Four interpretable parameters make the market's behaviour explainable and governance-tunable",
+    "Rate changes apply through indexes, so the cost of running the market scales with transactions rather than depositors",
+    "Per-asset `U*` encodes each asset's liquidation behaviour where it belongs"
+  ],
+  "tradeoffs": [
+    "Parameter effects are counter-intuitive and feedback-driven, so tuning from the curve's shape rather than from measured behaviour gets it wrong",
+    "Elasticity is asymmetric — borrowers react faster than suppliers — so recovery routinely exceeds the designed window",
+    "Utilisation above `U*` still blocks withdrawals, so the curve prices the condition rather than preventing it",
+    "The kink is usable as an attack: a large borrower can spike the rate for everyone by moving utilisation",
+    "Recursive and leveraged positions can move abruptly in response to a parameter change, amplifying its effect",
+    "A high `U*` maximises yield and minimises idle capital while simultaneously removing the exit liquidity suppliers were promised",
+    "Stable-rate modes (Aave v2) carry their own slopes that must be kept above the variable curve, and can sit at a very different point on the curve than the variable rate suggests"
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 8,
+    "scalability": 9,
+    "decentralization": 7,
+    "composability": 8,
+    "liquidity": 9,
+    "simplicity": 8,
+    "privacy": 5
+  },
+  "references": [
+    "Aave Protocol Documentation, Interest Rate Strategy — the two-slope model around OPTIMAL_USAGE_RATIO, calculateInterestRates returning liquidity and variable borrow rates, and the per-reserve accessors getBaseVariableBorrowRate / getVariableRateSlope1 / getVariableRateSlope2 / getMaxVariableBorrowRate, https://aave.com/docs/aave-v3/smart-contracts/interest-rate-strategy",
+    "Aave Protocol Documentation, V3 Overview — 'below the optimal point, borrow rates rise with the first slope; above it, they rise faster with the second slope. Supplier yields are funded by borrower interest net of the reserve factor', https://aave.com/docs/aave-v3/overview",
+    "Gauntlet on the Aave Governance Forum, 'Gauntlet extending support for Interest Rate Curves' — the two-part linear function, the reserve factor as a fifth parameter, and the explicit caution that effects 'may be counterintuitive' because elasticity differs between borrowers and suppliers and may be non-linear, https://governance.aave.com/t/gauntlet-extending-support-for-interest-rate-curves/10391",
+    "[ARC] Interest Rate Curve Changes for Aave V2 ETH: November 2022 — the empirical methodology (measuring time above the kink and time to return to 25% of the buffer zone, concluding 6–12 hours is ideal, TUSD repeatedly exceeding it) and the proposed USDT kink 0.9→0.8 with slope2 0.6→0.75, https://governance.aave.com/t/arc-interest-rate-curve-changes-for-aave-v2-eth-november-2022/10884",
+    "[ARFC] wETH & wstETH Interest Rate Curve — introducing a Base to reduce the gradient below Uoptimal at the cost of slightly more expensive low-utilisation borrowing, and the wstETH recursive-strategy parameters (Base 0.25%, Slope1 4.5%, Slope2 80%, Optimal 45%, RF 15%), https://governance.aave.com/t/arfc-weth-wsteth-interest-rate-curve-ethereum-network/11372",
+    "Adaptive Money Market Interest Rate Strategy Utilizing Control Theory, arXiv:2407.10426 — the piecewise-linear description of Aave's strategy, the kink identified as the discontinuity in the transfer function, Uoptimal tied to asset volatility and debt recoverability in liquidations, and the critique of Morpho's adaptive curve's sensitivity to fluctuations around target utilisation, https://arxiv.org/pdf/2407.10426",
+    "Leveraged positions on decentralized lending platforms, arXiv:2601.14005 — formal statements of the linear and kinked rate models, the normalisation that slope1 is the rate at target utilisation and slope2 the rate at full utilisation, and the closed-form optimum when λ lies between the marginal costs at the kink, https://arxiv.org/pdf/2601.14005",
+    "Compound: The Money Market Protocol (whitepaper v1.0, Feb 2019) — pools with algorithmically derived interest rates based on supply and demand for the asset (canonical compound.finance/documents URL currently redirects to a landing page; live PDF mirror), https://eauapcddxck6wa2w2ufzqnjvg7u7bgw22fh6fkdkwooyeh7twypq.arweave.net/ICgHiGO4lesDVtULmDU1N-nwmtrRT-KoarOdgh_zth8/documents/Compound.Whitepaper.pdf"
+  ],
+  "version": "1.0.0"
+}

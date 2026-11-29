@@ -1,0 +1,134 @@
+{
+  "name": "burn-mint-bridge",
+  "aliases": ["burn-and-mint-bridge", "supply-conserving-bridge", "mint-authority-bridge", "oft-bridge", "canonical-mint-bridge"],
+  "category": "bridge",
+  "layer": "bridge",
+  "context": "A bridge has to move value between two chains that do not share a ledger, and there are exactly two things it can do with the representation of the asset on the far side: hold the real thing and promise a claim, or destroy the claim and create a new one. The second is burn-and-mint, and it is materially different from lock-and-mint in a way that is easy to miss because both are described as 'the token is minted on the other side'. Lock-and-mint custodies: the user's canonical tokens sit in a bridge vault and the destination holds a wrapped claim against that vault, so the bridge's solvency is a balance it can be shown to hold. Burn-and-mint custodies nothing: the representation on the source is burned to zero and an equal amount is minted on the destination, so the invariant is not 'the vault can cover the wrapped supply' but 'aggregate supply across all chains is conserved'. Polygon's Unified Bridge documentation makes the distinction concrete by classifying assets rather than bridges — for a foreign ERC-20, the source-chain action is 'burn ERC20 tokens from user' and the destination action is 'mint wrapped tokens to user', whereas for a token native to the source the action is a transfer into and out of the bridge contract. That single table is where the design decision actually lives, because the same bridge is lock-and-mint for some assets and burn-and-mint for others. The payoff is real: no vault to be drained or re-used, no wrapped-versus-canonical distinction for that asset, and a token whose address and semantics can be identical on every chain (LayerZero's OFT pattern). The price is that the bridge now needs the *mint authority* on the token, which is a strictly stronger capability than custody, and it cannot be granted lightly: the token's own security model may not survive it.",
+  "mechanism": "The flow mirrors lock-and-mint with one substitution at each end. Inbound: the user calls the bridge, the source-chain leg burns the amount (`burnFrom(msg.sender, amount)` for WETH or a foreign ERC-20, per the Unified Bridge table), a `BridgeEvent` is emitted with the destination network, destination address, amount and token, and the transaction is added as a leaf to the Local Exit Tree. On the destination, once proof verification succeeds against the Global Exit Root, the token is minted to the destination address — and for a foreign ERC-20 bridging for the first time, a new token contract is *deployed* to host the foreign asset before the mint. Outbound: the reverse — the representation is burned on the far chain and the amount is minted or released on the home chain after the exit proof. The security-relevant difference sits in the token contract rather than the bridge: because the same contract (or one deployed by a deterministic deployer at a predictable address) must be able to mint on the destination chain, the token is no longer a fixed-supply asset on that chain. Supply conservation is enforced by the bridge's accounting, not by the token's `totalSupply`. In the strongest form (Layerzero OFT) the identical contract is deployed at the same address on every chain in the set, and 'bridging' is indistinguishable from a burn on one chain plus a mint on another as far as holders are concerned — which is also what makes the pattern composable with ordinary ERC-20 tooling.",
+  "invariants": [
+    "Aggregate supply across every chain in the bridge's asset set must be conserved: every mint must be backed by exactly one prior burn, with no exception path",
+    "The mint authority must be restricted to the bridge (and its upgrade path), and no other actor may mint an unrepresented amount",
+    "A burn must be irreversible and must not be observable as recoverable; otherwise the 'conserved' claim is unverifiable",
+    "The exit/entry proof must be verifiable against a committed root, and the same message must never mint twice",
+    "If a first-time foreign asset deploys a new token contract, that deployment must be deterministic or user-specified-and-verified, or two identical assets can exist on one chain",
+    "The bridge must be able to prove, per asset, which supply it accounts for — otherwise a mint authority change silently breaks the conservation invariant",
+    "Where an exit roots on a security committee rather than on-chain proof (as in a PoS-style bridge), the mint authority inherits that committee's trust and must be disclosed as such"
+  ],
+  "participants": [
+    {"role": "User", "responsibility": "Approves and burns the source representation (or has it burned) and receives the minted destination representation."},
+    {"role": "Bridge contract (source)", "responsibility": "Validates parameters, performs the burn, emits the BridgeEvent and appends the leaf to the Local Exit Tree."},
+    {"role": "Token contract", "responsibility": "Grants and constrains the mint/burn authority — the actual trust anchor, and a change to the asset's own security model."},
+    {"role": "Bridge contract (destination)", "responsibility": "Verifies the Merkle proof against the Global Exit Root, mints, and marks the message claimed."},
+    {"role": "Security committee / validators", "responsibility": "Sign the Global Exit Root; whoever they are determines whether minting is trust-minimised or trust-based."},
+    {"role": "Global Exit Root publisher", "responsibility": "Aggregates per-chain exit roots; the root every destination-side proof is checked against."}
+  ],
+  "use_cases": [
+    "Foreign ERC-20s bridged to a chain where they have no canonical representation — burned on the way out, a new contract deployed and minted on the way in",
+    "WETH bridging, where the source action is an explicit burn of the wrapped representation rather than an escrow",
+    "Assets whose wrapped and canonical forms should be indistinguishable, eliminating the depegging question entirely",
+    "Layerzero OFT-style deployments where one contract at one address serves every chain in the set",
+    "Chains that already run their own mintable token (native gas tokens), so the destination leg is a transfer rather than a mint",
+    "Any bridge design that wants to avoid a vault of user-custodied balances"
+  ],
+  "avoid_when": [
+    "The token's security model does not tolerate a mint authority — most fixed-supply ERC-20s exist precisely to have none, and granting one to a bridge inverts that decision",
+    "The bridge cannot guarantee a 1:1 burn/mint correspondence, because the entire security argument is conservation",
+    "The source representation is not burnable by the bridge, or burning it emits events other tooling depends on (a transferred ERC-721 losing its transfer history)",
+    "A custodial model is required for regulatory or audit reasons, which is the one thing this pattern gives up",
+    "The exit root is produced by a committee you are unwilling to describe as a mint authority in the threat model"
+  ],
+  "anti_patterns": [
+    "Calling this 'minting bridged tokens' without stating that the mint authority moved onto the destination chain — that is the whole security change",
+    "Mixing lock semantics for some assets and burn semantics for others without a per-asset accounting record, so supply conservation becomes unverifiable",
+    "Deploying the destination-side token contract non-deterministically on first use, which allows two tokens with the same claim to exist",
+    "Leaving a mint role on the token that the bridge does not exclusively control, so anyone can inflate the unbacked side",
+    "Assuming the wrapped/canonical distinction disappears for free; it disappears only if the same contract serves every chain",
+    "Treating 'burned' as equivalent to 'escrowed' in accounting, when only one of them leaves a balance a liquidator can seize",
+    "Documenting the bridge as non-custodial while the mint key is held by a small committee"
+  ],
+  "known_attacks": [
+    "Mint-authority compromise: whoever can mint can inflate the destination representation without a matching burn, and the loss lands on every holder of the wrapped asset",
+    "Exit-root compromise: a malicious or colluding set of signers publishes a root containing fabricated burn events, minting unbacked supply",
+    "In-transit liquidity freeze: assets burned but awaiting the second step of a Burn-and-Prove withdrawal remain unredeemable; the cross-chain tracing literature attributes the long tail to users delaying the claim step and to dependence on the validator set, with extremes reaching months (Polygon PoS bridge, arXiv:2504.15449)",
+    "Double-mint via root reorganisation: a message proven against a superseded root being re-proven and claimed twice",
+    "Token-specific breakage: mint/burn hooks, transfer taxes or pause rights on the token breaking the bridge's assumptions",
+    "Fragmented issuance: the same asset deployed by two different bridges at two addresses, splitting liquidity and confusing accounting"
+  ],
+  "mitigations": [
+    "Restrict mint/burn authority to the bridge and document who holds the upgrade path",
+    "Make burn events non-recoverable and verify per-asset supply conservation on-chain",
+    "Use a deterministic deployer (or user-supplied, verified addresses) so a foreign asset has one canonical address per chain",
+    "Publish and version the Global Exit Root, and require proofs against the current root",
+    "Monitor the per-asset minted-versus-burned ledger and alert on divergence",
+    "Use a threshold/exit-root scheme with a documented signer set rather than a single key",
+    "Test the token's own hooks (taxes, pauses, callback minters) against the bridge's flow before listing"
+  ],
+  "audit_checklist": [
+    "Who holds the mint role on the destination token, and can it mint without a burn?",
+    "Is the mint authority exclusively the bridge, or is there a residual minter?",
+    "Is supply conservation auditable per asset (minted total vs burned total)?",
+    "Can a message be claimed twice against different exit roots?",
+    "Are burn events irreversible and visible to the accounting layer?",
+    "If a new token contract is deployed on first bridge, is the address deterministic or verified?",
+    "Does the token have hooks (transfer tax, pause, callback minter) that break the bridge's assumptions?",
+    "Is the signer set behind the exit root disclosed as part of the trust model?",
+    "What happens to assets burned but stuck in transit — is there a recovery path?"
+  ],
+  "related_patterns": ["lock-mint-bridge", "layerzero-omnichain", "wormhole-messaging", "ccip-messaging", "optimistic-bridge", "light-client-bridge"],
+  "design_principles": [
+    "Conservation, not custody: prove that every mint follows a burn, rather than that a vault can cover a claim",
+    "No vault means no vault to drain, and no wrapped-versus-canonical distinction to price",
+    "Give a bridge the mint authority only when the token's own security model can survive it",
+    "The same contract at the same address on every chain is what makes the pattern transparent to users",
+    "Classify assets, not bridges — one bridge is routinely both lock-and-mint and burn-and-mint",
+    "Publish who signs the exit root; that signer set is the trust assumption either way"
+  ],
+  "best_practices": [
+    "Record per asset which mechanism applies and keep the burned/minted ledger auditable",
+    "Use a deterministic deployer for destination-side token contracts",
+    "Restrict and document the mint authority, including its upgrade path",
+    "Version and publish the exit root; verify proofs against the current one",
+    "Test against tokens with transfer taxes, pause rights and callback minters",
+    "Provide a recovery path for in-transit assets",
+    "Be explicit in user-facing docs that supply is conserved, and which chain's token is which"
+  ],
+  "ecosystem": [
+    "Polygon Unified Bridge / AggLayer (burn-and-mint for foreign ERC-20s and WETH)",
+    "LayerZero Omnichain Fungible Tokens (OFT)",
+    "RootChainManager / ChildChainManager / ERC20Predicate deployment set"
+  ],
+  "benefits": [
+    "No vault of user-custodied assets, so there is no wrapped-versus-canonical distinction for that asset and no depegging between the two forms",
+    "A single token contract can serve every chain, so holders and tooling treat the asset identically everywhere",
+    "Supply conservation is a checkable on-chain property rather than a claim about a balance sheet",
+    "No wrapped-token re-use risk and no bridge insolvency scenario from the custody side",
+    "Composes with ordinary ERC-20 tooling because there is nothing wrapper-shaped about the destination representation"
+  ],
+  "tradeoffs": [
+    "Requires a mint authority on the destination token, which is a stronger and often unacceptable grant than custody",
+    "The bridge operator (or its committee) becomes a privileged role in the token's security model, not just a custodian",
+    "Not every token is burnable by a bridge, so the pattern does not apply uniformly across an asset set",
+    "A mint-authority or exit-root compromise mints unbacked supply, which is a supply-side attack rather than a custody-side one",
+    "Assets burned but not yet claimed are frozen in transit; on two-step Burn-and-Prove withdrawals the literature attributes long-tail delays to the user-side claim step and validator dependence (arXiv:2504.15449)",
+    "Non-deterministic deployment of destination-side tokens fragments the same asset across addresses"
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 8,
+    "scalability": 8,
+    "decentralization": 6,
+    "composability": 9,
+    "liquidity": 7,
+    "simplicity": 7,
+    "privacy": 6
+  },
+  "references": [
+    "Polygon Developer Docs, AggLayer Unified Bridge — Asset Bridging — the per-token-type table (native gas token: bridge holds / bridge transfers; WETH: burn from user / mint to user; foreign ERC-20: burn from user / mint wrapped to user; native ERC-20: transfer to bridge / transfer from bridge) and the destination-side logic including deploying a new ERC-20 contract on first bridge of a foreign asset, https://docs.polygon.technology/interoperability/agglayer/core-concepts/unified-bridge/asset-bridging",
+    "Polygon Developer Docs, Unified Bridge Architecture — source chain: lock/burn per token type, record in Local Exit Tree, emit event; destination chain: verify Merkle proofs against Global Exit Root, transfer/mint per token type, mark claimed, https://docs.polygon.technology/interoperability/agglayer/core-concepts/unified-bridge/architecture",
+    "Polygon Developer Docs, State Transfer — RootChainManagerProxy depositFor/exit, ChildChainManagerProxy minting on deposit and processing burns on withdrawal, the 'tokens are burned on Polygon, and after checkpoint, the lock is released on Ethereum' pattern, and the contract address table (ERC20PredicateProxy, ERC721PredicateProxy, ERC1155PredicateProxy), https://docs.polygon.technology/pos/how-to/bridging/l1-l2-communication/state-transfer",
+    "Polygon Developer Docs, Polygon Portal — 'There is no change to the circulating supply of your token when it crosses the bridge'; tokens locked on deposit and minted 1:1, burned and unlocked on withdrawal, https://docs.polygon.technology/pos/how-to/bridging/ethereum-polygon/portal-ui",
+    "Tracing Cross-chain Transactions between EVM-based Blockchains: An Analysis of Ethereum-Polygon Bridges, arXiv:2504.15449 — the lock-and-mint deposit path (LockedEther/LockedERC20 events, State Syncer) and the burn-and-withdraw exit path via the Null Contract, plus the two-step Burn-and-Prove withdrawal asymmetry (users delaying the claim step, validator/governance dependence, extremes reaching 6 months), https://arxiv.org/html/2504.15449v1",
+    "LayerZero Docs, OFT Standard — debit on the source chain (burn or lock) and credit on the destination (mint or unlock), preserving a single unified global supply; regular OFTs use burn/mint on all chains while the OFT Adapter uses lock/unlock for tokens without mint authority, https://docs.layerzero.network/v2/concepts/applications/oft-standard"
+  ],
+  "version": "1.0.0"
+}

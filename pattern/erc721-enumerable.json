@@ -1,0 +1,107 @@
+{
+  "name": "erc721-enumerable",
+  "aliases": ["erc721-enumerable-extension", "on-chain-nft-enumeration"],
+  "category": "token-standard",
+  "layer": "nft",
+  "context": "ERC-721 can tell you who owns a token, but it cannot tell you which tokens exist or which ones an address holds — there is no supply counter and no index. A marketplace building an owner's holdings page, a lending market valuing a collateral bag, or a lottery needing to iterate a collection must therefore either run an off-chain indexer over the event log or extend the contract on-chain. ERC721Enumerable is that extension: it makes the collection self-describing, at the cost of making every mint and burn materially more expensive.",
+  "mechanism": "The extension maintains four pieces of additional state. `_allTokens` is a packed array of every tokenId that currently exists, appended on mint and swap-and-popped on burn, with `_allTokensIndex[tokenId]` mapping each live tokenId to its position so removal stays O(1). `_ownedTokens[owner]` is a per-owner index-to-tokenId mapping of that owner's tokenIds (a nested mapping in the v5 reference implementation, an array in older versions). `_ownedTokensIndex[tokenId]` maps a tokenId to its position inside its owner's enumeration, so transfers and burns can locate and remove the entry in O(1) rather than scanning. Together these give O(1) `totalSupply`, `tokenByIndex` and `tokenOfOwnerByIndex`. The cost lands on writes: minting a token touches the global array plus the index mappings — several additional storage writes per token — and every burn and transfer performs swap-and-pop bookkeeping. That is why the reference documentation notes the extension is often omitted for its large gas overhead, and why large drops typically ship without it and index from events instead. Batch-oriented designs (ERC721A-style sequential minting) and ERC-2309's single `ConsecutiveTransfer` event are alternatives to this extension, not companions: the reference implementation forbids batch minting alongside enumeration and warns against combining it with ERC721Consecutive.",
+  "invariants": [
+    "`_allTokens` contains each live tokenId exactly once — appended on mint, swap-and-popped on burn.",
+    "`_ownedTokens[owner]` contains exactly the tokenIds currently owned by `owner` — holding exactly `balanceOf(owner)` entries.",
+    "`_ownedTokensIndex[tokenId]` always points at the tokenId's live position inside `_ownedTokens[owner]`; a stale index silently corrupts burn behaviour.",
+    "`totalSupply()` equals `_allTokens.length`, and burning the last token leaves the collection consistent rather than partially updated.",
+    "Querying the zero address reverts — a nonexistent token is invalid, not an empty result.",
+    "The extension's ERC-165 interface id 0x780e9d63 is advertised accurately, alongside the base ERC-721 id 0x80ac58cd and — where the metadata extension is also implemented — 0x5b5e139f."
+  ],
+  "participants": [
+    {"role": "Holder", "responsibility": "Owns tokenIds; gains the ability to enumerate their own holdings on-chain."},
+    {"role": "Indexing consumer", "responsibility": "A marketplace, lender or game reading `tokenOfOwnerByIndex` rather than maintaining its own event indexer."},
+    {"role": "Collection contract", "responsibility": "Pays the extra write cost on every mint and burn to keep the arrays consistent."},
+    {"role": "Off-chain indexer", "responsibility": "Becomes optional for basic enumeration, but still needed for metadata and market data."}
+  ],
+  "use_cases": [
+    "Marketplace owner-profile pages that must render a holder's entire collection on-chain",
+    "Lending and lending-market collateral bags where the set of deposited NFTs must be queried on-chain",
+    "Airdrop and distribution contracts that need to iterate every minted token",
+    "On-chain raffles and lotteries that sample uniformly from the live token set",
+    "Small collections (hundreds to low thousands of tokens) where read costs dominate and enumeration is genuinely needed"
+  ],
+  "benefits": [
+    "O(1) `totalSupply`, `tokenByIndex` and `tokenOfOwnerByIndex` — no linear scan, no off-chain indexer dependency for basic queries.",
+    "Removes the centralisation risk of relying on a single indexer: enumeration is verifiable by anyone with an RPC endpoint.",
+    "Uniform sampling over a collection becomes possible on-chain for raffles and claim systems.",
+    "Composite on-chain UIs can read a holder's full bag without a bespoke API.",
+    "Burn handling stays O(1) via the index mapping rather than requiring a linear removal."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 3,
+    "scalability": 3,
+    "decentralization": 9,
+    "composability": 7,
+    "liquidity": 6,
+    "simplicity": 5,
+    "privacy": 3
+  },
+  "tradeoffs": [
+    "Substantial extra write cost on every mint, transfer and burn — several additional storage writes per token on top of base ERC-721 bookkeeping, which the reference documentation flags as a large gas overhead.",
+    "The array cost is per-token, so a 10,000-token mint can become infeasible largely because of enumeration overhead; this is the main reason large collections omit the extension.",
+    "Unbounded iteration is a denial-of-service surface: any consumer that loops over `tokenOfOwnerByIndex` until it exhausts the balance has no bound and no pagination, so a large or malicious owner set can make the call exceed gas limits or RPC result caps.",
+    "Storage layout becomes intricate, so burns require correct swap-and-pop across four structures — a rich source of subtle bugs when the extension is combined with other overrides.",
+    "The write cost is paid on the mint path where gas is most visible to users, so enumeration effectively taxes every minter for a benefit most consumers do not need.",
+    "Indexers and wallets must still exist for metadata and market data, so the stated benefit of 'no indexer needed' is only partially realised."
+  ],
+  "known_attacks": [
+    "Gas-exhaustion denial of service: a contract or wallet that iterates a large owner's tokens until exhaustion reverts once the collection outgrows a single call, bricking that integration path. This is why enumeration is usually paired with an explicit batch limit.",
+    "Unbounded enumeration in third-party integrations — any loop over `tokenByIndex` with no upper bound is a one-collection attacker away from failing.",
+    "Index desynchronisation in custom forks where a burn is implemented without updating `_ownedTokensIndex`, producing wrong removals that can remove another owner's token or leave a token permanently owned by two parties.",
+    "Static-analysis and contract-size pressure: the additional structures push implementations toward the EIP-170 contract size limit, encouraging proxy or assembler workarounds.",
+    "Front-running of enumeration-dependent logic where an outcome depends on the order tokens are enumerated."
+  ],
+  "mitigations": [
+    "Prefer event-log indexing for large collections — this is what the reference documentation implies by flagging the large gas overhead; enumeration is for small collections where on-chain reads are actually wanted.",
+    "Treat batch minting as an alternative to enumeration, not a companion — the reference implementation forbids batch minting alongside enumeration, so choose one mint path at design time.",
+    "Use ERC-2309 `ConsecutiveTransfer` during construction instead of building the full array, letting indexers reconstruct the range in one event.",
+    "In consuming contracts, always bound the loop — iterate with an explicit maximum, or read `balanceOf` first and cap the iteration — never loop until the collection is exhausted.",
+    "Rely on the audited base extension for burn bookkeeping rather than reimplementing the swap-and-pop across the four structures.",
+    "Bound the collection size at design time if enumeration is required, so the gas ceiling is a known constant rather than an emergent failure."
+  ],
+  "audit_checklist": [
+    "Are `_allTokens`, `_allTokensIndex`, `_ownedTokens[owner]` and `_ownedTokensIndex[tokenId]` all updated on every mint, transfer AND burn path?",
+    "Does a burn correctly swap-and-pop the owner's array and repair the moved token's index entry?",
+    "Is `totalSupply()` consistent with `_allTokens.length` after mint, transfer and burn?",
+    "Do queries for the zero address or a nonexistent token revert rather than returning zero values?",
+    "Are 0x780e9d63 (enumerable) and 0x5b5e139f (metadata) advertised correctly through ERC-165?",
+    "Does a large mint stay within the block gas limit — and if not, is a batch or ERC-2309 path used instead?",
+    "Do any consuming integrations bound their enumeration loops, or can a large owner set make them revert?",
+    "Is the contract below the EIP-170 size limit, or is a proxy or assembler used deliberately?"
+  ],
+  "related_patterns": ["erc721", "erc721a", "erc721-burnable", "erc1155", "erc998-composable", "on-chain-metadata", "dynamic-nft"],
+  "design_principles": [
+    "Make the common read O(1); accept the write cost deliberately rather than by accident.",
+    "Denormalise for reads — storing a per-owner index is the price of removing an external dependency.",
+    "Keep a swap-and-pop removal structure so deletion stays O(1) rather than degrading to a scan.",
+    "Pair enumeration with a bounded interface — an unbounded index is a liability, not a feature."
+  ],
+  "best_practices": [
+    "Decide on enumeration at design time based on collection size — it cannot be added later without a migration.",
+    "For large drops, skip Enumerable and index from `Transfer` events (or ERC-2309 for constructor mints) instead.",
+    "If enumeration is required, keep the collection small enough that per-token array writes stay affordable; batch-mint designs are an alternative for large drops, not a complement.",
+    "Never let a user-facing contract loop over an owner's full token set without an explicit cap.",
+    "Use the audited base implementation for burn bookkeeping; the array swap-and-pop is where forks break.",
+    "Keep an off-chain indexer regardless — enumeration covers ownership, not metadata or market state."
+  ],
+  "ecosystem": [
+    "OpenZeppelin Contracts ERC721Enumerable, plus ERC721Consecutive (ERC-2309 batch mint) as the either/or alternative for large constructor mints",
+    "ERC-165 interface detection for the enumerable (0x780e9d63) and metadata (0x5b5e139f) interfaces",
+    "chiru-labs ERC721A as the alternative that removes per-token enumeration writes",
+    "Event-log indexers (e.g. subgraph-based) as the default production alternative"
+  ],
+  "references": [
+    "William Entriken, Dieter Shirley, Jacob Evans, Nastassia Sachs, ERC-721: Non-Fungible Token Standard, 2018 — https://eips.ethereum.org/EIPS/eip-721",
+    "OpenZeppelin, ERC721 API Reference (ERC721Enumerable extension), v5.x — https://docs.openzeppelin.com/contracts/5.x/api/token/erc721",
+    "Sean Papanikolas, ERC-2309: ERC-721 Consecutive Transfer Extension, 2019 — https://eips.ethereum.org/EIPS/eip-2309",
+    "Witek Radomski, Andrew Cooke, Philippe Castonguay, James Therien, Eric Binet, Ronan Sandford, ERC-1155: Multi Token Standard, 2018 — https://eips.ethereum.org/EIPS/eip-1155"
+  ],
+  "version": "1.0.0"
+}

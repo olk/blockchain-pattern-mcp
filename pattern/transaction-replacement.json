@@ -1,0 +1,109 @@
+{
+  "name": "transaction-replacement",
+  "aliases": ["rbf", "replace-by-fee", "same-nonce-replacement", "fee-bump", "tx-cancellation"],
+  "category": "lifecycle",
+  "layer": "mempool",
+  "context": "A broadcast transaction is not a submission — it is a bid. Every node in the network holds it in a local mempool and sorts it by fee; if the bid is too low, the transaction sits there until it expires or is evicted, holding up every later transaction from that sender because nonces must execute in order. The sender often wants to change the terms anyway: the gas price was wrong, the destination was wrong, the call became irrelevant, or the transaction has been stuck for hours. The solution is deliberately strange: publish a *second* transaction with the *same* nonce and a higher fee. The network treats it as a replacement, discards the original, and executes the new one.",
+  "mechanism": "A transaction is identified for ordering by `(sender, nonce)`, and the sender is derived from the transaction signature — so only the holder of the sender's private key can author a replacement; a third party cannot replace someone else's transaction. A mempool receiving a transaction whose `(sender, nonce)` already exists in that sender's account list must decide whether to accept it as a replacement or reject it. Pre-EIP-1559 the rule was a simple price bump — the replacement's gas price must exceed the incumbent's by a threshold, typically 10% on geth (12.5% on OpenEthereum). Post-EIP-1559 geth's `core/txpool/legacypool/list.go` (formerly `core/tx_list.go`) applies a stricter rule: BOTH `GasTipCap` and `GasFeeCap` must be at least 10% above the incumbent's, not just one. That stricter rule is deliberate — requiring both prevents an attacker from setting an arbitrarily high fee cap as a set-and-forget limit that could be used to push out transactions cheaply, and it preserves the pre-1559 property that each successive replacement ripples through the network at increasing cost. Because the fee cap is a ceiling and the tip is the miner incentive, bumping only the tip may produce no effective price increase once the base fee is subtracted — which is exactly the confusion in geth issue #24284. Cancellation is the same mechanism used offensively: send a 0-value self-transfer with the same nonce at a higher fee, so the original never executes and its nonce is freed.",
+  "invariants": [
+    "A replacement MUST use the same `(sender, nonce)` as the transaction it replaces; a different nonce creates an ordered successor, not a replacement.",
+    "The replacement MUST pay strictly more than the incumbent by the client's threshold — 10% for geth's default price-bump, or whatever the node is configured to require.",
+    "Under EIP-1559 the replacement MUST increase both `maxFeePerGas` and `maxPriorityFeePerGas` by at least the threshold on geth.",
+    "Only one transaction per nonce can be executed; a replaced transaction must never be included alongside its replacement.",
+    "Clients must not silently drop a pending transaction — evictions must surface as an explicit state so the sender can resend."
+  ],
+  "participants": [
+    {"role": "Original sender", "responsibility": "Broadcasts the first transaction and sets its nonce and fees."},
+    {"role": "Replacing sender", "responsibility": "Broadcasts the replacement with the same nonce and higher fees."},
+    {"role": "Node mempool", "responsibility": "Enforces the price-bump threshold and drops the incumbent when accepting a replacement."},
+    {"role": "Builder / sequencer", "responsibility": "Orders by fee and includes at most one transaction per nonce."},
+    {"role": "Indexer / explorer", "responsibility": "Marks a transaction as dropped-and-replaced once a different hash takes its nonce."}
+  ],
+  "use_cases": [
+    "Speeding up a stuck transaction by raising the fee",
+    "Cancelling a transaction that must not execute, by replacing it with a no-op self-transfer",
+    "Correcting a transaction whose gas estimate was too low and is failing on inclusion",
+    "Front-running your own transaction with a higher-fee version carrying a different payload",
+    "Replacing a transaction whose inclusion would be harmful (a token approval to a contract you no longer trust)"
+  ],
+  "benefits": [
+    "Gives the sender direct control over inclusion without any protocol or validator cooperation.",
+    "Solves nonce ordering blocking: a stuck transaction can be replaced or cancelled rather than waiting out expiry.",
+    "No protocol change required — this is mempool policy, consistent across most EVM clients.",
+    "Enables a legitimate 'speed up' UX that wallets expose as a single button."
+  ],
+  "tradeoffs": [
+    "Fee bumping is cumulative: each replacement ripples to every node and costs strictly more, so repeated replacement is expensive.",
+    "Under EIP-1559 both caps must be raised on geth, so users who wanted a hard fee ceiling must abandon it to get inclusion.",
+    "Replacement requires the sender's private key, so it cannot be used against someone else's transaction — but anyone observing a pending transaction can still front-run it with their own competing transaction (different sender) at a higher fee.",
+    "The threshold is client-specific; a transaction accepted by one node may be rejected as underpriced by another, producing inconsistent broadcast behaviour.",
+    "Queued (future-nonce) transactions are replaceable, but geth since v1.11.4 rejects a future transaction that would displace pending ones, and rapid sequential submission can hit a race where nonce n+1 is rejected before nonce n becomes executable.",
+    "Replacement requires the same private key — a smart contract wallet's bundler or paymaster complicates manual replacement."
+  ],
+  "quality_attributes": {
+    "security": 4,
+    "cost_efficiency": 6,
+    "scalability": 6,
+    "decentralization": 8,
+    "composability": 6,
+    "liquidity": 4,
+    "simplicity": 7,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Front-running with a competing transaction: an attacker cannot replace a victim's transaction (the sender is signature-derived), but can observe it and submit their own higher-fee transaction to be ordered first.",
+    "Hash-evasion: an attacker broadcasts an innocuous transaction, then replaces it with a malicious payload at the same nonce, evading monitors that keyed only on the original hash.",
+    "Mempool eviction by flooding: an attacker fills the pool with high-fee transactions from their own funded accounts, evicting lower-fee victim transactions — not via same-nonce replacement, which requires the victim's key.",
+    "Underpriced replacement rejection producing a false belief that a replacement succeeded while the original remains pending.",
+    "Sequential-submission race: broadcasting nonces n and n+1 rapidly can fail with 'future transaction tries to replace pending' when n+1 arrives before n is executable, leaving later nonces unbroadcast."
+  ],
+  "mitigations": [
+    "Raise BOTH `maxFeePerGas` and `maxPriorityFeePerGas` by at least 10% when replacing under EIP-1559 on geth.",
+    "Use a private mempool or a bundle (Flashbots Protect, MEV Blocker) for transactions that must not be front-run.",
+    "Set an explicit absolute fee ceiling up front so replacement does not require unbounded escalation.",
+    "When broadcasting sequential nonces, wait for each to be accepted (or retry on 'future transaction tries to replace pending') rather than assuming rapid-fire submission succeeds.",
+    "Track the replacement's own hash, not the original's, and treat the original as dead once a replacement is accepted.",
+    "Fill nonce gaps sequentially (lowest nonce first) so queued transactions become executable.",
+    "For sensitive operations, add an on-chain validity window (`validAfter`/`validBefore`) so a captured transaction becomes useless when it lands late.",
+    "Ask for the replacement threshold of the specific node the transaction is broadcast to, since it is configurable."
+  ],
+  "audit_checklist": [
+    "Does the replacement use the exact same nonce and sender as the transaction it replaces?",
+    "Are both the fee cap and the priority fee raised by at least the client's price-bump threshold?",
+    "Is the sender's absolute fee ceiling respected, and is it reachable without exceeding it?",
+    "Are replacement, cancellation, and original-transaction status tracked as distinct states in the UI?",
+    "Is there a `validAfter`/`validBefore` guard on any operation that must not execute late?",
+    "Is the transaction broadcast privately where front-running would be damaging?",
+    "Is the client's replacement threshold known rather than assumed to be the default?"
+  ],
+  "related_patterns": ["transaction-status-tracking", "user-operations-erc4337", "paymaster-pattern", "stealth-address-pattern"],
+  "design_principles": [
+    "The nonce, not the hash, is the identity of a transaction in the mempool.",
+    "Each replacement must cost strictly more, so spam cannot be free — this is why both fee caps are required.",
+    "Fees are a bid for ordering; treat the fee cap as a ceiling and the tip as the incentive, and bump both.",
+    "Cancellation is a legitimate use of replacement, not an abuse of it."
+  ],
+  "best_practices": [
+    "When replacing, bump both fee cap and priority fee by at least 10% on geth clients.",
+    "Keep a record of every hash you broadcast for a given nonce; the last accepted one is the live transaction.",
+    "To cancel, send a 0-value self-transfer at the same nonce with a sufficiently higher fee.",
+    "Use bundles for any transaction where front-running is profitable — approvals to new protocols are the classic case.",
+    "Add `validAfter`/`validBefore` to time-sensitive operations so a delayed transaction cannot cause harm.",
+    "Never broadcast two different intended transactions at the same nonce expecting both to execute — the second is a replacement that silently kills the first."
+  ],
+  "ecosystem": [
+    "go-ethereum `core/txpool/legacypool/list.go` replacement rules (10% bump on both fee cap and tip cap; formerly `core/tx_list.go`)",
+    "EIP-1559 fee market as the reason for the stricter post-1559 rule",
+    "Flashbots Protect / MEV Blocker private transaction pools as the front-running mitigation",
+    "Wallet 'Speed up' and 'Cancel' buttons as the user-facing form of replacement",
+    "ERC-3009 / EIP-712 `validAfter`/`validBefore` as on-chain guards against late execution"
+  ],
+  "references": [
+    "ethereum/go-ethereum, Mempool requires dynamic fee txs to increase both tip and fee cap by price bump threshold (issue #23311), 2021 — https://github.com/ethereum/go-ethereum/issues/23311",
+    "ethereum/go-ethereum, EIP1559 mempool TX replacement condition (issue #23616), 2021 — https://github.com/ethereum/go-ethereum/issues/23616",
+    "ethereum/go-ethereum, go-ethereum does not implement the EIP-1559 spec correctly (issue #24284), 2022 — https://github.com/ethereum/go-ethereum/issues/24284",
+    "ethereum/go-ethereum, Future transaction tries to replace pending (issue #26890), 2023 — https://github.com/ethereum/go-ethereum/issues/26890",
+    "EIP-2831: Transaction Replacement Message Type (tx_replacement / tx_speedup / tx_cancel semantics; same-nonce replacement and 0-value self-transfer cancel) — https://eips.ethereum.org/EIPS/eip-2831"
+  ],
+  "version": "1.0.0"
+}

@@ -1,0 +1,107 @@
+{
+  "name": "state-channel",
+  "aliases": ["payment-channel", "state-channel-network", "ledger-channel", "off-chain-channel"],
+  "category": "l2-scaling",
+  "layer": "scaling-l2",
+  "context": "Rollups amortise cost by batching; channels amortise it by not touching the chain at all. Two parties who already trust each enough to open a contract lock funds on-chain, then conduct an unbounded number of signed off-chain updates against that contract, and settle once at the end. Cost per interaction approaches the cost of a signature rather than a transaction — often 10,000x cheaper. The price is a fixed participant set, mandatory online monitoring, and a dispute mechanism that has to work even when one party is actively trying to cheat. State channels generalise payment channels from a balance ledger to arbitrary application state machines.",
+  "mechanism": "Opening deposits funds into an on-chain contract. Each update is a full state snapshot (or a diff against the previous one) signed by every participant — an update missing any signature is invalid by construction, which is what removes the need for a trusted operator. Both parties exchange signed states continuously off-chain. Closing is the cooperative path: the last mutually signed state is submitted and funds are distributed. Uncooperative closure is the interesting path: one party can force-close with its most recent state, but must wait out a challenge window during which the counterparty can submit a newer state to overwrite it. The rule is that a higher-numbered state always beats a lower-numbered one, so the worst a cheater can do is burn time, not steal. Virtual channels remove the on-chain open/close steps entirely, opening and settling through a hub that guarantees the dispute path. (UMA's Optimistic Oracle is not a state channel, but it reuses the same optimistic shape for arbitrary questions: assert, wait out the liveness window, and either keep the bond or escalate to DVM vote.)",
+  "invariants": [
+    "A state update is only valid if signed by ALL participants — this is what removes the need for a sequencer.",
+    "A newer state always supersedes an older one, so replaying an old state cannot profit the submitter.",
+    "The challenge window must exceed the time a cooperative participant needs to detect and respond to a fraudulent close.",
+    "Each participant MUST have the ability to exit unilaterally; otherwise a party can be held hostage by an unresponsive counterparty.",
+    "A dispute must always resolve, even if a participant goes permanently offline."
+  ],
+  "participants": [
+    {"role": "Channel participants", "responsibility": "Sign every state update; contribute deposits; may unilaterally exit."},
+    {"role": "On-chain adjudicator contract", "responsibility": "Custodies deposits, verifies signatures, and enforces the challenge window."},
+    {"role": "Watchtower", "responsibility": "Optional service that monitors for stale close attempts on behalf of offline participants."},
+    {"role": "Hub / router (virtual channels)", "responsibility": "Intermediary that lets parties open and settle channels without touching the base chain."}
+  ],
+  "use_cases": [
+    "High-frequency payments between two known counterparties",
+    "Machine-to-machine micropayments and streaming payments",
+    "Stateful games between a fixed set of players",
+    "Multi-hop payments routed atomically through intermediaries via HTLCs",
+    "Exchange balances updated continuously and settled once"
+  ],
+  "benefits": [
+    "Interaction cost drops from a transaction to a signature — the strongest per-operation scaling available.",
+    "Only the opening and closing touch the chain, so the channel's total on-chain footprint is O(1) regardless of how many updates occur.",
+    "No operator to trust: the mutual-signature rule is the validity check.",
+    "Fast finality between cooperating parties: a signed update is as final as a transaction.",
+    "Works with any application state machine, not just balances."
+  ],
+  "tradeoffs": [
+    "The participant set is fixed at open time — adding a party requires closing and reopening.",
+    "Both parties must monitor continuously; offline participants risk losing everything to a fraudulent close (watchtowers mitigate).",
+    "Funds are locked for the channel's lifetime, which is a real cost for infrequent users.",
+    "Dispute-griefing: a malicious party can repeatedly post stale states, forcing costly on-chain responses and effectively freezing the honest party's exit.",
+    "Liveness depends on both parties; there is no censorship resistance if one refuses to co-sign or to respond.",
+    "On-chain state space grows with participant count and update complexity, so channels suit small closed groups, not open networks."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 10,
+    "scalability": 9,
+    "decentralization": 6,
+    "composability": 4,
+    "liquidity": 4,
+    "simplicity": 5,
+    "privacy": 7
+  },
+  "known_attacks": [
+    "Griefing by repeated stale-state submission, forcing the honest party to pay gas on every challenge and rendering exit uneconomic.",
+    "Going offline and losing the channel — the counterparty closes with an intermediate state and withdraws while the victim is absent.",
+    "In-flight and ordering attacks when the contract permits states to be submitted out of sequence.",
+    "Watchtower dependence: if the only monitor goes offline, the same as the party being offline.",
+    "Forced exit races: a party submitting a final state at the last moment to beat a challenge window.",
+    "Preimage-withholding in HTLC-style conditional payments, locking funds until a timeout."
+  ],
+  "mitigations": [
+    "Enforce monotonically increasing state version numbers on-chain so only the highest submitted state wins.",
+    "Set the challenge window generously relative to expected response time and use watchtowers for offline parties.",
+    "Bound the number of challenges or require challengers to post bonds, so griefing has a cost.",
+    "Require each transaction to reference a specific block or state version to close in-flight-style attacks.",
+    "For HTLCs, make the timeout path deterministic and strictly longer than the success path.",
+    "Use virtual channels/hubs for participants who cannot maintain a direct on-chain contract."
+  ],
+  "audit_checklist": [
+    "Does the contract reject any state not signed by every participant?",
+    "Is state version monotonicity enforced so an older state cannot overwrite a newer one?",
+    "Is the challenge window long enough for a cooperative participant to detect and respond?",
+    "Can a participant always exit unilaterally, even if the counterparty never responds again?",
+    "Are challenges bounded or bonded so they cannot be used as a cheap denial-of-service?",
+    "Does the contract handle the case where a dispute is raised after the grace period expires?",
+    "Is there a documented watchtower fallback for offline participants?",
+    "For conditional payments, is the timeout strictly longer than the success path and irreversibly ordered?"
+  ],
+  "related_patterns": ["optimistic-rollup", "plasma", "validium", "rollup-as-a-service", "erc4337", "timelock"],
+  "design_principles": [
+    "Requiring unanimous signatures removes the operator entirely — validity is a property of the participants, not of a trusted party.",
+    "Newer state beats older state, so the worst case of cheating is time, never value.",
+    "Always provide a unilateral exit; cooperation must never be a prerequisite for getting funds back.",
+    "Amortise the chain cost across interactions rather than reducing per-transaction cost."
+  ],
+  "best_practices": [
+    "Make the participant set small and fixed — channels do not scale to open networks.",
+    "Sign EIP-712 or a domain-separated digest that includes the chainId and the contract address.",
+    "Use watchtowers for parties that cannot guarantee uptime.",
+    "Model the state version counter explicitly; it is the core of the dispute rule.",
+    "Bond challenges and bound their number so griefing has an economic cost.",
+    "Close channels periodically so funds are not locked for the channel's entire lifetime."
+  ],
+  "ecosystem": [
+    "State and payment channels as documented by ethereum.org",
+    "Nitro state-channel framework (adjudicator contract with Open/Challenge/Finalized lifecycle)",
+    "Sprites: payment-channel construction reducing worst-case collateral to O(l + Delta) locktime",
+    "Connext, Raiden, and Perun channel network implementations",
+    "Perun and similar virtual-channel frameworks for hub-mediated channels"
+  ],
+  "references": [
+    "Ethereum Community, State channels, 2025 — https://ethereum.org/developers/docs/scaling/state-channels/",
+    "UMA Protocol, In-depth Tutorial: Optimistic Arbitrator, 2025 — https://docs.uma.xyz/developers/optimistic-oracle/in-depth-tutorial-optimistic-arbitrator",
+    "Sprites and State Channels: Payment Networks that Go Faster than Lightning, 2017 — https://arxiv.org/abs/1702.05812"
+  ],
+  "version": "1.0.1"
+}

@@ -1,0 +1,138 @@
+{
+  "name": "reveal-mechanism",
+  "aliases": ["commit-reveal", "hash-commit", "sealed-bid", "commitment-scheme", "two-phase-reveal"],
+  "category": "security",
+  "layer": "execution",
+  "context": "On a public chain, timing is a weapon. Whoever learns a fact first acts on it — a bidder who sees a rival's maximum bid submits a higher one; a validator who sees the remaining entropy can choose where to propose; an attacker who sees a pending governance outcome can trade against it. Commit-reveal removes that ordering advantage by splitting every input into two on-chain transactions separated by a deadline: phase one publishes `H(secret)` and closes bidding, phase two publishes `secret` itself, and the contract checks `H(secret) == commitment`. The value cannot change after the deadline because changing it changes the hash; it cannot be read early because the hash does not invert. ENS's 2017 name auction is the form most people recognise — five days total, three of bidding and two of reveal, bids permitted until the final 48 hours, each bidder generating a random salt and committing `shaBid(name, account, maxBid, secret)` with a deposit that is forfeit if the bid is never revealed. The same primitive carries a distributed-randomness beacon, a secret ballot, and a sealed-bid auction. What makes it interesting as a pattern rather than a trick is that its obvious implementation is broken in ways the literature has now enumerated, and the fixes are the real content: a bidder who has committed can simply *choose not to reveal* after seeing others' bids, which gives free bid withdrawal and reintroduces exactly the adverse selection the scheme was meant to remove; the last participant to reveal can decide whether to reveal based on the accumulated result, the so-called last-revealer attack; and because both phases are transactions, every losing bidder pays inclusion fees that a traditional sealed-bid auction would not charge.",
+  "mechanism": "Phase one: the bidder submits `keccak256(abi.encode(value, salt))` (ENS encodes name, owner, maxBid and a secret) together with a deposit, and the registrar stores the hash. Bidding closes at a fixed point. Phase two: within the reveal window the bidder calls `unsealBid` with the same values; the registrar recomputes the hash, and only on a match does it record the bid; ENS refunds any bid lower than the current leader in full, and the largest revealed bid becomes the leader. Two properties follow and are worth stating precisely because they are the whole appeal: *binding* — the committed value cannot be altered without breaking the hash, so the deadline is meaningful; *hiding until reveal* — the commitment leaks nothing about a high-entropy salted value, so no one can act on it early (low-entropy values without a random salt are brute-forceable). The liveness problem is the mirror image, and it is not incidental. A commit-reveal scheme produces randomness even under partial withholding, but a participant who withholds still influences the result (they can force the alternative value that excludes them) — the well-known RANDAO weakness, which production systems patch with slashing a non-revealer or threshold BLS randomness (drand); Ethereum's RANDAO stays biasable-but-good-enough on mainnet, with a RANDAO+VDF upgrade proposed but not deployed. Randomised-reveal-order designs (Commit-Reveal²) use randomness from a first layer to shuffle the second layer's reveal order, which specifically limits the last-revealer attack's leverage. For auctions, the recent formal work adds two properties that vanilla ENS does not provide: *No Free Bid Withdrawal*, enforced by locking a deposit that is only released on reveal or on a proof that the bid lost, and a *no-operation proof of non-participation* that must keep being submitted while a user stays idle — otherwise participation itself leaks timing information. Inclusion fairness is a third: with a single proposer per slot, the proposer can selectively censor or delay competing bids for one slot, which is enough to move a clearing price, so validators must check an external validity predicate that the block contains the highest valid bid among all declared inclusion lists.",
+  "invariants": [
+    "Binding: the value committed in phase one must be immovable after the bidding deadline, because any change alters the hash",
+    "Hiding: the commitment must reveal nothing about the value before the reveal phase, otherwise the deadline buys nothing",
+    "A reveal must recompute the hash from the revealed values and reject any mismatch rather than trusting the bidder's arithmetic",
+    "A bidder that commits and never reveals must lose its deposit — otherwise withholding is free and the scheme degenerates to last-mover-wins",
+    "The reveal window must be long enough for every honest participant to observe the commitments and then publish, and must be measured in a unit the chain controls",
+    "A bid that loses must be refunded on a deterministic rule, and the refund must not depend on the winner being identifiable beforehand",
+    "Where inclusion fairness matters, block validity must be checked against an external predicate rather than trusted to the proposer"
+  ],
+  "participants": [
+    {"role": "Committer / bidder", "responsibility": "Publishes the hash and a deposit before the deadline, then the preimage within the reveal window."},
+    {"role": "Auction / selection contract", "responsibility": "Enforces the two deadlines, recomputes hashes, and applies the outcome rule."},
+    {"role": "Revealer (self or third party)", "responsibility": "Publishes the preimage. Permissionless reveal lets anyone publish a known preimage, but it cannot recover a secret only the bidder holds — so it does not by itself remove the risk of a bidder simply not revealing."},
+    {"role": "Block proposer", "responsibility": "Holds temporary monopoly over inclusion and can censor or delay a bid — the reason inclusion fairness is an explicit property."},
+    {"role": "Validator set", "responsibility": "Checks the external validity predicate that the winning bid was included, not just that the block is well-formed."},
+    {"role": "Randomness consumer", "responsibility": "Uses the derived value for validator selection, ordering or sampling, and inherits its bias properties."}
+  ],
+  "use_cases": [
+    "ENS name auctions: three days of bidding then two of reveal, deposits forfeit on non-reveal",
+    "Validator and proposer selection in proof-of-stake, where RANDAO is the commit-reveal-style core (biasable on mainnet; a RANDAO+VDF upgrade is proposed, not deployed)",
+    "Distributed randomness beacons consumed by ZK proof systems, ordering policies and sampling",
+    "Secret ballots in a DAO, where the commitment prevents a voter from adapting their vote after seeing others",
+    "Sealed-bid auctions for protocol parameters (rates, allocations) where a public max-bid would invite immediate counterbids",
+    "HTLC atomic swaps, the adjacent hashlock primitive where revealing one preimage unlocks both legs"
+  ],
+  "avoid_when": [
+    "The reveal phase cannot be guaranteed to be observed by honest participants — a proposer can censor, and the protocol has no inclusion-fairness check",
+    "The deadline is enforced by a trusted party rather than by the chain, since the entire security argument is that the chain freezes the input",
+    "Participation itself is the secret (a commit that announces participation is fine, but a design where abstention must be provable can leak)",
+    "Latency dominates: two transaction rounds roughly doubles the cost and the failure modes compared with a single-shot design",
+    "Losing participants' inclusion fees are a material share of the auction's economics — the mechanism taxes everyone, not just the winner"
+  ],
+  "anti_patterns": [
+    "Assuming permissionless reveal stops withholding — it cannot recover a secret only the bidder holds, so non-reveal must be priced with deposits",
+    "Assuming hiding implies fairness: a bidder who commits, watches others reveal, and reveals selectively defeats the auction",
+    "Ignoring the last-revealer attack, where the final participant decides whether to reveal based on the accumulated result",
+    "Forgetting that reveal requires a second transaction — a reveal that misses the window forfeits the deposit even though the bid was valid",
+    "Encoding the commitment over mutable or ambiguous fields so two parties can claim the same commitment differently",
+    "Letting the proposer censor competing bids for a single slot and assuming the auction is still fair",
+    "Not locking deposits, so participants can withdraw freely after seeing partial information",
+    "Using raw `sha3` over packed values without the name, bidder and maxBid in the preimage, as early ENS-style registrations sometimes did, letting one bid be replayed under another identity"
+  ],
+  "known_attacks": [
+    "Last-revealer attack: the final participant observes the accumulated reveals and decides whether to reveal, biasing the derived randomness toward whichever choice benefits them",
+    "Free bid withdrawal / adverse selection: a bidder waits for other bids to leak in the reveal phase and reveals only if profitable, which is the manipulation the scheme was meant to prevent",
+    "Selective short-term censorship by the proposer: withholding or reordering a bid for a single ~12-second slot can move a clearing price or let an arbitrage window close",
+    "Commitment grinding: an attacker submits many hashes and reveals only one, converting the binding property into a selection mechanism unless every commitment must be revealed or the deposit forfeited",
+    "Front-running the reveal transaction itself: observing a pending reveal in the mempool and acting before it lands",
+    "Inclusion-cost griefing: every bid pays inclusion fees regardless of outcome, so losers are taxed and the auction's participation cost is set by the mempool"
+  ],
+  "mitigations": [
+    "Forfeit the committer's deposit on non-reveal, and allow anyone to submit a reveal on the committer's behalf where the preimage is already known",
+    "Randomise the reveal order (Commit-Reveal²) or use a VDF / threshold BLS randomness to blunt the last-revealer attack",
+    "Lock deposits until reveal or a proof that the bid lost, and require a periodic no-operation proof of non-participation while idle",
+    "Enforce an external validity predicate that validators check, so proposer censorship of the winning bid is detectable and invalid",
+    "Keep the deposit meaningful relative to the value at stake so grinding is not profitable",
+    "Protect the reveal transaction itself (private routing) since an observed pending reveal is exploitable",
+    "Encode the commitment over the full identity and payload so a bid cannot be replayed under another name or account",
+    "Make the reveal window generous and measure it in blocks the chain controls, not in wall-clock the proposer can influence"
+  ],
+  "audit_checklist": [
+    "Can a committer withhold without cost, and what exactly is forfeited if they do?",
+    "Is non-reveal priced by deposit forfeit or slashing, given that permissionless reveal cannot recover an unshared secret?",
+    "Is the last participant in the reveal order advantaged, and is reveal order randomised or otherwise constrained?",
+    "Does the protocol allow committing multiple hashes and revealing selectively?",
+    "Is the commitment preimage bound to identity (name, bidder) as well as value?",
+    "Can the proposer censor a winning bid for a slot, and is an inclusion predicate checked on-chain?",
+    "Are reveal-window failures penalised predictably, and is the window long enough for honest participants?",
+    "Is the deposit sized against grinding and griefing, not just against bid size?",
+    "Are reveal transactions protected from mempool front-running?"
+  ],
+  "related_patterns": ["on-chain-aggregation", "oracle-pattern", "quadratic-voting", "snapshot-governance", "transaction-replacement", "mev-share-pattern"],
+  "design_principles": [
+    "The chain freezes the input; the hash is what makes a deadline meaningful",
+    "Binding and hiding are the properties; everything else (deposits, windows, ordering) exists to protect them",
+    "Withholding must cost something, or the scheme reduces to last-mover-wins",
+    "Reveal order is a fairness parameter, not an implementation detail",
+    "Inclusion is part of the mechanism — a scheme whose winner the proposer can drop has no fairness story",
+    "Two rounds means two failure modes; budget for both"
+  ],
+  "best_practices": [
+    "Make reveal permissionless and forfeit deposits on non-reveal",
+    "Hash the full payload including identity, with unambiguous encoding",
+    "Randomise or otherwise constrain the reveal order",
+    "Lock deposits and require periodic non-participation proofs while idle",
+    "Protect reveal transactions from mempool front-running",
+    "Enforce an inclusion predicate so proposer censorship is detectable",
+    "Choose a reveal window long enough that honest participants cannot miss it under load",
+    "Document the inclusion-fee cost for losers — it is a real tax on participation"
+  ],
+  "ecosystem": [
+    "ENS registrar (bid/reveal, deposits, 5-day auctions)",
+    "RANDAO (Ethereum consensus randomness; VDF upgrade proposed, not deployed)",
+    "drand threshold BLS randomness",
+    "UMA optimistic oracle bonds and dispute windows",
+    "Commit-Reveal² randomised-reveal-order designs"
+  ],
+  "benefits": [
+    "Removes the first-mover advantage in any bidding or selection process, at the cost of one extra transaction",
+    "Binding is enforced by the chain's immutability, not by a trusted intermediary",
+    "Hiding survives adversarial participants for high-entropy salted values, because a hash does not invert even under grinding within the deadline",
+    "Applies uniformly to names, randomness, ballots and parameters — one primitive, many uses",
+    "Deposits and challenge windows let the scheme remain usable without a trusted auctioneer"
+  ],
+  "tradeoffs": [
+    "Two transaction rounds roughly doubles cost and latency, and every losing bidder pays inclusion fees that traditional sealed-bid auctions do not charge",
+    "Free bid withdrawal: a committed participant can observe others and reveal selectively, reintroducing adverse selection",
+    "The last participant to reveal can bias the outcome by choosing whether to reveal — the last-revealer attack",
+    "Proposer censorship for a single slot can distort a clearing price or exclude a competing bid, so inclusion fairness needs a separate mechanism",
+    "Grinding converts the binding property into a selection mechanism unless every commitment must be revealed or forfeited",
+    "Mitigations cost more: VDFs, threshold cryptography and randomised reveal order each add machinery and failure modes"
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 4,
+    "scalability": 5,
+    "decentralization": 8,
+    "composability": 7,
+    "liquidity": 4,
+    "simplicity": 7,
+    "privacy": 8
+  },
+  "references": [
+    "ENS documentation, User Guide — the five-day auction (three days bidding, two days reveal), bids disallowed in the last 48 hours, the random salt, shaBid(name, account, maxBid, secret), deposit forfeit on non-reveal, and the refund rule for bids below the current leader, https://ens.readthedocs.io/en/stable/userguide.html",
+    "Censorship-Resistant Sealed-Bid Auctions on Blockchains, arXiv:2606.14939 — the four properties (Hiding, Simultaneous Release, No Free Bid Withdrawal, Auction Participation Efficiency), the 'losing bidders pay inclusion fees' cost, proposer censorship for a ~12-second slot distorting DeFi liquidations and batch auctions, and the locked deposit released only on reveal or a proof that the bid lost, https://arxiv.org/html/2606.14939v1",
+    "Commit-Reveal²: Securing Randomness Beacons with Randomized Reveal Order in Smart Contracts, arXiv:2504.03936 — the Last Revealer Attack and the layered randomised reveal order that mitigates it, plus the Commit-Reveal-Recover/VDF alternative and the liveness limitation of plain commit-reveal, https://arxiv.org/html/2504.03936v2",
+    "eprint.iacr.org/2025/2127 — the ENS auction as the early implementation of the two-round scheme and the latency/participation-cost drawbacks of it, https://eprint.iacr.org/2025/2127.pdf",
+    "UMA Optimistic Oracle — the bond-as-bounty dispute window, the same commitment-and-challenge shape applied to assertions rather than bids, https://uma.xyz/"
+  ],
+  "version": "1.0.0"
+}

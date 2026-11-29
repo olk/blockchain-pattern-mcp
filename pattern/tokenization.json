@@ -1,0 +1,113 @@
+{
+  "name": "tokenization",
+  "aliases": ["tokenisation", "asset-representation", "rwa-tokenization", "tokenized-asset"],
+  "category": "token-standard",
+  "layer": "token-standard",
+  "context": "An asset — a share, a bond, a unit of money, a piece of property, a commodity — exists as a record in some institution's book. Tokenization creates a digital representation of that claim on a programmable platform, so the claim can be issued, traded, and settled by software instead of by reconciliation across intermediaries. The BIS defines it as the process of generating and recording a digital representation of traditional assets on a programmable platform, with a core layer holding information about the asset and its ownership and a service layer embedding the platform's rules and governance. Tokenization is not a single pattern but a family: the same machinery expresses a stablecoin, a treasury fund, a property share, or a membership, with the legal structure varying far more than the code.",
+  "mechanism": "The pattern has two architectures. Native issuance creates the asset on-chain from the start, so there is exactly one record of the claim — this is what most tokenized government bond pilots use. Dual issuance creates a conventional instrument held by a custodian and a tokenised representation minted onto the chain through a 'ramp', which is the common path for bringing existing assets on-chain. The token's construction follows the claim: a fungible, divisible economic interest is ERC-20; a non-divisible, unique legal object is ERC-721 or ERC-1155; a regulated security that must be permissioned is ERC-3643 with compliance enforced in `transfer`/`transferFrom` via `isVerified` and `canTransfer` checks. The platform layer adds what the traditional record does not: atomic delivery-versus-payment, 24/7 settlement, fractional ownership, and automated conditionality — a coupon payment can trigger a collateral transfer through a smart contract without any intermediary action. The platform also merges functions that were previously separated. Token arrangements provide platform-based intermediation across the end-to-end lifecycle of an asset, which reduces cost but concentrates issuer, registrar, and market-maker roles in one entity and creates conflicts of interest that classic market structures separated.",
+  "invariants": [
+    "The on-chain record and the off-chain legal claim MUST reference the same claim — there must be exactly one authoritative record of ownership.",
+    "Issuance MUST be backed by a funded, custodied asset before tokens are created.",
+    "Total token supply MUST equal the outstanding claim at all times, or holders are exposed to unbacked redemption.",
+    "Transfer rules of the underlying instrument (accreditation, lockups, holder caps) MUST be enforced at the token layer, not only at onboarding.",
+    "Corporate actions (interest, dividends, splits, defaults) MUST be applied to token holders deterministically and on a published schedule."
+  ],
+  "participants": [
+    {"role": "Issuer", "responsibility": "Creates the claim, performs onboarding, and decides who may hold it."},
+    {"role": "Custodian", "responsibility": "Holds the underlying asset on behalf of token holders."},
+    {"role": "Transfer agent / registrar", "responsibility": "Maintains the legal record of holders and processes subscriptions, redemptions, and corporate actions."},
+    {"role": "Token contract", "responsibility": "Records the on-chain claim and enforces transfer rules."},
+    {"role": "Secondary venue", "responsibility": "Provides liquidity and price discovery, which may be permissioned or open."},
+    {"role": "Compliance module", "responsibility": "Evaluates eligibility rules at the moment of transfer."}
+  ],
+  "use_cases": [
+    "Fractional ownership of property, art, and private company shares",
+    "Tokenised government bonds and money-market funds for 24/7 settlement",
+    "Tokenised bank deposits and wholesale central bank money (BIS Helvetia, Project Jura, Project Dunbar)",
+    "Commodity and carbon credit representation",
+    "Cross-border payments and repo using tokenised collateral (Project Pine)"
+  ],
+  "benefits": [
+    "Atomic delivery-versus-payment removes principal risk from settlement, which the BIS highlights as a core gain.",
+    "24/7 settlement and trading, versus business-hours and T+1/T+2 conventions in traditional markets.",
+    "Fractional ownership lowers the minimum ticket and broadens the investor base.",
+    "End-of-day reconciliation is largely eliminated because there is one ledger.",
+    "Programmable lifecycle: interest payments, collateral transfers, and margin calls can be automated between instruments.",
+    "Transparent, independently verifiable ownership and issuance records."
+  ],
+  "tradeoffs": [
+    "Legal enforceability is unresolved in many jurisdictions: token ownership does not automatically transfer legal title.",
+    "Tokenisation moves issuance, trading, and settlement onto one platform, concentrating functions that regulation separates and creating conflicts of interest.",
+    "Gains are modest where tokenisation is easiest and largest where it is hardest — the BIS 'tokenisation continuum' is explicit that the biggest obstacles sit alongside the biggest potential gains.",
+    "Fragmentation: each platform has its own wrappers, transfer agents, and rules, so tokens are not fungible across venues.",
+    "Operational and legal barriers, not technical ones, have kept most pilots small; total issuance in tokenised bonds is in the single-digit billions.",
+    "Permissioned designs trade composability for compliance and vice versa; there is no option that is both fully permissionless and legally simple."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 7,
+    "scalability": 7,
+    "decentralization": 4,
+    "composability": 7,
+    "liquidity": 6,
+    "simplicity": 5,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Unbacked issuance where tokens are minted before the underlying asset is funded or settled.",
+    "Double issuance across native and custodial records, producing two claims against one asset.",
+    "Registry divergence: the on-chain holder of record and the legal register disagreeing after a lost key, a failed transfer, or a corporate action.",
+    "Compliance bypass by moving a token into a pooled address that mixes eligible and ineligible holders.",
+    "Oracle and pricing manipulation when the token is used as collateral, using an NAV that is not independently sourced.",
+    "Custodian and registrar failure, which is not a contract bug but dominates the realised risk of every tokenized asset."
+  ],
+  "mitigations": [
+    "Choose native issuance or dual issuance deliberately and document which record is authoritative.",
+    "Escrow subscription proceeds and issue tokens only after the raise clears its cap.",
+    "Enforce all transfer restrictions in the token's `transfer`/`transferFrom`, with `isVerified` and the compliance module's `canTransfer` evaluated before any balance write.",
+    "Keep the transfer agent's register and the on-chain holder set reconciled, with an explicit reconciliation process for divergence.",
+    "Use a qualified custodian and a registered transfer agent; this is the single largest determinant of institutional adoption.",
+    "Take securities counsel before designing the wrapper, not after deploying the token.",
+    "For collateral use, integrate a NAV oracle sourced from the transfer agent and sanity-check it."
+  ],
+  "audit_checklist": [
+    "Is the legal wrapper (trust, SPV, or fund) in place and does it hold the asset before issuance?",
+    "Does the token enforce transfer restrictions in `transfer`/`transferFrom` on every balance-changing path?",
+    "Can the sum of token supply and redemptions be reconciled against the custodian's holdings?",
+    "Are corporate actions implemented deterministically, with a published accrual schedule?",
+    "Is the authoritative record (on-chain vs register) documented, and is there a reconciliation procedure?",
+    "Is the transfer agent and custodian disclosed, and has the structure been reviewed by securities counsel?",
+    "Are holder-count and eligibility limits enforced on-chain where the instrument is a security?",
+    "Is there a defined insolvency procedure for the issuer and for the custodian separately?"
+  ],
+  "related_patterns": ["tokenized-treasury-rwa", "real-estate-tokenization", "erc3643-compliance", "timelock", "soulbound-token", "erc20-votes"],
+  "design_principles": [
+    "Legal structure first, token second — a token is a wrapper for a claim, never the claim itself.",
+    "One authoritative record of ownership; everything else reconciles to it.",
+    "Move functionality onto a single platform only with explicit conflict-of-interest governance, because intermediation is being consolidated.",
+    "Programmability is the differentiator: atomic settlement and conditionality are what justify the change of infrastructure."
+  ],
+  "best_practices": [
+    "Use the BIS tokenisation continuum as a scoping tool: know where the hard problems are before promising the gains.",
+    "Start with a regulated, permissioned issuance; open the secondary market only once the primary plumbing is proven.",
+    "Reuse an established compliance stack (ERC-3643) rather than writing a bespoke rule engine.",
+    "Document the authoritative record and the reconciliation process before launch, not after the first discrepancy.",
+    "Treat the custodian and transfer agent as part of your system's trust boundary in any threat model.",
+    "Design the token to reflect the legal instrument — divisibility, transferability, and eligibility — not the marketing shape."
+  ],
+  "ecosystem": [
+    "BIS Innovation Hub projects Helvetia, Jura, Dunbar, Mariana, and Pine as the reference institutional experiments",
+    "Securitize, Tokeny, and Ondo as issuance and tokenization service providers",
+    "ERC-20 / ERC-721 / ERC-1155 as the representation primitives",
+    "ERC-3643 and the T-REEX suite for permissioned securities",
+    "Project Agorá and public-private pilots exploring tokenised repo and collateral"
+  ],
+  "references": [
+    "Bank for International Settlements and CPMI, Tokenisation in the context of money and other assets: concepts and implications for central banks, 2024 — https://www.bis.org/cpmi/publ/d225.htm",
+    "Bank for International Settlements, The tokenisation continuum, 2023 — https://www.bis.org/publ/bisbull72.htm",
+    "Iñaki Aldasoro, Giulio Cornelli, Jon Frost, Priscilla Koo Wilkens, Ulf Lewrick and Vatsala Shreeti, Tokenisation of government bonds: assessment and roadmap, 2025 — https://www.bis.org/publications/bulletin-107-tokenisation-government-bonds-assessment-and-roadmap.pdf",
+    "Denise Garcia Ocampo, Nicola Branzoli and Luca Cusmano, Crypto, tokens and DeFi: navigating the regulatory landscape, FSI Insights 49, 2023 — https://www.bis.org/publications/fsi-insight-49-crypto-tokens-and-defi-navigating-regulatory-landscape",
+    "Joachim Lebrun et al., ERC-3643: T-REX — Token for Regulated Exchanges (Final) — https://eips.ethereum.org/EIPS/eip-3643"
+  ],
+  "version": "1.0.0"
+}

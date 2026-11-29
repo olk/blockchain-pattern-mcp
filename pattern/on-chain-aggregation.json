@@ -1,0 +1,109 @@
+{
+  "name": "on-chain-aggregation",
+  "aliases": ["price-aggregation", "medianizer", "don-aggregation", "aggregated-oracle", "consensus-aggregation"],
+  "category": "oracle",
+  "layer": "oracle",
+  "context": "A DeFi protocol needs a price, a reserve total or a TWAP, and no single source can be trusted: one exchange can be manipulated for the cost of a flash loan, one API endpoint goes down, one node operator can be bribed. The pattern is to gather many independent observations, reduce them to a single value by a rule that resists outliers (almost always the median), and publish that value on-chain with the metadata needed to judge its freshness. It is the difference between 'a contract trusts an oracle' and 'a contract trusts a threshold of independent reporters plus an aggregation rule', and the trust assumptions live entirely in the choice of reporters, the minimum response count, and the update triggers.",
+  "mechanism": "Aggregation happens at three levels, and a robust feed uses all three. Data-source aggregation: each oracle node pulls from premium data aggregators that volume-weight and clean the raw exchange feeds, so one node's reading already represents many venues. Node-operator aggregation: each node takes the median of several independent data sources, so an API outage at one provider does not remove that node from the round. Oracle-network aggregation: the on-chain aggregator contract collects the nodes' signed reports and applies the final rule. Chainlink's `AccessControlledOffchainAggregator` requires a minimum number of responses before it will update, and starts a new aggregation round on whichever of two triggers fires first — a deviation threshold (some node's off-chain value deviates from the on-chain answer by more than the configured band) or a heartbeat threshold (time elapsed since the last update). Consumers read through the proxy with `AggregatorV3Interface.latestRoundData()`, receiving `(roundId, answer, startedAt, updatedAt, answeredInRound)` plus `decimals()` and `description()`. Newer Chainlink CRE jobs specify an aggregation strategy as part of the on-chain request: `consensusMedianAggregation()` for simple values, or `ConsensusAggregationByFields` to require `median()` for numeric fields, `identical()` for fields that must match exactly (e.g. a token address), and `commonPrefix()`/`ignore()` for others, with an optional default value used only if node-level execution fails everywhere.",
+  "invariants": [
+    "The on-chain answer is a deterministic function of the collected reports — given the same set of responses, anyone recomputes the same value.",
+    "The aggregator does not update until at least the minimum number of independent nodes have responded for the round.",
+    "Every answer carries `updatedAt`; consumers must treat staleness as a failure condition, not a rounding detail.",
+    "The aggregation rule must be outlier-resistant: the median tolerates a minority of corrupted or malicious reports in a way that a mean does not.",
+    "Field-level consensus is stricter than aggregate consensus — fields marked `identical` must match across all nodes or the round does not produce a value.",
+    "Deviation and heartbeat triggers together bound both the staleness window and the update frequency, so the answer cannot be frozen by silence."
+  ],
+  "participants": [
+    {"role": "Data source aggregator", "responsibility": "Volume-weighted, outlier-cleaned market data from many venues (prevents single-exchange manipulation reaching the chain)."},
+    {"role": "Oracle node operator", "responsibility": "Runs node software, signs its report for a round, and is rewarded for accuracy; takes the median of its own sources."},
+    {"role": "Aggregation contract (aggregator)", "responsibility": "Validates signatures, counts responses, applies the aggregation rule, and stores the answer with timestamps."},
+    {"role": "Proxy", "responsibility": "Stable address consumers code against, forwarding to an upgradeable aggregator so feeds can be upgraded without touching consumers."},
+    {"role": "Consumer contract", "responsibility": "Reads `latestRoundData`, checks staleness and sanity bounds, and reverts or clamps on bad data."},
+    {"role": "Access controller", "responsibility": "Restricts who may change aggregator configuration (signer set, thresholds, feeds)."}
+  ],
+  "use_cases": [
+    "Spot price feeds for lending, stablecoin and derivatives protocols",
+    "Reserve and total-value feeds computed on-chain from many sources",
+    "TWAP-style inputs where the spot price alone is manipulable",
+    "Insurance and risk parameters aggregated from a panel of reporters",
+    "Cross-protocol aggregation where one canonical answer should serve every consumer"
+  ],
+  "benefits": [
+    "Manipulation resistance: a median over N independent reports means an attacker must corrupt a majority of reporters, not a single venue.",
+    "Liveness with redundancy: node operators pull from several data aggregators each, so one provider's outage does not stall the feed.",
+    "Consumer stability: the proxy address never changes, so integration code survives aggregator upgrades.",
+    "Freshness is explicit and measurable — `updatedAt` plus deviation/heartbeat triggers let consumers reason about staleness rather than guess.",
+    "Field-level consensus allows heterogeneous requirements in one feed (median prices, identical addresses) rather than forcing one rule for all fields."
+  ],
+  "tradeoffs": [
+    "A price feed is only as good as its least-colluding-reporters majority — median only resists a minority of bad reports.",
+    "Correlated failure is the real risk: reporters using the same data aggregator share a failure mode that a count of independent operators does not reveal.",
+    "Update latency: a round must complete before the answer is on-chain, so fast markets are quoted with staleness during volatility.",
+    "Deviation thresholds that are too tight cause update spam and gas costs; too loose leave the feed manipulable within the band.",
+    "Centralisation of configuration: the access controller that sets thresholds and reporter sets is a privileged, off-chain-governed role.",
+    "The answer is not proof of correctness — a well-populated, well-colluded network can produce a confidently wrong value."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 7,
+    "scalability": 8,
+    "decentralization": 6,
+    "composability": 9,
+    "liquidity": 7,
+    "simplicity": 7,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Flash-loan manipulation of a thin source: if any reporter reads directly from one manipulable venue, a flash loan can push that report far from consensus.",
+    "Median attack: submitting exactly enough skewed reports to shift the median when the reporting threshold is barely above half.",
+    "Stale-price exploitation: exploiting a protocol that uses `latestAnswer` without checking `updatedAt` after the feed stops updating.",
+    "Deviation-band manipulation: moving price within the deviation threshold so no round is triggered, keeping the on-chain answer stale by design.",
+    "Configuration capture: an attacker who gains control of the access controller can add colluding reporters or widen the deviation band.",
+    "Cross-feed inconsistency: two feeds for the same pair answering differently at the same block, used against a protocol that reads both."
+  ],
+  "mitigations": [
+    "Consume `latestRoundData` and revert when `updatedAt` is older than the protocol's tolerance; never use `latestAnswer` alone.",
+    "Add sanity bounds and clamps (min/max answers, circuit breakers) in the consumer, and treat out-of-range values as a halt rather than a clamp that hides the problem.",
+    "Use reports that already aggregate many venues with volume weighting, so a single venue's manipulation cannot dominate a node's reading.",
+    "Set deviation thresholds relative to the asset's volatility and monitor the resulting update frequency.",
+    "Guard aggregator configuration behind a timelock and multisig, and alert on reporter-set changes.",
+    "Cross-check two independent feeds for the same quantity inside high-value operations rather than trusting one network's single answer."
+  ],
+  "audit_checklist": [
+    "Does every price read use `latestRoundData` and check `updatedAt` against a maximum age?",
+    "Is the `decimals()` value accounted for, or is a fixed 8/18 assumed?",
+    "Are there sanity bounds or a circuit breaker on the consumed value, and does the protocol halt on violation?",
+    "Is the reporting threshold meaningfully above half, so a median shift requires a majority of colluding reports?",
+    "Who can change the reporter set, thresholds and deviation band, and is that path timelocked?",
+    "Are multiple independent data aggregators in use per node, or is every reporter reading the same single source?",
+    "If the protocol composes two feeds, is inconsistency between them handled?"
+  ],
+  "related_patterns": ["oracle-pattern", "flash-loan", "mev-boost-pattern", "on-chain-governance", "constant-product-amm"],
+  "design_principles": [
+    "Redundancy must be genuine: many operators reading one aggregator is one source with many signatures.",
+    "The aggregation rule must be outlier-resistant by construction — median, not mean.",
+    "Freshness is part of the answer, not metadata; without `updatedAt` a stale price is indistinguishable from a correct one.",
+    "Upgradeability belongs at the proxy: consumers code against a stable address, configuration changes behind it."
+  ],
+  "best_practices": [
+    "Always read `latestRoundData()` and revert on stale data rather than falling back to a cached value.",
+    "Use multiple independent aggregators per reporter and median them, as node operators do.",
+    "Set deviation and heartbeat thresholds explicitly and monitor the on-chain update cadence they produce.",
+    "Put bounds and an emergency halt in the consumer, since no oracle can promise correctness.",
+    "Version-pin the `AggregatorV3Interface` and read through the proxy; never read aggregator internals unless you must."
+  ],
+  "ecosystem": [
+    "Chainlink Data Feeds: AccessControlledOffchainAggregator behind a proxy, AggregatorV3Interface, deviation + heartbeat triggers",
+    "Chainlink Decentralized Oracle Network (DON) and decentralized data model (source / node-operator / network aggregation)",
+    "Chainlink CRE runtime consensus strategies: consensusMedianAggregation, ConsensusAggregationByFields (median / identical / commonPrefix / ignore)",
+    "Band Protocol and Pyth as alternative aggregation designs (publisher-set based)",
+    "Uniswap TWAP oracles as an on-chain aggregation fallback with a different trust profile"
+  ],
+  "references": [
+    "Chainlink Labs, Decentralized Data Model (three levels of aggregation, deviation and heartbeat thresholds, aggregator/proxy/consumer roles), 2026 — https://docs.chain.link/architecture-overview/architecture-decentralized-model",
+    "Chainlink, The 3 Levels of Data Aggregation in Chainlink Price Feeds (data source, node operator, oracle network), 2020 — https://chain.link/blog/levels-of-data-aggregation-in-chainlink-price-feeds",
+    "Chainlink Labs, Data Feeds API Reference (AggregatorV3Interface, AccessControlledOffchainAggregator, typeAndVersion), 2026 — https://docs.chain.link/data-feeds/api-reference",
+    "Chainlink Labs, SDK Reference: Consensus & Aggregation (consensusMedianAggregation, ConsensusAggregationByFields), 2025 — https://docs.chain.link/cre/reference/sdk/consensus-ts"
+  ],
+  "version": "1.0.0"
+}

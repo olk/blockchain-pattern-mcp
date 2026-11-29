@@ -1,0 +1,231 @@
+# Development Compose for local use with `make docker-up-gpu` (CUDA pair).
+#
+# Dev variant (distinct from the systemd/production stack at
+# systemd/docker-compose.yml and /etc/blockchain-pattern-mcp/):
+#   - Uses service DNS (pattern-tei / pattern-tei-rerank) — no network_mode needed.
+#   - Config is read from ../config (mounted at /app/config).
+#   - TEI sidecars use unique container names (blockchain-pattern-tei*) so the dev
+#     stack can run concurrently with the systemd stack and/or the shared
+#     tei-infra stack without container-name conflicts.
+#   - Default host port is 8823 (systemd uses 8813) so dev and prod can coexist
+#     alongside the sibling pattern-mcp stacks.
+#
+# Usage:
+#   make docker-up-gpu   # or: docker compose -f docker/docker-compose.yml up -d --build
+#   make docker-up-cpu   # CPU-only hosts: merges docker-compose.cpu.yml (no GPU needed)
+
+name: blockchain-pattern-mcp-dev
+
+services:
+  blockchain-pattern-mcp:
+    image: ${MCP_IMAGE:-blockchain-pattern-mcp:latest}
+    container_name: blockchain-pattern-mcp-dev
+    environment:
+      - CONFIG_PATH=/app/config/config.json
+      # Generator (LLM): drives ANALYZE/GENERATE/EVALUATE. Default = Muse Spark
+      # 1.3 Contributor via the OpenCode Go gateway (OpenAI-compatible chat
+      # completions; the gateway requires the x-opencode-session header, which the
+      # agent sets from GENERATOR_SESSION_ID — litellm/httpx user agents pass the
+      # Cloudflare front, unlike Python-urllib). The key falls back to
+      # OPENCODE_API_KEY from the host env or .env, and any GENERATOR_* value
+      # overrides it for another provider. Without a key the server still starts
+      # and retrieval works — each LLM call fails with ERR_009.
+      # The provider MUST be a litellm-known prefix (this agent rebuilds
+      # <provider>/<model> itself, so opencode-go/... would not route) — the
+      # gateway is addressed through the openai/ model prefix plus BASE_URL.
+      - GENERATOR_PROVIDER=${GENERATOR_PROVIDER:-openai}
+      - GENERATOR_MODEL=${GENERATOR_MODEL:-openai/muse-spark-1.3-contributor}
+      - GENERATOR_BASE_URL=${GENERATOR_BASE_URL:-https://opencode.ai/zen/go/v1}
+      - GENERATOR_API_KEY=${GENERATOR_API_KEY:-${OPENCODE_API_KEY:-}}
+      - GENERATOR_SESSION_ID=${GENERATOR_SESSION_ID:-blockchain-pattern-mcp}
+      - GENERATOR_TEMPERATURE=0.1
+      - GENERATOR_TOP_P=1.0
+      - GENERATOR_TOP_K=20
+
+      - EMBEDDER_PROVIDER=tei
+      - EMBEDDER_BASE_URL=http://pattern-tei-embed:8080/v1
+      # Client batch 8 is the GPU sidecar's comfort zone; the CPU overlay
+      # (docker-compose.cpu.yml) lowers the default to 4 — candle-on-CPU caps
+      # the embed model's max_batch_requests at 4 (see
+      # docker/Dockerfile.tei-embed-cpu) and larger client batches are split
+      # into sequential sub-batches inside one HTTP request, which risks the
+      # client timeout on long ones. Must stay <= MAX_CLIENT_BATCH_SIZE (32).
+      - EMBEDDER_BATCH_SIZE=${EMBED_CLIENT_BATCH_SIZE:-8}
+      - EMBEDDER_API_KEY=not-needed
+
+      # Embedding-index snapshot cache: the dense retrieval leg is persisted
+      # here and reloaded on restart (zero corpus embed calls once warm).
+      # The path is backed by the named volume below, NOT by the repo config
+      # dir, so it survives image rebuilds, container recreation and
+      # `git clean`. Same value as the image ENV (kept explicit per stack).
+      # Set to 0 to disable the cache.
+      - EMBEDDING_CACHE=/var/cache/blockchain-pattern-mcp/embedding-index
+
+      - PATTERN_DIRECTORY=./pattern
+
+      # Wall-clock budget for one complete design run (all phases, all retry
+      # attempts). Expiry cancels the run and fails the call with
+      # WorkflowTimeoutError. Raise it when reasoning is enabled.
+      - PIPELINE_TIMEOUT_SECONDS=${PIPELINE_TIMEOUT_SECONDS:-1200}
+
+      - RETRIEVAL_BM25_TOP_K=20
+      - RETRIEVAL_DENSE_TOP_K=20
+      # Stage-1 fusion leg weights (dense + BM25 must sum to 1.0; a startup
+      # warning fires if either is < 0.05). Overridable via .env or shell.
+      - RETRIEVAL_DENSE_WEIGHT=${RETRIEVAL_DENSE_WEIGHT:-0.7}
+      - RETRIEVAL_BM25_WEIGHT=${RETRIEVAL_BM25_WEIGHT:-0.3}
+      - RETRIEVAL_TOP_K_PATTERNS=5
+      # Slug-cut strategy is locked to rank_fusion (Vespa-style RR blend).
+      # The reported fusion_score lies in [0, 2/60] ≈ [0, 0.033];
+      # top-of-pool blends sit around 0.030-0.033, so 0.015 gates only
+      # long-tail candidates (consensus rises through rerank_top_n).
+      - RETRIEVAL_MIN_FUSION_SCORE=0.015
+      - RETRIEVAL_RERANK_TOP_N=10
+      - RETRIEVAL_USE_LEAN_WIRE_SCHEMA=false
+      - RETRIEVAL_STYLE_SCORE_THRESHOLD=50.0
+      - RETRIEVAL_ANALYSIS_BLEND_WEIGHT=0.7
+      - RETRIEVAL_FUSION_BLEND_WEIGHT=0.3
+      - RETRIEVAL_WEIGHT_SMOOTHING_ALPHA=0.7
+      - RETRIEVAL_VERBOSE_TIMING=false
+
+      - RERANKER_BASE_URL=http://pattern-tei-rerank:8080
+      - RERANKER_TIMEOUT=30
+
+      # Server-side reasoning MCPs (Plan v5) — embedded in the image at
+      # build time and disabled by default: measured at ~55% of end-to-end
+      # design latency for no selection-quality gain. Set
+      # REASONING_ENABLED=true to opt in. Override the commands as JSON lists
+      # to point elsewhere (e.g. npx).
+      - REASONING_ENABLED=false
+      - REASONING_SPAWN_TIMEOUT_SECONDS=10
+      - REASONING_STEP_TIMEOUT_SECONDS=20
+      - REASONING_MAX_TOTAL_STEPS=8
+      - REASONING_QUIET_STDERR=true
+      - REASONING_FAIL_FAST=true
+
+      - TASKS_HEARTBEAT_ENABLED=true
+      - TASKS_HEARTBEAT_INTERVAL_SECONDS=30
+      - TRANSPORT=streamable-http
+      - HOST=0.0.0.0
+      - PORT=8050
+      - LOGGING_LEVEL=INFO
+      - LOGGING_FORMAT=json
+      - LITELLM_LOG_LEVEL=WARNING
+
+    depends_on:
+      pattern-tei-embed:
+        condition: service_healthy
+      pattern-tei-rerank:
+        condition: service_healthy
+    ports:
+      - "${MCP_HOST_PORT:-8823}:8050"
+    volumes:
+      - ../config:/app/config
+      # Embedding-index snapshot (see the env var above): a NAMED volume keeps
+      # the ~1 MB snapshot across image upgrades and container recreation, and
+      # out of the git working tree. Force a cold re-embed:
+      #   docker volume rm blockchain-pattern-mcp-dev-embedding-index
+      - embedding-index:/var/cache/blockchain-pattern-mcp/embedding-index
+    restart: on-failure
+    healthcheck:
+      # TCP probe on the container port (PORT=8050 above): the server binds
+      # only AFTER lifespan warmup (24 domain-slug nodes through TEI), so
+      # connect = fully ready. --health would exercise no serving path (it
+      # just echoes OK), not the HTTP surface.
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import socket; socket.create_connection(('127.0.0.1', 8050), timeout=5).close()",
+        ]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 120s # warmup embeds 24 slug nodes; TEI sidecars gate startup via depends_on
+
+  pattern-tei-embed:
+    image: ${TEI_IMAGE:-blockchain-pattern-tei-embed-gpu:latest}
+    container_name: blockchain-pattern-tei-embed-dev
+    restart: unless-stopped
+    # CUDA is required (the sidecars refuse to start without it). CDI form: the
+    # daemon's default runtime is runc, and CDI works under it without a runtime
+    # override. `nvidia.com/gpu=all` is a device name in /var/run/cdi/nvidia.yaml.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: cdi
+              capabilities: [gpu]
+              device_ids:
+                - nvidia.com/gpu=all
+    # No ports published — internal only (reached by MCP via Docker DNS)
+    environment:
+      - HF_HUB_OFFLINE=1
+      - HUGGINGFACE_HUB_CACHE=/data
+      # TEI tunables — clap env fallbacks. Compose overrides Dockerfile ENV.
+      # Invariant: EMBEDDER_BATCH_SIZE (client) ≤ MAX_CLIENT_BATCH_SIZE ≤ MAX_CONCURRENT_REQUESTS.
+      - MAX_CONCURRENT_REQUESTS=${TEI_MAX_CONCURRENT_REQUESTS:-32}
+      - MAX_BATCH_TOKENS=${TEI_MAX_BATCH_TOKENS:-8192}
+      - WARMUP_TOKENS=${TEI_WARMUP_TOKENS:-0}
+      - MAX_CLIENT_BATCH_SIZE=${TEI_MAX_CLIENT_BATCH_SIZE:-32}
+      - AUTO_TRUNCATE=${TEI_AUTO_TRUNCATE:-true}
+      - PROMETHEUS_PORT=${TEI_PROMETHEUS_PORT:-0}
+      - HOSTNAME=${TEI_HOSTNAME:-0.0.0.0}
+      - PORT=${TEI_PORT:-8080}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 120s
+
+  pattern-tei-rerank:
+    image: ${TEI_RERANK_IMAGE:-blockchain-pattern-tei-rerank-gpu:latest}
+    container_name: blockchain-pattern-tei-rerank-dev
+    restart: unless-stopped
+    # CUDA is required (the sidecars refuse to start without it). CDI form: the
+    # daemon's default runtime is runc, and CDI works under it without a runtime
+    # override. `nvidia.com/gpu=all` is a device name in /var/run/cdi/nvidia.yaml.
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: cdi
+              capabilities: [gpu]
+              device_ids:
+                - nvidia.com/gpu=all
+    # No ports published — internal only (reached by MCP via Docker DNS)
+    environment:
+      - HF_HUB_OFFLINE=1
+      - HUGGINGFACE_HUB_CACHE=/data
+      # TEI reranker tunables — clap env fallbacks. Compose overrides Dockerfile ENV.
+      # Invariant: max_batch_size (client, default 48) ≤ min(MAX_CLIENT_BATCH_SIZE, MAX_CONCURRENT_REQUESTS).
+      # NOTE: PORT here must match the RERANKER_BASE_URL used by the MCP server
+      # (compose env or config.json default: http://pattern-tei-rerank:8080).
+      # If you change PORT, update those URLs accordingly.
+      - MAX_CONCURRENT_REQUESTS=${TEI_RERANK_MAX_CONCURRENT_REQUESTS:-64}
+      # OOM guard (2026-11-27): the no-flash f32 cross-encoder needs ~3.2 GB
+      # transient attention per 8k-token pair; a 16384-token batch of two long
+      # pairs overflows the shared 11 GB 1080 Ti (CUDA_ERROR_OUT_OF_MEMORY,
+      # twice observed → ERR_008). 8192 bounds a batch to one full-length pair
+      # worst case; scores unchanged, only more forward passes.
+      - MAX_BATCH_TOKENS=${TEI_RERANK_MAX_BATCH_TOKENS:-8192}
+      - WARMUP_TOKENS=${TEI_RERANK_WARMUP_TOKENS:-0}
+      - MAX_CLIENT_BATCH_SIZE=${TEI_RERANK_MAX_CLIENT_BATCH_SIZE:-48}
+      - AUTO_TRUNCATE=${TEI_RERANK_AUTO_TRUNCATE:-true}
+      - PROMETHEUS_PORT=${TEI_RERANK_PROMETHEUS_PORT:-0}
+      - HOSTNAME=${TEI_RERANK_HOSTNAME:-0.0.0.0}
+      - PORT=${TEI_RERANK_PORT:-8080}
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 60s
+
+volumes:
+  # Fixed name (no compose project prefix): one stable cache per stack, immune
+  # to `-p`/directory renames. `docker compose down -v` deletes it.
+  embedding-index:
+    name: blockchain-pattern-mcp-dev-embedding-index

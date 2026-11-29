@@ -1,0 +1,100 @@
+{
+  "name": "eip2981-royalties",
+  "aliases": ["erc-2981", "nft-royalty-standard", "royalty-signal", "royalty-info"],
+  "category": "nft",
+  "layer": "token-standard",
+  "context": "Before ERC-2981 every NFT collection and every marketplace invented its own royalty mechanism, so royalties could not travel with the asset — a seller moving to a different venue silently lost the creator's cut, and creators had no way to prove a venue was dodging. The standard fixes the interface, not the payment: a collection exposes `royaltyInfo(tokenId, salePrice) -> (receiver, royaltyAmount)` behind ERC-165 interface id 0x2a55205a, and any marketplace, aggregator or indexer can ask 'for this token at this price, who gets how much' without knowing anything about the collection. It is deliberately a signalling layer: the EIP states plainly that the payment must be voluntary because no on-chain function can distinguish a sale from a wallet consolidation in `transferFrom`.",
+  "mechanism": "`royaltyInfo` is a pure view that takes a tokenId and a sale price and returns the receiving address and the exact amount owed. Because the amount is returned rather than a percentage, there is nothing left to argue about — the payer owes exactly what the contract stipulates, which removes the classic dispute over rounding or fee calculation. The contract must compute the amount as a percentage of `_salePrice` and must NOT return a constant amount or branch on comparisons against fixed sale-price thresholds, because `royaltyInfo` has no idea what unit the sale is denominated in; the same percentage must apply whether the price is 10, 10,000 or 1,234,567,890. Rounding of the remainder is explicitly left to the implementer. The percentage may legitimately vary with predictable variables — linearly decaying over time, or decreasing with each transfer — but must not depend on unpredictable ones such as `block.timestamp`, because a delayed marketplace query would then yield a different number than the signer agreed to. OpenZeppelin's `ERC2981` implements the common case with a `_defaultRoyaltyInfo` (receiver + uint96 fraction over a 10,000 basis-point denominator) and a per-token override map.",
+  "invariants": [
+    "`royaltyInfo` is a view: it must never transfer value or mutate state, so a marketplace can call it off-chain via `eth_call` to quote before settling.",
+    "The returned percentage is a pure function of predictable state; it must not branch on the magnitude of `_salePrice` or use `block.timestamp`.",
+    "Receiver and amount are denominated in the same unit as `_salePrice` — ETH sale, ETH royalty; USDC sale, USDC royalty.",
+    "The fee fraction never exceeds the denominator (OpenZeppelin reverts when `feeNumerator` exceeds `_feeDenominator()`, which defaults to 10000 but is overridable) and the receiver is never the zero address.",
+    "The signal is advisory: the standard does not create a payment obligation, and no value moves as a result of calling `royaltyInfo`."
+  ],
+  "participants": [
+    {"role": "Collection contract", "responsibility": "Implements royaltyInfo and advertises interface 0x2a55205a via ERC-165; sets default and per-token royalty configuration."},
+    {"role": "Marketplace", "responsibility": "Calls royaltyInfo for every sale, pays the returned amount in the sale's currency, and skips the transfer when the amount is zero."},
+    {"role": "Rights holder / receiver", "responsibility": "Receives funds; handles splitting across multiple creators, taxes and accounting off-chain or in its own splitter contract."},
+    {"role": "Indexer / royalty dashboard", "responsibility": "Polls royaltyInfo across collections to compute expected vs actually paid royalties."}
+  ],
+  "use_cases": [
+    "Secondary-market royalty signalling for ERC-721 collections",
+    "ERC-1155 collections with per-token-type royalty rates",
+    "Aggregators that need to quote a buyer's total cost including royalties",
+    "Royalty enforcement layers that consume the signal and add on-chain gating (see royalty-enforcement)"
+  ],
+  "benefits": [
+    "One interface every marketplace can implement once and reuse for every compliant collection.",
+    "The royalty travels with the token: switching venues no longer requires renegotiating the rate.",
+    "Returning an amount rather than a percentage removes rounding and fee-calculation disputes between payer and payee.",
+    "Gas-cheap and view-only, so it costs nothing to quote and can be used inside a transaction's own simulation.",
+    "Universal: the EIP explicitly does not require ERC-721/ERC-1155 compatibility, so any uniquely identifiable asset type can use it."
+  ],
+  "tradeoffs": [
+    "It is advisory only — nothing forces payment. On-chain enforcement requires a separate mechanism that costs gas and restricts transfers.",
+    "Voluntary payment is a commercial, not a technical, decision: venues that skip royalties still compete successfully, so the standard has been honoured inconsistently across the market.",
+    "Royalty receivers must implement fee splitting themselves, and for small amounts a split transaction costs more gas than the royalty is worth.",
+    "Because the amount is computed from `_salePrice`, a venue that settles in a currency it chooses determines the royalty currency — the standard only constrains the unit, not the venue.",
+    "Dynamic rates that decay with time or transfer count are permitted but only if they are predictable; most implementations keep them constant and forgo decay."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 9,
+    "scalability": 9,
+    "decentralization": 7,
+    "composability": 9,
+    "liquidity": 8,
+    "simplicity": 9,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Silent non-payment: a venue that never calls `royaltyInfo` pays nothing at all; nothing on-chain records the omission.",
+    "Price-dependent branch abuse: an implementation that returns a constant amount or compares `_salePrice` against fixed thresholds can be tuned so that a specific price point pays the creator almost nothing.",
+    "Zero-value payment griefing: a marketplace that sends a zero-value transaction when `royaltyAmount == 0` burns gas for no benefit — the EIP explicitly recommends against it.",
+    "Event spoofing: projects that bolt a custom 'RoyaltyPaid' event onto `royaltyInfo` can have it emitted with no funds moved, producing a fake payment record for anyone logging from events alone.",
+    "Currency mismatch: paying the royalty in a token other than the sale currency, or rounding in the venue's favour."
+  ],
+  "mitigations": [
+    "Compute the amount strictly as `salePrice * fraction / denominator`; never branch on the sale price value.",
+    "Advertise interface 0x2a55205a via `supportsInterface` so venues can feature-detect instead of assuming.",
+    "Keep the fraction deterministic and predictable — constant, or decaying on transfer count — and never on `block.timestamp`.",
+    "Venue-side: quote `royaltyInfo` before settlement and include the royalty in the buyer's total; skip the transfer when the amount is zero.",
+    "Verification tooling should reconcile claimed royalty payments against actual token transfers to the receiver, not against emitted events."
+  ],
+  "audit_checklist": [
+    "Does `royaltyInfo` depend on `_salePrice` only via multiplication/division, with no thresholds or branches on price magnitude?",
+    "Is there any use of `block.timestamp`, randomness or external price oracles in the royalty computation?",
+    "Are `feeNumerator` and the receiver validated (non-zero receiver, numerator ≤ denominator) on every setter?",
+    "Is interface id 0x2a55205a registered in `supportsInterface`, and does the contract return false for 0xffffffff?",
+    "Is the function strictly `view` (no state writes, no external calls that could revert)?",
+    "Can the owner change royalty configuration after mint, and is that documented for buyers?"
+  ],
+  "related_patterns": ["erc721", "erc1155", "royalty-enforcement", "dynamic-nft", "on-chain-metadata"],
+  "design_principles": [
+    "Signal, don't coerce: the standard standardises the question, not the payment, because on-chain logic cannot identify a sale.",
+    "Return the amount, not the rate — it removes every ambiguity about rounding and arithmetic.",
+    "Never assume the unit of exchange; only the ratio is meaningful.",
+    "Only predictable variables may modulate the rate, so the payer's obligation is stable between quote and settlement."
+  ],
+  "best_practices": [
+    "Inherit OpenZeppelin's `ERC2981` and use `_setDefaultRoyalty` plus `_setTokenRoyalty` overrides rather than hand-rolling the math.",
+    "Use a splitter contract (e.g. 0xSplits-style) as the receiver when royalties must be divided among several creators.",
+    "Document the rate and receiver on the collection itself, and treat them as part of the asset's terms rather than an implementation detail.",
+    "If royalties must actually be paid, add on-chain gating — but understand you are trading liquidity and venue coverage for enforcement.",
+    "Marketplaces should call `royaltyInfo` inside the settlement transaction rather than in a prior off-chain call, to avoid quoting a stale rate."
+  ],
+  "ecosystem": [
+    "ERC-2981 NFT Royalty Standard (Ethereum Improvement Proposals no. 2981, Final, 2020)",
+    "OpenZeppelin Contracts `ERC2981` (default + per-token royalty, basis-point denominator)",
+    "ERC-165 interface detection, id 0x2a55205a",
+    "Marketplace integrations: Seaport-hooks creator-fee enforcement for ERC-721-C/ERC-1155-C (the Operator Filter Registry was retired Sept 2023), optional royalty handling on OpenSea/Blur/LooksRare",
+    "Royalty registries and splitters (Manifold Royalty Registry, 0xSplits)"
+  ],
+  "references": [
+    "Zach Burks, James Morgan, Blaine Malone, James Seibel, ERC-2981: NFT Royalty Standard, 2020 — https://eips.ethereum.org/EIPS/eip-2981",
+    "OpenZeppelin, contracts/token/common/ERC2981.sol, v5.6.1 — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v5.6.1/contracts/token/common/ERC2981.sol",
+    "Ethereum EIPs, Discussion for EIP-2981: NFT Royalty Standard (rationale: why payment must stay voluntary), 2020 — https://github.com/ethereum/EIPs/issues/2907"
+  ],
+  "version": "1.0.0"
+}

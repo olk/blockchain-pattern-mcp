@@ -1,0 +1,271 @@
+---
+title: Stream Shapes | Sablier Docs
+id: stream-shapes-sablier-docs
+tags:
+- sablier
+created: '2026-10-24T11:29:02.884639Z'
+source: https://docs.sablier.com/concepts/lockup/stream-shapes
+source_domain: docs.sablier.com
+fetched_at: '2026-10-24T11:29:02.883704Z'
+fetch_provider: builtin
+status: draft
+type: note
+tier: ground_truth
+content_type: docs
+deprecated: false
+---
+
+Stream Shapes | Sablier Docs
+Skip to main content
+Copy for LLM
+On this page
+The stream shapes below are examples. Not an exhaustive list.
+The model for each shape is not a requirement, but a recommendation - for example, the Timelock shape can also be
+implemented via Linear or Dynamic models, but is most efficient with the Tranched model.
+tip
+When creating streams programmatically, pass the corresponding
+Shape ID
+(shown under each shape below) as the
+`shape`
+field. The Sablier app uses this ID to render the matching curve in its
+UI gallery
+. Install the
+`sablier`
+SDK
+to import the IDs as a typed enum (
+`Shape.Lockup`
+).
+note
+The code used to generate the gas benchmarks for the different stream curves can be found
+here
+.
+If you are interested in learning how to programmatically create the curves shown below in Solidity, check out the
+examples
+repository and the
+"CurvesCreator" files.
+Lockup Linear
+​
+Linear
+​
+Shape ID:
+`linear`
+Lockup Linear streams are the simplest token distribution curve in Sablier. The vested amount over time follows a
+straight line that goes up and to the right on a graph, which corresponds to the identity function
+f
+(
+x
+)
+=
+x
+f(x) = x
+f
+(
+x
+)
+=
+x
+:
+With this shape of stream, the payment rate remains constant, meaning that the same fraction of the deposit amount is
+released to the recipient every second. This provides greater predictability and is easy to understand because of how
+intuitive it is. Imagine a diagonal line going up and to the right – that's how simple it is.
+info
+The gas cost to create this shape is approximately
+168,923
+on Mainnet. This may vary due to multiple factors.
+Unlock Linear
+​
+Shape ID:
+`linearUnlockLinear`
+The Unlock Linear shape combines an initial immediate release of tokens with a steady, linear payout over time. This
+shape is ideal for employment contracts that include a signing bonus along with a regular payout schedule.
+At the beginning of the stream, a fixed amount of tokens is instantly available to the recipient — this is your "signing
+bonus". Following this, the remaining tokens become withdrawable continuously at a consistent rate until the end of the
+contract term — this is your "salary".
+Another use case is a token distribution to investors where a particular amount gets unlocked immediately followed by a
+linear vesting plan.
+info
+The gas cost to create this shape is approximately
+191,182
+on Mainnet. This may vary due to multiple factors.
+Cliff
+​
+Shape ID:
+`cliff`
+It is possible to attach a "cliff" to a Lockup Linear stream, which sets a cut-off point for releasing tokens. Prior to
+the cliff, the recipient cannot withdraw any tokens, but the stream continues to accrue them. After the cliff, the
+constant payment rate per second kicks in.
+This feature is especially useful for vesting ERC-20 tokens as it allows you to have, for example, a 1-year cliff, and
+then 3 additional years of linear vesting. If the stream is for an employee, you can make it cancellable so that if the
+employee leaves your company during the stream, you can cancel it and recover the tokens that have not yet been
+released.
+info
+The gas cost to create this shape is approximately
+213,708
+on Mainnet. This may vary due to multiple factors.
+Unlock Cliff
+​
+Shape ID:
+`linearUnlockCliff`
+This shape is useful for companies who want to distribute tokens to their investors using a cliff followed by linear
+vesting but also want to unlock some liquidity at the beginning to be able to allow investors to bootstrap AMM pools.
+Initially, a set amount of tokens are made available to the recipient as an upfront payment. After this initial unlock,
+the tokens are held during the cliff period until the moment of time set. The release resumes in a linearly post-cliff.
+info
+The gas cost to create this shape is approximately
+214,067
+on Mainnet. This may vary due to multiple factors.
+Lockup Dynamic
+​
+Lockup Dynamic streams are what makes Sablier so unique, since they enable the creation of an arbitrary distribution
+curve, including non-linear curves.
+On the Sablier Interface, we support only some distribution shapes (the ones enumerated below), but the potential for
+innovation is limitless when you interact programmatically with the contracts. For example, one could design a
+logarithmic stream that emulates the
+f
+(
+x
+)
+=
+l
+o
+g
+(
+x
+)
+f(x) = log(x)
+f
+(
+x
+)
+=
+l
+o
+g
+(
+x
+)
+function.
+These streams are powered by a number of user-provided
+segments
+, which we will cover in the
+next article. What is important to note here is that with Lockup Dynamic, Sablier has evolved into a universal token
+distribution engine, capable of supporting any custom distribution curve.
+Exponential
+​
+Shape ID:
+`dynamicExponential`
+A fantastic use case for Lockup Dynamic is Exponential streams, a shape through which the recipient receives
+increasingly more tokens as time passes.
+Exponentials are a great fit if you are looking to airdrop tokens, because your community members will receive the
+majority of the tokens towards the end of the stream instead of receiving the tokens all at once (no vesting) or in a
+linear fashion (Lockup Linear). This incentivizes long-term behavior and a constructive attitude.
+info
+The gas cost to create this shape is approximately
+219,629
+on Mainnet. This may vary due to multiple factors.
+Cliff Exponential
+​
+Shape ID:
+`dynamicCliffExponential`
+Another use case for Lockup Dynamic is a variation of the previous design: an Cliff Exponential.
+The stream starts with a cliff (which can be how long you want), a specific amount instantly unlocked when the cliff
+ends, and then the rest of the stream is released exponentially.
+This is an excellent distribution if you are a company looking to set up a token vesting plan for your employees. Your
+employees will have an incentive to remain with your company in the long run, as they will receive an increasingly
+larger number of tokens.
+info
+The gas cost to create this shape is approximately
+274,420
+on Mainnet. This may vary due to multiple factors.
+Lockup Tranched
+​
+Lockup Tranched streams are, as the name says, streams that have token unlocks in tranches. Even though you can use
+Lockup Dynamic to create a traditional vesting structure with periodic unlocks, Lockup Tranched is specifically designed
+for that use case. As a result, a stream with tranches created using Lockup Tranched is more gas efficient than the same
+stream created using Lockup Dynamic.
+These streams are powered by a number of user-provided
+tranches
+, which is covered in the
+tranches article.
+Unlock in Steps
+​
+Shape ID:
+`linearStepper`
+(the legacy
+`tranchedStepper`
+is
+deprecated)
+You can use Lockup Tranched to create a traditional vesting contract with periodic unlocks. In this case, the release
+rate would not be by the second, but by the week, month, or year.
+After each period, a specific amount becomes unlocked and available for the recipient to withdraw. Past unlocks
+accumulate, so if the recipient doesn't withdraw them, they will be able to withdraw them later.
+The advantage of using Unlock in Steps instead of a normal vesting contract is that Sablier automates the entire
+process. No more worries about setting up vesting contracts or creating a user interface for your investors to claim
+their tokens.
+info
+The gas cost to create this shape is approximately
+299,268
+on Mainnet for four unlocks. This may vary as there are
+multiple factors to consider.
+Unlock Monthly
+​
+Shape ID:
+`tranchedMonthly`
+Unlock Monthly is a special case of Unlock in Steps where tokens are unlocked on the same day every month, e.g. the 1st
+of every month. This is suited for use cases like traditional monthly salaries or ESOPs plans.
+Each month, on a particular day, a specific amount of tokens becomes unlocked and available for withdrawal. Like Unlock
+in Steps, unwithdrawn tokens will carry over to the next period, providing flexibility and control to the recipient.
+This shape is ideal for employers who wish to set up advanced payment schedules for their employees, offering them
+access to funds on a predictable, monthly basis.
+info
+The gas cost to create this shape is approximately
+511,476
+on Mainnet for a period of exactly
+one year
+. This may
+vary as there are multiple factors to consider.
+Backweighted
+​
+Shape ID:
+`tranchedBackweighted`
+Backweighted is a type of tranched vesting curve where the tokens are vested in a backweighted way, meaning little vests
+early on, and large chunks vest towards the end.
+Example for a 4-year vesting schedule:
+Year 1: 10% vests
+Year 2: 20% vests
+Year 3: 30% vests
+Year 4: 40% vests
+This makes it a particularly good fit for recipients that need to be particularly incentivized on a long-term
+perspective, as they receive progressively more and more tokens as the stream gets closer to its end date.
+info
+The gas cost to create this shape is approximately
+342,999
+on Mainnet for a period of exactly
+four years
+. This may
+vary as there are multiple factors to consider.
+Timelock
+​
+Shape ID:
+`tranchedTimelock`
+The Timelock shape locks all tokens for a specified period. Users cannot access the tokens until the set period elapses.
+Once the set period elapses, the full amount becomes accessible to the recipient. This setup is particularly
+advantageous for projects seeking to stabilize token pricing and minimize market volatility, encouraging investors to
+maintain their stake over a more extended period.
+info
+The gas cost to create this shape is approximately
+219,700
+on Mainnet. This may vary due to multiple factors.
+Lockup Linear
+Linear
+Unlock Linear
+Cliff
+Unlock Cliff
+Lockup Dynamic
+Exponential
+Cliff Exponential
+Lockup Tranched
+Unlock in Steps
+Unlock Monthly
+Backweighted
+Timelock

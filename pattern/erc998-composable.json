@@ -1,0 +1,104 @@
+{
+  "name": "erc998-composable",
+  "aliases": ["composable-nft", "cnft", "erc-998", "nested-nft", "token-owned-token"],
+  "category": "nft",
+  "layer": "nft",
+  "context": "ERC-721 gave every unit an owner address, and that single fact is what blocks the composable asset model: a character wearing armour, a house containing furniture, a game inventory item with a socketed gem. Expressing these compositions today means either wrapping (an ERC-721 holding a child token, which breaks marketplace display and identity) or maintaining an off-chain index. ERC-998 makes a token able to be *owned by another token*, so ownership forms a tree whose root is an EOA: moving the root moves the entire composition in one transaction, and the composition itself is a single transferable asset to any ERC-721-aware marketplace.",
+  "mechanism": "ERC-998 defines four composable interfaces over an ERC-721/ERC-20 base. Top-down composables are containers: they track a set of child tokens per parent tokenId and expose `transferChild`/`safeTransferChild` to move them out, plus `getChild` to pull a child in after the owner approved the composable. Bottom-up composables attach themselves: they store a parent (contract, tokenId) per token and expose `transferToParent`/`transferFromParent`/`transferAsChild`. Crucially, authentication is not `msg.sender` but the *root owner*: `rootOwnerOf(tokenId)` walks up the tree — asking the parent token for its own root owner, falling back to `rootOwnerOfChild` on the owning contract — and the caller passes only if they equal the root owner, are approved for that token, or hold a blanket `ApprovalForAll` from the root. Every such function returns a bytes32 whose first four bytes are the magic value 0xcd740db5 (`rootOwnerOf.selector ^ rootOwnerOfChild.selector ^ tokenOwnerOf.selector ^ ownerOfChild.selector`) and whose last twenty bytes are the address, so a caller that does not know whether the contract implements ERC-998 can validate the return rather than trusting arbitrary bytes. ERC-20 children use the ERC-223 `tokenFallback`/`_data` convention to route a transfer into a specific parent tokenId, and ERC-20 bottom-up composables keep a second `nftBalances[contract][tokenId]` mapping next to ordinary user balances.",
+  "invariants": [
+    "The ownership tree has exactly one root owner address; every authenticating call resolves to it, never to an intermediate token.",
+    "`transferFrom`/`safeTransferFrom` MUST revert when the token is owned by another token — those functions do not say which parent token is moving it, so using them would break the tree.",
+    "Every traversal return value carries the 0xcd740db5 magic prefix; an implementation that omits it cannot be safely interrogated by generic callers.",
+    "Approvals are keyed by (rootOwner, tokenId): a child's approval can only be exercised by the current root owner, so moving the root moves the authority with it.",
+    "A composite is transferable as a unit only by transferring the root token; every child follows.",
+    "Interfaces must be advertised through ERC-165 (0xcde244d9 top-down ERC-721, 0x7294ffed top-down ERC-20, 0xa1b23002 bottom-up ERC-721, 0xffafa991 bottom-up ERC-20)."
+  ],
+  "participants": [
+    {"role": "Root owner (EOA)", "responsibility": "Holds the top token and therefore the only address with authority over every descendant."},
+    {"role": "Top-down composable token", "responsibility": "Stores child holdings per tokenId and mediates child transfers."},
+    {"role": "Bottom-up composable token", "responsibility": "Stores its parent pointer and attaches/detaches itself to other tokens."},
+    {"role": "Plain ERC-721/ERC-20 child", "responsibility": "Participates without knowing it is composable; relies on safeTransferFrom `_data` or `tokenFallback` for the parent tokenId."},
+    {"role": "Traversal caller", "responsibility": "Performs rootOwnerOf/rootOwnerOfChild staticcalls and validates the 0xcd740db5 prefix before trusting the address."}
+  ],
+  "use_cases": [
+    "Game items with equippable sub-items (weapon + charm + skin in one transferable asset)",
+    "Real-world property: a deed token that owns furniture, insurance and lien-state tokens",
+    "Baskets / bundles of heterogeneous ERC-721 and ERC-20 assets sold as one item",
+    "Guild or DAO treasuries where a single root token represents an entire collection of assets"
+  ],
+  "benefits": [
+    "The whole composition transfers in one transaction by moving the root, with no wrapper contract and no off-chain index.",
+    "The root stays a first-class ERC-721, so existing marketplaces, wallets and indexers can list and transfer the composite without special handling.",
+    "Authorisation composes naturally: approval is keyed to the root owner, so a subtree cannot be sold out from under its holder.",
+    "Interoperable directions: a top-down composable can own a bottom-up one and vice versa, so teams can ship whichever model fits their asset.",
+    "Generically interrogable via the magic prefix, so a caller can discover composability without a registry."
+  ],
+  "tradeoffs": [
+    "Traversal is unbounded in principle: every authorisation pays a chain of external calls to walk to the root, so gas cost scales with tree depth and a deep or adversarial tree can be made expensive.",
+    "Every participant in the tree must cooperate: attaching an ERC-721 child requires either `safeTransferFrom` with the parent tokenId in `_data` or the `approve`+`getChild` fallback path, and ERC-20 children need ERC-223 `transfer`+`tokenFallback` or `approve`+`getERC20`; assets sent to a composable through a path that carries no parent tokenId can strand.",
+    "Marketplace display of composites is poor: marketplaces render a single token, so the contents of the subtree are invisible without custom tooling — the wrapping problem returns at the UI layer.",
+    "The EIP remains a Draft and is not implemented by major libraries, so every project reimplements traversal and gets its own bugs.",
+    "A cyclic or self-referencing structure must be impossible; the traversal logic is only defined for trees, and a malicious token that claims a parent can force pathological walks.",
+    "ERC-20 bottom-up composables duplicate balance storage per parent token, so balance queries must check both mappings or funds appear to vanish."
+  ],
+  "quality_attributes": {
+    "security": 5,
+    "cost_efficiency": 4,
+    "scalability": 4,
+    "decentralization": 7,
+    "composability": 10,
+    "liquidity": 6,
+    "simplicity": 4,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Traversal griefing / gas DoS: an attacker composes tokens into a very deep chain, so every authorisation on the subtree runs out of gas and the asset becomes effectively unspendable.",
+    "Fake-parent injection: a contract claims a parent token it does not own, forcing rootOwnerOf into attacker-controlled code paths during authentication.",
+    "ERC-998 `_data` confusion: a child that ignores the parent tokenId in `_data` gets attached to the wrong parent, or gets accepted by a composable that never validated the index.",
+    "Marketplace impersonation: a look-alike collection passes superficial checks because marketplaces key off metadata rather than ERC-165 interface support.",
+    "Double-spend of an intermediate subtree: transferring a child out of a composable without updating the parent's accounting, leaving the composition's contents inconsistent with the root."
+  ],
+  "mitigations": [
+    "Validate the 0xcd740db5 prefix on every traversal return and use `staticcall` with an explicit failure check, as the EIP's reference logic requires.",
+    "Bound traversal: cap the maximum depth or total gas spent walking to the root, and revert past the bound rather than propagating an unbounded walk.",
+    "After every attach/detach, corroborate the child record against the child contract's `ownerOf` (it must equal the composable contract address) so bookkeeping can never claim a child the chain does not corroborate.",
+    "Store per-token accounting as `(childContract, childTokenId)` pairs and never as an address-only index."
+  ],
+  "audit_checklist": [
+    "Does `transferFrom`/`safeTransferFrom` revert for tokens owned by another token?",
+    "Does every traversal function return the 0xcd740db5 magic prefix in the first four bytes?",
+    "Is `rootOwnerOf` implemented identically whether the token is top-down, bottom-up, or both?",
+    "Are traversals performed with staticcall and a checked failure path rather than a bare high-level call?",
+    "Is there a depth or gas bound on traversal, and what happens at the bound?",
+    "Are approvals keyed by (rootOwner, tokenId) so a moved subtree carries no stale authority?",
+    "For ERC-20 bottom-up composables, does `balanceOf` read userBalances and `balanceOfToken` read nftBalances, with each transfer debiting/crediting the mapping that matches address vs token ownership?"
+  ],
+  "related_patterns": ["erc721", "erc1155", "dynamic-nft", "erc6551-tba", "erc721-enumerable", "on-chain-metadata"],
+  "design_principles": [
+    "Identity stays an address: the root owner is the single authority, and every descendant inherits it.",
+    "Make the composition transferable by moving one token, so no wrapper is needed.",
+    "Be interrogable without a registry — the magic-value prefix is what lets generic callers detect the interface safely.",
+    "Authorisation must follow ownership, not sit alongside it: key approvals by root owner so authority cannot outlive it."
+  ],
+  "best_practices": [
+    "Use the bottom-up model when assets are created first and grouped later; top-down when the container exists first.",
+    "Enforce ERC-165 for every interface you claim, and check it in client code before treating a token as composable.",
+    "Standardise the `_data` encoding for `onERC721Received` (parent tokenId in the first 32 bytes) across your whole collection ecosystem.",
+    "Ship an indexer plus a composite viewer early — marketplaces will not render subtree contents without it.",
+    "Pin the depth/gas bound as a protocol parameter and surface it in the UI rather than letting transfers fail unexpectedly."
+  ],
+  "ecosystem": [
+    "ERC-998: Composable Non-Fungible Token (Ethereum Improvement Proposals no. 998, Draft, 2018)",
+    "ERC-721 base ownership mapping and `onERC721Received` receiver hook",
+    "ERC-223-style `_data` / `tokenFallback` used for ERC-20 children",
+    "ERC-165 interface ids 0xcde244d9, 0x7294ffed, 0xa1b23002, 0xffafa991 (plus enumerable variants)",
+    "The optional Enumerable interfaces for listing child contracts and tokenIds per parent"
+  ],
+  "references": [
+    "Matt Lockyer, Nick Mudge, Jordan Schalm, sebastian echeverry, Zainan Victor Zhou, ERC-998: Composable Non-Fungible Token, 2018 — https://eips.ethereum.org/EIPS/eip-998",
+    "William Entriken, Dieter Shirley, Jacob Evans, Nastassia Sachs, ERC-721: Non-Fungible Token Standard, 2018 — https://eips.ethereum.org/EIPS/eip-721",
+    "ERC-998 mirror, ERCs repository — https://ercs.ethereum.org/ERCS/erc-998",
+    "Matt Lockyer, composables-998 reference implementation (linked from the EIP) — https://github.com/mattlockyer/composables-998"
+  ],
+  "version": "1.0.0"
+}

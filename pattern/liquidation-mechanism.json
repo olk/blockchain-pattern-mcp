@@ -1,0 +1,144 @@
+{
+  "name": "liquidation-mechanism",
+  "aliases": ["liquidation-engine", "forced-close", "default-resolution", "solvency-enforcement", "keeper-liquidation", "bad-debt-resolution"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "Solvency thresholds are the easy half of over-collateralised design: computing a health factor below which a position may no longer carry risk is arithmetic. The hard half is what happens next, and it is a pattern in its own right because it recurs across three unrelated primitive families that all happen to need the same thing — a way to move risk off a defaulting account and onto a backstop, fast enough that the loss is bounded. In a lending market the resolution is *repay debt, seize discounted collateral*; Aave bounds it with a 50% close factor, a 100% close factor at or below a 0.95 health factor or when either side of the position is under $2,000 in base currency, a `MIN_LEFTOVER_BASE` rule that makes dust-creating partial liquidations revert, a protocol skim taken before the liquidator, and (v3.3) a burn-and-book-deficit path when an account ends the liquidation with zero collateral and non-zero debt. In a perpetual-futures venue there is no collateral to seize — the resolution is a *forced close against the order book at a Fillable Price*, the penalty goes to an insurance fund, and when that fund is bankrupt the loss is socialised across the book. In Euler-style vaults it is a *reverse Dutch auction*: the discount grows as health falls and is capped at the vault's configured maximum, so a marginally-unhealthy position is cheap to liquidate and a deeply underwater one is expensive. The invariant every variant shares is the same: the penalty must exceed the liquidator's cost of doing the work, and the mechanism must still make progress when the account is too small, too illiquid, or too broken for the happy path.",
+  "mechanism": "Four families, one skeleton: threshold → eligibility → resolution → backstop. (1) **Collateralised seize.** Liquidator calls `liquidateBorrow(borrower, cTokenCollateral, repayAmount)` on the debt market; the borrowed cToken computes `seizeTokens` via the comptroller's `liquidateCalculateSeizeTokens` and calls `seize(liquidator, borrower, seizeTokens)` on the collateral market. The `seizerToken` is `msg.sender` on the collateral contract, never a parameter — that is what stops a malicious collateral token from naming a different seizer — and when debt and collateral are the same market the call routes to `seizeInternal` directly to avoid re-entrancy. Repayment is capped by a close factor; the bonus is split between liquidator and protocol. The non-obvious failure is documented in the DeFi contagion literature: liquidation only improves the health factor when collateral value exceeds borrowed value times (1 + liquidation discount); when the deficit is deeper than that, each liquidation *worsens* the ratio and the position is driven to total loss. (2) **Book close.** A protocol-generated liquidation order matches against resting liquidity using a calculated Fillable Price as the limit price, so the close consumes real depth rather than a posted bonus; dYdX's isolated liquidation price follows `p' = (e − s·p) / (|s|·MMF − s)` from equity, size and entry price. (3) **Reverse Dutch auction.** The discount is a function of the health score, smallest near the threshold and largest at the floor, capped at a configured maximum — so the liquidator is paid least exactly when the position is easiest to close, which is the correct incentive shape and the opposite of a flat bonus. (4) **Proportional partial close.** Paradex reduces every position by the same *Liquidation Share*, a multiple of 20% precomputed to bring margin ratio below 90%, paying `Liquidation Share × Liquidation Fee × MMR` to the insurance fund. Behind all of them sits the fourth layer: the backstop. Residual collateral goes to the trader's wallet, the penalty and the closed position go to an insurance fund that hedges by closing in the market, and when the fund is depleted the loss is socialised. GMX adds a fifth behaviour — keepers first attempt associated Stop-Loss orders and Limit-Increase margin deposits before liquidating, and price impact on the liquidation check is asymmetric: negative impact is included but capped by `MAX_POSITION_IMPACT_FACTOR_FOR_LIQUIDATIONS`, positive impact is zeroed out.",
+  "invariants": [
+    "The penalty must exceed the liquidator's execution cost (gas plus slippage plus price impact); below that, the mechanism is economically dead regardless of how correct it is",
+    "A position below the threshold must always be *resolvable* — the design must specify what happens when the position is smaller than the minimum profitable action",
+    "Partial liquidation must either clear the position or make real progress; a path that can leave un-resolvable dust is a defect, not an edge case",
+    "The liquidation check must use the same oracle price as the solvency check, and the same conservative side of it (GMX uses `minPrice` for longs, `maxPrice` for shorts, and `collateralToken.min` regardless of side)",
+    "Price impact must be bounded in the eligibility calculation, or a thin-book position can price itself liquidatable by its own liquidation",
+    "The backstop must be funded and its accounting explicit; an unfunded insurance fund converts a bounded loss into an immediate socialised one",
+    "Residual value returned to the liquidated account must be computed after fees and losses, and must never exceed the account's actual equity"
+  ],
+  "participants": [
+    {"role": "Liquidator / keeper", "responsibility": "Permissionless trigger of the resolution; paid the penalty; must be profitable, so this is a real economic actor with real capital at risk."},
+    {"role": "Defaulting account", "responsibility": "Holds the position until the threshold is crossed; loses the penalty and, past the backstop, the residual."},
+    {"role": "Risk admin / governance", "responsibility": "Sets the threshold, close factor, penalty cap, dust floor and backstop parameters."},
+    {"role": "Oracle", "responsibility": "Supplies the price the threshold is evaluated against; the dominant failure surface."},
+    {"role": "Backstop (insurance fund, reserve, or socialisation)", "responsibility": "Absorbs the residual the liquidator declined; is itself finite and must be monitored as such."},
+    {"role": "Protocol fee skimmer", "responsibility": "Takes a cut before the liquidator in lending markets — a claim on the very event that indicates system stress."}
+  ],
+  "use_cases": [
+    "Lending markets where a health factor crosses 1 and a third party repays debt to seize discounted collateral (Aave, Compound v2)",
+    "CDP vaults with a keeper contract that barks when the collateralisation ratio breaks (Maker's Dog.bark; Cat.bite is the legacy LIQ1.2 entry point)",
+    "Perpetual futures where there is no collateral to seize and the position must be closed into the order book with a capped penalty (dYdX, Paradex)",
+    "Vaults using a health-score-driven reverse Dutch auction so the discount is proportional to how far past the threshold the position is (Euler v2)",
+    "Cross-margin books needing proportional partial liquidation across many positions at once (Paradex Liquidation Share)",
+    "Protocols with auto-deleveraging as the final layer after the insurance fund is exhausted"
+  ],
+  "avoid_when": [
+    "Positions are large relative to available book depth, so a forced close cannot execute — the constraint is market depth, not the ratio",
+    "The collateral is illiquid or the liquidation bonus cannot cover gas, which leaves small positions permanently unliquidatable",
+    "You need a deterministic, bounded loss for users; socialised loss is the design's explicit escape hatch and it transfers loss to healthy accounts",
+    "Oracle reliability is weak: the whole mechanism is a function of a price you cannot trust",
+    "Positions can go underwater between oracle updates and there is no perps-style capped-impact rule to absorb the gap"
+  ],
+  "anti_patterns": [
+    "A flat liquidation bonus, which pays most for the least desirable liquidations and starves liquidators on marginal positions",
+    "A close factor with no dust rule, so multi-reserve or multi-position dust accumulates as permanent bad debt",
+    "Allowing an account to end a liquidation with zero collateral and non-zero debt while continuing to accrue interest on the liability",
+    "Skimming a protocol fee before the liquidator without accounting for it in the incentive, so liquidators are unprofitable exactly when they are most needed",
+    "Checking liquidation eligibility at an uncapped mid price when the close itself moves that price, producing self-fulfilling liquidations on thin books",
+    "Running the resolution without a funded backstop and calling the loss an 'edge case'",
+    "Liquidating before attempting the account's own protective orders, destroying a position that a stop-loss would have closed more cheaply",
+    "Using a single absolute threshold where a proportional one (health score, margin ratio) was available, so near-miss positions pay the same as hopeless ones"
+  ],
+  "known_attacks": [
+    "Oracle manipulation liquidation: flash-borrow, move the collateral price on an AMM, liquidate an honest borrower's healthy position at a fake price — or unliquidate an attacker's own under-collateralised position",
+    "Liquidation cascade / bank run: a sharp price fall triggers mass liquidations whose collateral sales push the price lower, triggering the next round; contagion modelling of Compound shows this propagating across pools as other markets' assets are sold",
+    "Bad-debt insolvency via deep undercollateralisation: where the deficit exceeds (1 + discount), liquidation worsens the ratio and the position is driven to total loss rather than recovered",
+    "Dust-position DoS: positions too small to liquidate profitably accumulate as unliquidatable bad debt",
+    "Backstop exhaustion / socialised loss: unprofitable liquidations drain the insurance fund, converting a contained loss into a market-wide one",
+    "Self-liquidation griefing and price manipulation: an attacker liquidates their own position to move the price against the market, or triggers a cascade deliberately",
+    "Liquidator sandwiching: with the resolution visible on-chain, a searcher can trade against the forced close, especially where the close consumes book depth"
+  ],
+  "mitigations": [
+    "Use deviation-bounded, multi-source oracles and never AMM spot prices for eligibility",
+    "Set the penalty from measured execution cost (gas plus impact) plus a margin, not from a round number",
+    "Cap negative price impact in the eligibility check and zero positive impact, so a position cannot be made liquidatable by its own resolution",
+    "Enforce a dust rule (clear the position or make progress) and a small-position full-liquidation threshold",
+    "Burn and book residual debt when an account ends with zero collateral and non-zero debt, halting interest on an unrecoverable liability",
+    "Fund the backstop from protocol revenue and expose its balance; socialised loss should be a last resort, not the first mechanism",
+    "Attempt associated protective orders before liquidating, largest stop-loss first",
+    "Use a health-proportional discount (reverse Dutch auction) where the position's depth below the threshold is knowable"
+  ],
+  "audit_checklist": [
+    "Is the same oracle price used for eligibility, for the bonus, and for the solvency check, and on the same conservative side?",
+    "Is price impact included in the eligibility calculation and is it capped?",
+    "Can a position too small to liquidate profitably exist, and what happens to it?",
+    "Does a liquidation always either clear the position or make progress, enforced by a require rather than by convention?",
+    "Can an account end with zero collateral and non-zero debt, and if so is the debt burned rather than left accruing?",
+    "Is the protocol's fee skim taken before the liquidator, and is the liquidator still net-profitable after it?",
+    "Is the backstop's funding and accounting explicit, and is its depletion observable?",
+    "Do keepers attempt protective orders before liquidating, and is that ordering enforced on-chain?"
+  ],
+  "related_patterns": ["over-collateralized-lending", "cdp-maker", "perpetual-futures", "flash-loan", "auto-compounding", "on-chain-aggregation"],
+  "design_principles": [
+    "Solvency is enforced continuously, so the resolution path is part of the solvency mechanism, not an exception handler",
+    "The penalty prices the liquidator's work: it must clear execution cost plus risk, or no third party will perform it",
+    "Penalise proportional to depth of violation, not flat, so the cheapest liquidations are the easiest ones",
+    "Every resolution path terminates in a backstop, and the backstop's capacity is a stated parameter of the protocol's risk",
+    "Design the dust and small-position case first — it is where every variant of this pattern has historically leaked",
+    "Make resolution permissionless; a keeper set is a liveness dependency and a censorship surface"
+  ],
+  "best_practices": [
+    "Set the liquidation bonus from measured execution cost plus margin, and re-tune it as gas and depth change",
+    "Cap negative price impact in the eligibility check and zero positive impact",
+    "Add a position-level close factor and a hard dust rule so a liquidation always makes progress",
+    "Burn residual debt when collateral hits zero with debt outstanding; never leave it accruing",
+    "Fund and monitor the backstop as a first-class protocol metric",
+    "Use health-proportional (reverse Dutch auction) discounts where possible",
+    "Attempt protective orders before forced closes, largest first",
+    "Model the cascade: test liquidation behaviour against a real order book depth assumption, not an infinite one"
+  ],
+  "ecosystem": [
+    "Aave v3 — close factor, liquidation bonus, protocol skim, v3.3 bad-debt burn",
+    "Compound v2 — liquidateBorrow / seize / seizeInternal with msg.sender as seizer",
+    "MakerDAO — Dog.bark keeper and Clipper Dutch auctions",
+    "dYdX v4 — liquidation orders at a Fillable Price, insurance fund, 1.5% max penalty",
+    "Paradex — Liquidation Share, 70% Liquidation Fee, insurance fund, socialised losses",
+    "GMX — minimum collateral threshold, capped negative price impact, ADL",
+    "Euler v2 — reverse Dutch auction liquidation discount"
+  ],
+  "benefits": [
+    "Risk management is economically self-sustaining: liquidators are paid, so the protocol needs no funded keeper set",
+    "Permissionless resolution means no privileged actor can decide who is liquidated or when",
+    "Position-level close factors and dust rules keep small positions from accumulating as permanent bad debt",
+    "Health-proportional discounts make the cheapest liquidations the least subsidised, which is the correct incentive shape",
+    "A funded, observable backstop bounds the loss a single default can cause"
+  ],
+  "tradeoffs": [
+    "Liquidation cascades are reflexive: each forced close sells collateral into the market, deepening the move that triggered it",
+    "Dust and thin-collateral positions remain the dominant leak; gas frequently exceeds the bonus on small positions",
+    "The whole mechanism is a function of the oracle, so a manipulated or stale price either liquidates good positions or rescues bad ones",
+    "A flat close factor forces many rounds and many transactions on a marginally unsafe position",
+    "Cascades are unavoidable in any of these designs; the bonus prices them but cannot prevent them",
+    "Backstop depletion converts a contained loss into a socialised one, transferring risk to healthy accounts",
+    "Protective-order handling (GMX's stop-loss-before-liquidation) adds complexity and is best-effort, not guaranteed"
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 6,
+    "scalability": 8,
+    "decentralization": 8,
+    "composability": 8,
+    "liquidity": 8,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "references": [
+    "compound-finance/compound-protocol, contracts/CToken.sol — liquidateBorrowFresh, seize, seizeInternal ('absolutely critical to use msg.sender as the seizerToken and not a parameter'), https://github.com/compound-finance/compound-protocol/blob/master/contracts/CToken.sol",
+    "Aave documentation, over-collateralised lending — DEFAULT_LIQUIDATION_CLOSE_FACTOR, CLOSE_FACTOR_HF_THRESHOLD, MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD, MIN_LEFTOVER_BASE and the v3.3 bad-debt burn, https://aave.com/docs/aave-v3/smart-contracts/pool",
+    "Tovanich et al., Contagion in Decentralized Lending Protocols: A Case Study of Compound, DeFi '23 — close factor γ, liquidation discount λ, the threshold condition showing liquidation worsens the health ratio when the deficit exceeds (1+λ), https://repository.essex.ac.uk/36432/1/Contagion_ACM_DeFi_2023.pdf",
+    "Euler Docs, Liquidations — 'Euler uses a reverse Dutch auction style liquidation discount'; discount increases as health falls, capped at the vault's configured maximum, https://docs.euler.finance/learn/liquidations",
+    "dYdX Documentation, Liquidations — protocol-generated liquidation orders at a Fillable Price matched against the order book, P&L taken by the insurance fund, Maximum Liquidation Penalty of 1.5%, isolated liquidation price p' = (e − s·p) / (|s|·MMF − s), https://docs.dydx.xyz/concepts/trading/liquidations",
+    "Paradex Docs, Liquidations — periodic Health Check, Liquidation Share as a multiple of 20% sized to bring margin ratio below 90%, Liquidation Penalty = Liquidation Share × Liquidation Fee × MMR with a 70% fee, transfer to the Insurance Fund, and Socialized Losses as the last backstop, https://docs.paradex.trade/risk/liquidations.md",
+    "GMX Docs, Liquidations and ADL — minimum collateral threshold of 0.25%–1% of position size, capped negative price impact via MAX_POSITION_IMPACT_FACTOR_FOR_LIQUIDATIONS with positive impact zeroed out, keepers attempting Stop-Loss and Limit-Increase orders before liquidating, https://docs.gmx.io/docs/trading/liquidations/",
+    "Compound Markets dashboard — per-asset Collateral Factor / Liquidation Factor separation, the observable form of the risk parameters this pattern sets, https://app.compound.finance/"
+  ],
+  "version": "1.0.0"
+}

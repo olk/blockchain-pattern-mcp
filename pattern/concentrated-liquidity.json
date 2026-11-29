@@ -1,0 +1,113 @@
+{
+  "name": "concentrated-liquidity",
+  "aliases": ["range-liquidity", "liquidity-position", "tick-based-amm"],
+  "category": "defi-trading",
+  "layer": "defi-trading",
+  "context": "Uniswap v2 spreads each LP's capital uniformly across the entire price range (0, ∞), which means most of the deposited assets sit in regions the price never visits. Uniswap v3 lets an LP bound their capital to a finite tick range, so the same capital can be deployed where the trading actually happens. The pool stops storing reserves entirely and instead tracks a single scalar `L` plus the current `sqrtPriceX96`, from which *virtual* reserves `x = L/√P`, `y = L·√P` are derived. Between two adjacent ticks the pool behaves exactly like a constant-product pool with those virtual reserves — v3 is a stack of v2 curves, one per tick interval, stitched together. Everything else in the design follows from that: positions must be actively managed, fees accrue only while in range, and a whole class of new failure modes (out-of-range positions, tick arithmetic precision, fee accounting across crossings) appears that v2 never had.",
+  "mechanism": "The state is three scalars: `sqrtPriceX96` (Q64.96 sqrt price), `tick` (the floor of log_{√1.0001}(√P/2^96), i.e. log_{1.0001} of the price itself), and `liquidity` (active L). Ticks are boundaries every 0.01% of price; pools are instantiated with an immutable `tickSpacing` (10 for the 5bps tier, 200 for the 1% tier) so only every Nth tick can be initialised — tighter spacing means more precise ranges but every initialised tick crossed costs the swapper gas. Storing √P rather than P avoids square roots in the swap step: within one tick the contract uses `Δ√P = Δy/L` (or `Δ(1/√P) = Δx/L`), steps to the next tick boundary when the input would push past it, and credits `feeGrowthGlobal` from the fee taken on the way in. Crossing a tick adds that tick's `liquidityNet` to L, which can make L step down; the pool is therefore a piecewise-constant-L function of price, not a smooth curve. Fee accounting uses `feeGrowthGlobal0/1X128` (Q128.128 cumulative per unit of L) minus each tick's `feeGrowthOutside` — a relative value that flips on crossing, so a position's inside-growth is `feeGrowthGlobal − feeGrowthBelow(lower) − feeGrowthAbove(upper)`, where below/above select `feeGrowthOutside` or its complement depending on the current tick. TickMath computes `√(1.0001^tick) · 2^96` by testing 20 bits of absTick against hardcoded 128-bit constants (one ternary selection plus 19 conditional multiplications), with the tick bounds ±887272 (prices 2^-128 to 2^128) enforced by `require(absTick <= MAX_TICK)`.",
+  "invariants": [
+    "The swap must consume exactly the input or exhaust exactly the output — never both overshoot, or the caller loses value; the loop must terminate when either the input is exhausted or the price limit is hit.",
+    "Liquidity must never be negative: `liquidityGross` accumulates absolute position sizes and `liquidityNet` the signed deltas, and `liquidityGrossAfter <= maxLiquidityPerTick` must hold on every mint.",
+    "`tick` must equal the floor of `log_{1.0001}(P)` — equivalently `log_{√1.0001}(√P/2^96)` — at all times; it is a cached optimisation and a cached wrong value corrupts fee lookups.",
+    "Only ticks divisible by `tickSpacing` may be initialised.",
+    "Fee growth must be accounted before the balance that generated it changes, or the fee attribution shifts between positions.",
+    "A position's collected fees must be non-negative and never exceed `L × (feeGrowthInside now − feeGrowthInsideLast)`."
+  ],
+  "participants": [
+    {"role": "Liquidity provider", "responsibility": "Deposits into a bounded tick range and must actively rebalance as price moves; capital outside the range earns nothing."},
+    {"role": "Swapper", "responsibility": "Supplies input and takes output, optionally bounding the price movement with `sqrtPriceLimitX96`."},
+    {"role": "Pool contract", "responsibility": "Tracks `L`, `√P`, tick state, and per-tick liquidity/fee-growth bookkeeping."},
+    {"role": "Position manager", "responsibility": "The periphery (NonfungiblePositionManager / v4 PositionManager) that holds the LP's tokens and tokenIds and exposes collect/burn/increase-decrease liquidity."},
+    {"role": "Fee recipient / protocol", "responsibility": "UNI governance takes a protocol fee share of `feeGrowthGlobal`; pool creators can take a dynamic fee via v4 hooks."}
+  ],
+  "use_cases": [
+    "Volatile pairs where an LP can bound a tight range around the current price and capture most of the volume.",
+    "Hedged LP positions — a concentrated range around spot is economically a covered call / put on the asset.",
+    "Market-making on stablecoin pairs where the range can be set narrow around 1.0 for minimal slippage.",
+    "Passive range management strategies rebalanced by third-party keepers or v4 hooks."
+  ],
+  "benefits": [
+    "Capital efficiency: the same capital supports far more notional, because depth is concentrated where it is used.",
+    "LP fee yield rises substantially for a correctly ranged position, since the same capital is in the path more often.",
+    "Swapper price impact falls for the same TVL, which improves execution and reduces slippage in active markets.",
+    "The v3 model still exposes an on-chain oracle (geometric-mean TWAP plus a liquidity accumulator via `observe`) without requiring callers to checkpoint accumulators externally, unlike v2.",
+    "Multiple fee tiers per pair (each tier its own pool with its own tickSpacing) let one pair host several liquidity regimes."
+  ],
+  "tradeoffs": [
+    "Active management is required: a position that drifts out of range earns zero fees indefinitely and the LP must monitor and rebalance, adding operational and gas cost.",
+    "Fee/rate mismatch (JIT liquidity) — an attacker can mint concentrated liquidity immediately before a large swap and burn immediately after, capturing most of the fee for one swap. v3 has no on-chain same-block mint/burn guard; JIT is only identifiable off-chain by the mint/swap/burn block pattern, so the structural exposure remains.",
+    "The math is dramatically more complex than v2: sqrt-price representation, Q64.96 fixed point, TickMath's 20-bit constant chain, and per-tick relative fee growth are all custom and error-prone.",
+    "Every initialised tick crossed costs the swapper gas, which is a real, quantifiable execution cost that constrains the usable tick density.",
+    "v3 flash swaps are supported via a dedicated `flash` function plus the `uniswapV3FlashCallback`, not via the swap path itself, so same-transaction arbitrage against v3 pools must implement the flash-callback interface (or use external flash loans).",
+    "Concentrated positions amplify impermaneness relative to the deposit: being out of range is not a mild loss but a total loss of fee income combined with full exposure to the price move.",
+    "Position NFTs introduce a second, separate contract (position manager) that integrators must trust alongside the pool."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 9,
+    "scalability": 8,
+    "decentralization": 8,
+    "composability": 7,
+    "liquidity": 9,
+    "simplicity": 3,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Just-in-time liquidity: mint a concentrated position at the current tick immediately before a swap, collect the fee, burn after — the fee belongs to whoever was in range for the single swap that mattered.",
+    "Tick gas griefing via dust positions: an attacker can initialise many ticks with dust liquidity so that swaps crossing them pay extra gas per tick; dense dust ranges raise execution cost for every swapper through the range.",
+    "Fee accounting exploit through feeGrowthOutside: because feeGrowthOutside is a relative value flipped on crossing, any error in cross-time leaves a position entitled to fees it did not earn (or vice versa).",
+    "Price limit bypass / sandwiching: a swapper who does not set `sqrtPriceLimitX96` can be sandwiched — the attacker's front-run moves price, the victim's swap eats slippage, the back-run closes.",
+    "TickMath overflow / boundary: passing a tick outside ±887272 reverts; and a pool with very coarse `tickSpacing` computes a large `maxLiquidityPerTick`, concentrating the DoS surface on fewer, deeper ticks.",
+    "Rounding in sqrtPrice accumulation: the fee is applied on the way in (`amountIn × (1e6 − fee)/1e6`) but the sqrtPrice step uses the post-fee amount; an implementation that fees after the step misprices every swap."
+  ],
+  "mitigations": [
+    "Enforce `liquidityGrossAfter <= maxLiquidityPerTick` in Tick.update so no single tick can host unbounded liquidity.",
+    "Compute `tick` from `sqrtPriceX96` and never trust a caller-supplied tick; cache it only as a derived value.",
+    "Require `sqrtPriceLimitX96` on swaps in periphery so a victim cannot be sandwiched into unbounded slippage.",
+    "Accumulate `feeGrowthGlobal` before mutating the balance that generated it, and update the position's `feeGrowthInsideLast` snapshot on every liquidity change.",
+    "Use the canonical TickMath and SqrtPriceMath libraries (formally verified where possible) rather than reimplementing the 1.0001^i constant chain.",
+    "For integrators, treat the position manager as part of the trust surface — a compromised periphery can misattribute ownership or fees off-chain, though the pool itself still enforces tick validity and balance checks on every mint/burn/collect.",
+    "Monitor for JIT patterns: sustained one-block mint/swap/burn cycles at the tick boundary are a known extractable pattern, mitigated off-chain by flow limits and pool-design choices."
+  ],
+  "audit_checklist": [
+    "Is the swap loop guaranteed to exit exactly on input exhaustion or price-limit hit, with no rounding loss that exceeds a wei?",
+    "Is `tick` recomputed from `sqrtPriceX96` on every price change, and is the integer-log truncation verified against TickMath.getTickAtSqrtRatio (floor of log_{1.0001} of price)?",
+    "Does `liquidityGross` per tick stay under `maxLiquidityPerTick` for the pool's tickSpacing?",
+    "Is feeGrowthOutside flipped correctly on every cross, both directions, and on initialisation below/above the current tick?",
+    "Is the swap fee deducted before the sqrtPrice step, and is the fee rate from an immutable whitelisted set (not caller-controlled)?",
+    "Can a position be created with tickLower == tickUpper or with reversed bounds, and does the contract reject it?",
+    "Do collected fees round in the pool's favour on every mint/burn/collect path?",
+    "If v4 hooks or custom accounting are present, can a hook's returned deltas make a position's balance negative or strand owed tokens at lock end?"
+  ],
+  "related_patterns": ["constant-product-amm", "stable-swap-curve", "erc4626-vault", "bonding-curve-pattern", "cow-protocol-pattern"],
+  "design_principles": [
+    "Represent the pool as a piecewise function of price with constant L per interval rather than as global reserves.",
+    "Choose a √-price fixed-point so the swap step needs no square root, only division.",
+    "Bound where capital can be deployed rather than forcing it to span the whole curve.",
+    "Store fee growth globally and derive per-range attribution via per-tick relative counters, so the number of positions is not bounded by the number of ranges.",
+    "Trade storage for gas: a coarser tickSpacing is cheaper per swap but limits range precision."
+  ],
+  "best_practices": [
+    "Use the canonical, audited TickMath/SqrtPriceMath/LiquidityMath/Tick libraries; do not reimplement the fixed-point math.",
+    "Treat the periphery (position manager) as part of the protocol's trust boundary and audit it alongside the pool.",
+    "For integrators, expose a `collect` that reads `feeGrowthInside` from the pool rather than trusting a periphery-supplied figure.",
+    "Provide explicit tooling (subgraphs, SDK `Position` helpers) so LPs can be warned before drifting out of range.",
+    "In v4, prefer singleton + flash accounting + hooks over reimplementing a new AMM: v3's curve can be fully implemented inside a hook via custom accounting."
+  ],
+  "ecosystem": [
+    "Uniswap v3 core (UniswapV3Pool, TickMath, Tick, SqrtPriceMath, LiquidityMath) as the reference implementation",
+    "Uniswap v4 singleton with flash accounting (EIP-1153 transient storage) and hooks for custom curves/fees",
+    "NonfungiblePositionManager / v4 PositionManager as the tokenised position layer",
+    "Algebra (QuickSwap) and other concentrated-liquidity forks"
+  ],
+  "references": [
+    "Hayden Adams, Noah Zinsmeister, Moody Salem, River Keefer, Dan Robinson, Uniswap v3 Core, 2021 — https://app.uniswap.org/whitepaper-v3.pdf",
+    "Uniswap v3 Core, TickMath library (constants, getSqrtRatioAtTick, MAX_TICK), 2021 — https://github.com/Uniswap/v3-core/blob/main/contracts/libraries/TickMath.sol",
+    "Uniswap v3 Core, Tick library (liquidityNet/Gross, feeGrowthOutside, getFeeGrowthInside, update, cross), 2021 — https://github.com/Uniswap/v3-core/blob/main/contracts/libraries/Tick.sol",
+    "Uniswap, A Primer on Uniswap v3 Math, 2023 — https://blog.uniswap.org/uniswap-v3-math-primer",
+    "Kirill Naumov, Austin Adams, Rachel Eichenberger, Sara Reynolds, A Primer on Uniswap v3 Math Part 2, 2023 — https://blog.uniswap.org/uniswap-v3-math-primer-2",
+    "Uniswap, Understanding Liquidity Positions (ticks, tickSpacing, fee tiers), 2025 — https://developers.uniswap.org/docs/sdks/v3/guides/managing-liquidity/getting-started.md",
+    "Austin Adams, Xin Wan, Just-In-Time Liquidity on the Uniswap Protocol, 2022 — https://blog.uniswap.org/jit-liquidity"
+  ],
+  "version": "1.0.0"
+}

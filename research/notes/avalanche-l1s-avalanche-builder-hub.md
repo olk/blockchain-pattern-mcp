@@ -1,0 +1,142 @@
+---
+title: Avalanche L1s | Avalanche Builder Hub
+id: avalanche-l1s-avalanche-builder-hub
+tags:
+- sidechain
+created: '2026-10-24T11:18:15.318395Z'
+source: https://docs.avax.network/docs/avalanche-l1s
+source_domain: docs.avax.network
+fetched_at: '2026-10-24T11:18:15.317029Z'
+fetch_provider: builtin
+status: draft
+type: note
+tier: ground_truth
+content_type: docs
+deprecated: false
+---
+
+Avalanche L1s | Avalanche Builder Hub
+Network
+Nodes
+APIs
+Tools
+ACPs
+Avalanche L1s
+Explore the multi-chain architecture of Avalanche ecosystem.
+An Avalanche L1 is a sovereign network which defines its own rules regarding its membership and token economics. It is composed of a dynamic set of validators working together to achieve consensus on the state of one or more blockchains. Since Etna (ACP-77), L1 validators do not have to validate the Primary Network. They only sync the P-Chain. Each blockchain is validated by exactly one Avalanche L1, while an Avalanche L1 can validate many blockchains.
+Avalanche's
+Primary Network
+is a special Avalanche L1 running three blockchains:
+The Platform Chain
+(P-Chain)
+The Contract Chain
+(C-Chain)
+The Exchange Chain
+(X-Chain)
+Note
+Every validator of an Avalanche L1
+must
+sync the P-Chain of the Primary Network for interoperability.
+Node operators that validate an Avalanche L1 with multiple chains do not need to run multiple machines for validation. For example, the Primary Network is an Avalanche L1 with three coexisting chains, all of which can be validated by a single node, or a single machine.
+Advantages
+Independent Networks
+Avalanche L1s use virtual machines to specify their own execution logic, determine their own fee regime, maintain their own state, facilitate their own networking, and provide their own security.
+Each Avalanche L1's performance is isolated from other Avalanche L1s in the ecosystem, so increased usage on one Avalanche L1 won't affect another.
+Avalanche L1s can have their own token economics with their own native tokens, fee markets, and incentives determined by the Avalanche L1 deployer.
+One Avalanche L1 can host multiple blockchains with customized
+virtual machines
+.
+Native Interoperability
+Avalanche Warp Messaging enables native cross-Avalanche L1 communication and allows Virtual Machine (VM) developers to implement arbitrary communication protocols between any two Avalanche L1s.
+Accommodate App-Specific Requirements
+Different blockchain-based applications may require validators to have certain properties such as large amounts of RAM or CPU power.
+an Avalanche L1 could require that validators meet certain
+hardware requirements
+so that the application doesn't suffer from low performance due to slow validators.
+Launch Networks Designed With Compliance
+Avalanche's L1 architecture makes regulatory compliance manageable. As mentioned above, an Avalanche L1 may require validators to meet a set of requirements.
+Some examples of requirements the creators of an Avalanche L1 may choose include:
+Validators must be located in a given country.
+Validators must pass KYC/AML checks.
+Validators must hold a certain license.
+Control Privacy of On-Chain Data
+Avalanche L1s are ideal for organizations interested in keeping their information private.
+Institutions conscious of their stakeholders' privacy can create a private Avalanche L1 where the contents of the blockchains would be visible only to a set of pre-approved validators.
+To do this, every validator of the L1 sets the
+`validatorOnly`
+parameter
+in its L1 config file. It is a node setting, not a parameter of the L1 creation transactions.
+Validator Sovereignty
+In a heterogeneous network of blockchains, some validators will not want to validate certain blockchains because they simply have no interest in those blockchains.
+The Avalanche L1 model enables validators to concern themselves only with blockchain networks they choose to participate in. This greatly reduces the computational burden on validators.
+Why Build Your Own Avalanche L1
+There are many advantages to running your own Avalanche L1. If you find one or more of these a good match for your project then an Avalanche L1 might be a good solution for you.
+We Want Our Own Gas Token
+C-Chain is an Ethereum Virtual Machine (EVM) chain; it requires the gas fees to be paid in its native token. That is, the application may create its own utility tokens (ERC-20) on the C-Chain, but the gas must be paid in AVAX. In the meantime,
+Subnet-EVM
+effectively creates an application-specific EVM-chain with full control over native(gas) coins. The operator can pre-allocate the native tokens in the chain genesis, and mint more using the
+Subnet-EVM
+precompile contract. And these fees can be either burned (as AVAX burns in C-Chain) or configured to be sent to an address which can be a smart contract.
+Note that the Avalanche L1 gas token is specific to the application in the chain, thus unknown to the external parties. To move assets to other chains, use Avalanche Interchain Messaging (ICM) and Interchain Token Transfer (ICTT). They run on Avalanche Warp Messaging, which is available since the Durango upgrade (March 2024).
+We Want Higher Throughput
+The primary goal of the gas limit on C-Chain is to restrict the block size and therefore prevent network saturation. If a block can be arbitrarily large, it takes longer to propagate, potentially degrading the network performance. The C-Chain gas limit acts as a deterrent against any system abuse but can be quite limiting for high throughput applications. Unlike C-Chain, Avalanche L1 can be single-tenant, dedicated to the specific application, and thus host its own set of validators with higher bandwidth requirements, which allows for a higher gas limit thus higher transaction throughput. Plus,
+Subnet-EVM
+supports fee configuration upgrades that can be adaptive to the surge in application traffic.
+Avalanche L1 workloads are isolated from the Primary Network; which means, the noisy neighbor effect of one workload (for example NFT mint on C-Chain) cannot destabilize the Avalanche L1 or surge its gas price. This failure isolation model in the Avalanche L1 can provide higher application reliability.
+We Want Strict Access Control
+The C-Chain is open and permissionless where anyone can deploy and interact with contracts. However, for regulatory reasons, some applications may need a consistent access control mechanism for all on-chain transactions. With
+Subnet-EVM
+, an application can require that "only authorized users may deploy contracts or make transactions." Allow-lists are only updated by the administrators, and the allow list itself is implemented within the precompile contract, thus more transparent and auditable for compliance matters.
+We Need EVM Customization
+If your project is deployed on the C-Chain then your execution environment is dictated by the setup of the C-Chain. Changing any of the execution parameters means that the configuration of the C-Chain would need to change, and that is expensive, complex and difficult to change. So if your project needs some other capabilities, different execution parameters or precompiles that C-Chain does not provide, then Avalanche L1s are a solution you need. You can configure the EVM in an Avalanche L1 to run however you want, adding precompiles, and setting runtime parameters to whatever your project needs.
+We Need Custom Validator Management
+With the Etna upgrade, L1s can implement their own validator management logic through a
+ValidatorManager
+smart contract. This gives you complete control over your validator set, allowing you to define custom staking rules, implement permissionless proof-of-stake with your own token, or create permissioned proof-of-authority networks. The validator management can be handled directly through smart contracts, giving you programmatic control over validator selection and rewards distribution.
+We Want to Build a Sovereign Network
+L1s on Avalanche are truly sovereign networks that operate independently without relying on other systems. You have complete control over your network's consensus mechanisms, transaction processing, and security protocols. This independence allows you to scale horizontally without dependencies on other networks while maintaining full control over your network parameters and upgrades. This sovereignty is particularly important for projects that need complete autonomy over their blockchain's operation and evolution.
+When to Choose an Avalanche L1
+Here we presented some considerations in favor of running your own Avalanche L1 vs. deploying on the C-Chain.
+If an application has relatively low transaction rate and no special circumstances that would make the C-Chain a non-starter, you can begin with C-Chain deployment to leverage existing technical infrastructure, and later expand to an Avalanche L1. That way you can focus on working on the core of your project and once you have a solid product/market fit and have gained enough traction that the C-Chain is constricting you, plan a move to your own Avalanche L1.
+Of course, we're happy to talk to you about your architecture and help you choose the best path forward. Feel free to reach out to us on
+Discord
+or other
+community channels
+we run.
+Develop Your Own Avalanche L1
+Avalanche L1s on Avalanche are deployed by default with
+Subnet-EVM
+, a fork of go-ethereum. It implements the Ethereum Virtual Machine and supports Solidity smart contracts as well as most other Ethereum client functionality.
+To get started, check out our
+L1 Toolbox
+.
+Is this guide helpful?
+Yes
+No
+Copy Markdown
+Using Service Provider
+Previous Page
+Validator Manager Contracts
+This page lists all available contracts for the Validator Manager.
+On this page
+Advantages
+Independent Networks
+Native Interoperability
+Accommodate App-Specific Requirements
+Launch Networks Designed With Compliance
+Control Privacy of On-Chain Data
+Validator Sovereignty
+Why Build Your Own Avalanche L1
+We Want Our Own Gas Token
+We Want Higher Throughput
+We Want Strict Access Control
+We Need EVM Customization
+We Need Custom Validator Management
+We Want to Build a Sovereign Network
+When to Choose an Avalanche L1
+Develop Your Own Avalanche L1
+Page Actions
+Edit on GitHub
+Report Issue
+Copy Markdown
+Open in AI

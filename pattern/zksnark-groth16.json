@@ -1,0 +1,111 @@
+{
+  "name": "zksnark-groth16",
+  "aliases": ["groth16", "zk-snark", "r1cs"],
+  "category": "privacy",
+  "layer": "execution",
+  "context": "A ZK-rollup or a privacy protocol needs the prover to publish a small artefact that lets anyone verify a large computation without re-running it and without revealing the witness. Groth16 is the proof system that made that practical enough to ship on-chain: a proof is three elliptic curve points (roughly 200 bytes), and verification is a single pairing-product check over four pairs, on the order of 200,000–250,000 gas on Ethereum depending on public-input count. The price is a trusted setup — a secret that, if anyone learns it, lets them forge proofs for any statement — which is why every serious deployment runs a multi-party ceremony with hundreds of contributors.",
+  "mechanism": "The computation is first arithmetised into a rank-1 constraint system (R1CS) over a finite field, and the R1CS is compiled to a quadratic arithmetic program whose polynomials are committed with KZG. The setup has two phases. Phase 1 draws a secret `τ` and publishes `[τ^i]G` for both G1 and G2 up to the maximum constraint count — the 'powers of tau'. This phase can be universal: one transcript serves every circuit up to the supported size. Phase 2 is per-circuit: fresh `α, β, γ, δ` are drawn and combined with the specific circuit's polynomials, producing the proving and verifying keys. `τ, α, β, γ, δ` are toxic waste; anyone who learns them can produce a fake proof. Proving produces three group elements `A ∈ G1`, `B ∈ G2`, `C ∈ G1` plus the public inputs. Verification computes one `π_io` term from the public inputs and checks the single pairing equation `e(A,B) = e(g^α, g^β) · e(π_io, g^γ) · e(C, g^δ)`, which on-chain is evaluated as a four-pair product check through the EIP-197 precompile (the precompile only supports product-equals-identity checks, so the constant term cannot be hard-coded away). The prover blinds `A` and `B` with fresh randomness on every proof (folded into `C` accordingly), which is what makes the proof zero-knowledge; `γ` and `δ` separate the public-input terms from the witness terms so the verifier can reconstruct its side from the public inputs alone.",
+  "invariants": [
+    "The toxic waste (`τ, α, β, γ, δ`) MUST be destroyed by every ceremony contributor; a single honest contributor suffices only if that is guaranteed.",
+    "The verification key MUST be generated from the circuit that will actually be proven — a mismatch silently invalidates proofs.",
+    "The proving key MUST be bound to the specific circuit; Groth16 requires a fresh phase 2 for every circuit change.",
+    "The verifier contract MUST check the public inputs it commits to; accepting a proof without binding the statement proves nothing.",
+    "The curve must support the required security level with an adequate embedding degree — BN254 offers only about 100 bits under exTNFS estimates at modest cost, while BLS12-381 targets roughly 128 bits with larger elements."
+  ],
+  "participants": [
+    {"role": "Prover", "responsibility": "Holds the proving key and the witness; produces the three-element proof."},
+    {"role": "Verifier", "responsibility": "Holds the verifying key and public inputs; runs the pairing-product check on-chain or off-chain."},
+    {"role": "Setup contributors", "responsibility": "Each contributes randomness to the phase 1 and phase 2 ceremonies and destroys their own contribution."},
+    {"role": "Verifier contract", "responsibility": "Implements the pairing check against the immutable verifying key."},
+    {"role": "Circuit developer", "responsibility": "Writes the R1CS; constraint count determines the supported powers-of-tau size."}
+  ],
+  "use_cases": [
+    "Privacy-preserving transactions (Tornado Cash-style note commitments)",
+    "On-chain identity and credential proofs where the statement is public but the witness is private",
+    "Filecoin and storage-market proofs of replication",
+    "Scaling computations where proof size and on-chain verification gas dominate the design",
+    "Circuit-specific applications generating many proofs for the same circuit, where per-circuit setup cost amortises"
+  ],
+  "benefits": [
+    "Smallest proof size of any widely deployed SNARK — three group elements, roughly 200 bytes.",
+    "Fast verification: a single pairing-product check over four pairs, constant in the statement's size, around 210k gas plus ~7k per public input on Ethereum (post-EIP-1108).",
+    "Per-circuit setup means proving and verifying keys can be specialised for maximum efficiency.",
+    "Well-supported: snarkjs, circom, Semaphore, Tornado Cash, and Filecoin all use it in production.",
+    "One proof verifies through a single precompile call, and many proofs can be aggregated off-chain with SnarkPack-style schemes so they amortise over one on-chain check."
+  ],
+  "tradeoffs": [
+    "Requires a trusted setup per circuit; changing the circuit means a new ceremony, which is operationally expensive and slow.",
+    "Toxic waste leakage is catastrophic and silent — a compromised ceremony lets an attacker forge arbitrary proofs with no on-chain trace.",
+    "Verification is not post-quantum secure; a sufficiently capable quantum adversary breaks the pairing-based assumptions.",
+    "Proving is computationally intensive and needs the circuit-specific proving key; prover work scales quasilinearly with constraint count.",
+    "The verifying key is immutable on-chain in practice, so a circuit bug requires a redeploy and a migration.",
+    "Constraint count drives ceremony size — snarkjs supports circuits up to about 2^28 constraints, which bounds application scope."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 8,
+    "scalability": 7,
+    "decentralization": 6,
+    "composability": 8,
+    "liquidity": 4,
+    "simplicity": 7,
+    "privacy": 9
+  },
+  "known_attacks": [
+    "Trusted-setup compromise: leaked τ or the phase 2 values allowing an attacker to forge proofs for any statement.",
+    "Public-input substitution: an attacker reusing a valid proof against a different statement because the verifier does not bind the public inputs.",
+    "Verification key mismatch between the deployed circuit and the proving key, producing rejected proofs or verification against the wrong statement.",
+    "Quantum attack on the discrete logarithm / pairing assumptions, breaking verification entirely.",
+    "Verifier gas griefing from proofs whose public-input length is attacker-controlled, inflating the linear-combination computation (pairing count itself is fixed).",
+    "Circuit constraint under-constraining the statement, so the prover can satisfy the R1CS without satisfying the intended computation."
+  ],
+  "mitigations": [
+    "Run a multi-party ceremony (Powers of Tau for phase 1, a phase 2 ceremony per circuit) with many independent contributors and a published transcript.",
+    "Pin the verifying key on-chain and make it immutable, so the circuit-to-key relationship cannot change after deployment.",
+    "Bind every public input explicitly in the verifier and derive them from on-chain state, not from caller-supplied values alone.",
+    "Verify the circuit is fully constrained: every intended relation must be represented, with no unconstrained witness wires.",
+    "Use a domain-separated hash to commit to the statement and the public inputs.",
+    "Budget verifier gas by capping the public input length and rejecting oversized proofs.",
+    "Where post-quantum security matters, prefer STARK-based systems instead."
+  ],
+  "audit_checklist": [
+    "Was the phase 1 ceremony a universal powers-of-tau with a published transcript and a large contributor set?",
+    "Was a dedicated phase 2 ceremony run for this specific circuit, and is its transcript published?",
+    "Is the verifying key stored immutably on-chain and bound to the deployed verifier contract?",
+    "Are all public inputs bound and derived from on-chain state rather than caller-provided values?",
+    "Is the circuit fully constrained, with no unconstrained witness variables?",
+    "Are proof elements validated to be in the correct subgroups and canonical field range, blocking malleability and subgroup attacks?",
+    "Is the verifier's gas cost bounded against attacker-controlled public input length?",
+    "Is the curve/embedding degree appropriate for the required security level?"
+  ],
+  "related_patterns": ["zkstark-pattern", "zk-rollup", "eip712-typed-data", "stealth-address-pattern", "validium"],
+  "design_principles": [
+    "Minimise what must be trusted: phase 1 universal, phase 2 per-circuit, both via multi-party computation.",
+    "A proof is only as meaningful as the public inputs it binds — bind them explicitly.",
+    "Fully constrain the circuit; an under-constrained R1CS proves that a witness exists, not that it is the right one.",
+    "Choose proof size and verification gas over proving time when the verifier is on-chain and the prover is one machine."
+  ],
+  "best_practices": [
+    "Use snarkjs for the ceremony and `groth16` proving/verification; verify against known test vectors before deployment.",
+    "Store the verifying key in contract code or an immutable slot so it cannot be swapped.",
+    "Derive public inputs from on-chain storage in the verifier itself rather than trusting the caller.",
+    "Document the constraint count and the ceremony's maximum supported size alongside the deployed contract.",
+    "Use Semaphore-style circuits for group membership proofs rather than rolling your own commitment scheme.",
+    "If you need a universal setup across many circuits, use phase 1 once and phase 2 per circuit — never reuse a phase 2 key."
+  ],
+  "ecosystem": [
+    "snarkjs for ceremony management, R1CS compilation, and Groth16 prove/verify",
+    "circom and circomlib as a common circuit language and library",
+    "Tornado Cash and Semaphore as production deployments of Groth16 proofs",
+    "Filecoin proofs of replication as a large-scale production deployment on another chain",
+    "BN254 (BN128) and BLS12-381 as the dominant pairing-friendly curves, with EIP-197/EIP-1108 precompiles for BN254 on Ethereum (BLS12-381 precompiles specified by EIP-2537)"
+  ],
+  "references": [
+    "Jens Groth, On the Size of Pairing-based Non-interactive Arguments, 2016 — https://eprint.iacr.org/2016/260.pdf",
+    "Phong Le, What happens in the trusted setup phase of the Groth16 protocol, 2024 — https://dple.github.io/posts/2024/4/trusted-setup-groth16/",
+    "LambdaClass, An overview of the Groth16 proof system, 2023 — https://blog.lambdaclass.com/groth16/",
+    "Ethereum Community, Zero-knowledge proofs (ZK-SNARKs and CRS), 2025 — https://ethereum.org/zero-knowledge-proofs/",
+    "zkDL Camp, Pairing-based SNARKs: Pinocchio and Groth16 (lecture notes), 2023 — https://zkdl-camp.github.io/files/notes/10-groth16.pdf"
+  ],
+  "version": "1.0.0"
+}

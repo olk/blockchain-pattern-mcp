@@ -1,0 +1,149 @@
+{
+  "name": "oracle-pattern",
+  "aliases": ["price-oracle", "external-value-adapter", "data-feed-boundary", "offchain-to-onchain-value", "oracle-adapter"],
+  "category": "oracle",
+  "layer": "oracle",
+  "context": "The EVM cannot observe anything outside itself, so every protocol that needs a price, a reserve total, a weather reading or the outcome of an election must cross a boundary where an off-chain observation becomes an on-chain fact. That crossing is the pattern. What it is *not* is the aggregation rule — the question of how many independent reporters you median over is one well-known variant of this problem (already catalogued as on-chain-aggregation), and conflating the two is how designs end up with a committee that produces a confident median of a source nobody checked. The pattern is better described as a trust ladder with a delivery topology attached. At the bottom, read the on-chain AMM spot price: free, always fresh, and manipulable for the cost of a flash loan. One rung up, read a cumulative-price TWAP: the cost of moving it scales with both liquidity and the averaging window, and Uniswap v2's guidance quantifies the attack as roughly the arbitrage-and-fee cost of moving the price by the same amount every block for the whole window. Higher still, accept a signed report from one or more named reporters, delivered either by push (the reporter writes on-chain on a schedule, gated by deviation and heartbeat thresholds, as Chainlink's data feeds do) or by pull (the consumer fetches a signed report off-chain and verifies it on-chain, as Chainlink's data streams do). At the top, submit the value optimistically with a bond and let anyone dispute it inside a window, as UMA's optimistic oracle does for natural-language questions. The delivery choice matters as much as the trust choice: push keeps the consumer cheap and the answer stale, pull keeps the answer fresh and the consumer dependent on an available endpoint, and the contract between them — `latestRoundData` with `updatedAt`, plus sanity bounds checked by the consumer — is what the pattern actually delivers.",
+  "mechanism": "Three delivery topologies. **Push**: a reporter publishes on-chain when a threshold fires. Chainlink's `AccessControlledOffchainAggregator` requires a minimum number of responses and starts a new round on whichever of two triggers fires first — a deviation threshold (a node's off-chain value diverges from the on-chain answer beyond the configured band) or a heartbeat threshold (time since last update). Consumers read `latestRoundData()` and get `(roundId, answer, startedAt, updatedAt, answeredInRound)` plus `decimals()` and `description()`, normally through a proxy (`AggregatorV3Interface`) so aggregator upgrades do not touch integrations. **Pull**: the consumer fetches a signed report off-chain (e.g. via REST/WebSocket/SDK) and submits it for on-chain signature verification, as Chainlink Data Streams does with its verifier contract — freshness on demand at the cost of depending on an available report endpoint. **Optimistic**: the consumer posts a request with a reward bounty; a proposer answers it and posts a bond; if nobody disputes within the challenge period the answer stands and the proposer collects the reward; if disputed, tokenholder voters resolve and the bond is slashed from the wrong party. UMA's two versions split on who frames the question — v2 has third parties propose answers to consumer-posted requests with the parameters specified in the request; v3 has the consumer assert data about its own request with an optional escalation manager whitelisting proposers and disputers. Underneath all three is a fourth, source-side option with no reporters at all: Uniswap v2 records the end-of-block price into a cumulative variable weighted by time, and consumers take two readings of that accumulator and divide by the interval, which is manipulation-resistant without any committee at all — at the cost of being retrospective (you cannot ask about the current second) and requiring maintenance, since observations must be stored per period and the cumulative variables are designed to eventually overflow (safe because the averaging computation concerns differences).",
+  "invariants": [
+    "Every answer must carry an `updatedAt`; staleness is a failure condition the consumer enforces, not a rounding detail it may ignore",
+    "The consumer must read the full round data and judge freshness from `updatedAt` (plus round timing), not `latestAnswer` alone; `answeredInRound` is deprecated on current Chainlink feeds but still returned",
+    "Sanity bounds must be enforced by the consumer as a halt, not as a clamp that silently launders a bad answer into a plausible one",
+    "Every path from an off-chain observation to a state change must verify a signature or an on-chain commitment; an unauthenticated path is an arbitrary-write primitive",
+    "The source of truth must be identifiable: a consumer must be able to name which reporter set, threshold and cadence of reports produced the value it read",
+    "Pull-oracle consumers must handle endpoint failure as a defined state, not fall back to an unauthenticated read",
+    "A TWAP consumer must store both readings and the interval, and must read a pair that was itself updated in that interval"
+  ],
+  "participants": [
+    {"role": "Consumer contract", "responsibility": "Reads the oracle, enforces staleness and sanity bounds, and treats any failure as a halt rather than a default."},
+    {"role": "Reporter / oracle node", "responsibility": "Observes the real-world value and signs or publishes it; its independence is the trust assumption."},
+    {"role": "Aggregation contract", "responsibility": "Validates reports and writes the on-chain answer; configuration (thresholds, reporter sets) is a privileged role."},
+    {"role": "Proxy", "responsibility": "Stable address consumers code against, so an aggregator can be upgraded without touching integrations."},
+    {"role": "Proposer (optimistic)", "responsibility": "Answers the request and posts a bond that is forfeited if the answer is successfully disputed."},
+    {"role": "Disputer (optimistic)", "responsibility": "Can challenge inside the window and collect a reward if the challenge succeeds."},
+    {"role": "Voting community (optimistic)", "responsibility": "Resolves escalated disputes; the human component in the security model."},
+    {"role": "AMM / source venue", "responsibility": "For TWAP-style feeds, the venue whose liquidity and volume are the manipulation-resistance parameters."}
+  ],
+  "use_cases": [
+    "Collateral valuation for lending, where the price feed defines every solvency check (and therefore every liquidation)",
+    "Derivative pricing and settlement on non-custodial venues",
+    "TWAP-based feeds where no committee is desired and manipulation cost can be made high enough by window and depth",
+    "Natural-language or event outcomes — sports results, elections, weather — where a numeric median is meaningless and a dispute window plus bond is the right primitive",
+    "Adapter layer so one protocol can switch between Chainlink, Band, a native TWAP and an optimistic oracle behind a single interface",
+    "Reserve totals and TVL figures that are not prices at all but still must cross the boundary"
+  ],
+  "avoid_when": [
+    "The consumer tolerates a halt poorly — an oracle failure that reverts is an availability incident, not a display issue",
+    "The value changes faster than any push schedule, making staleness the dominant error term",
+    "The underlying venue is thin, so even a long TWAP window is cheap to manipulate",
+    "A single reporter's compromise would be an unrecoverable, protocol-wide loss and no dispute mechanism exists",
+    "Numeric aggregation would be applied to a non-numeric question, which produces a confident average of an unanswerable thing"
+  ],
+  "anti_patterns": [
+    "Reading `latestAnswer` without `updatedAt`, which turns a stopped feed into a plausible stale price",
+    "Clamping an out-of-range answer to a bound instead of halting, hiding a broken feed behind a working-looking number",
+    "Using an AMM spot price as a collateral oracle, which a flash loan moves for the cost of fees",
+    "Choosing a TWAP window that is shorter than the manipulation profit, or averaging over a window the venue's depth cannot support",
+    "Averaging a natural-language or event answer across several reporters and calling the mean the truth",
+    "Bypassing the signature verification path because the reporter is 'trusted', which turns every reporter upgrade into a total-loss event",
+    "Running a reporter committee where several members read the same upstream API, so the count of operators overstates the count of independent sources",
+    "Treating a dispute window as a substitute for a challenge process with no one watching"
+  ],
+  "known_attacks": [
+    "Flash-loan manipulation of a spot price source, the canonical use of flash loans against thin or single-venue feeds",
+    "Stale-price exploitation after a feed halts, against any consumer that does not check `updatedAt`",
+    "Deviation-band manipulation: move the price within the configured band so no round triggers and the on-chain answer stays stale by design",
+    "TWAP manipulation where the window is short relative to venue depth, priced as the arbitrage-and-fee cost of holding the move for the whole window",
+    "TWAP observation-window abuse: price0CumulativeLast/price1CumulativeLast overflow by design (safe for differences over windows under ~136 years), but a consumer that samples too rarely lets a stale second reading shrink the effective window and understate the TWAP",
+    "Report collusion or correlated upstream failure, where the reporter count hides a shared data source",
+    "Optimistic-oracle front-running: observing a pending answer and acting against the consumer before the window closes",
+    "Configuration capture by whoever controls the access controller, who can widen deviation bands or add colluding reporters"
+  ],
+  "mitigations": [
+    "Consume `latestRoundData` and revert when `updatedAt` is older than the protocol's tolerance",
+    "Add sanity bounds and treat an out-of-range value as a halt, never as a clamp",
+    "Set TWAP windows long enough that manipulation cost exceeds the value at risk, and re-check against current venue depth",
+    "Use multi-source reporters that do not share an upstream data provider",
+    "Verify signatures on every read path; never have an unauthenticated fallback",
+    "Choose the delivery topology deliberately — push for cheap consumers, pull where freshness justifies the dependency",
+    "For optimistic designs, size the bond above the maximum extractable value of a correct answer and monitor for disputes",
+    "Keep the oracle behind an adapter so the trust assumption is visible, swappable and auditable in one place"
+  ],
+  "audit_checklist": [
+    "Does the consumer read `updatedAt` (`answeredInRound` is deprecated on current Chainlink feeds; freshness is judged by `updatedAt` vs round timing), and does it revert on staleness?",
+    "Is there an explicit sanity band, and does exceeding it halt rather than clamp?",
+    "Are all read paths authenticated (signature or on-chain commitment), with no unauthenticated fallback?",
+    "Which source type is this (spot, TWAP, signed report, optimistic), and is the manipulation cost for that type priced in?",
+    "For TWAP: are both cumulative readings taken in the interval, is sampling frequent enough to keep the effective window honest, and is the window far below the ~136-year overflow-safety bound for differences?",
+    "For optimistic: what is the bond, who can dispute, who resolves escalation, and is the window long enough for the consumer's exposure?",
+    "Do reporters share upstream data sources, and does that make the independence count an overestimate?",
+    "Can the aggregator or access controller be upgraded, by whom, and is that role's failure modelled?",
+    "Is the failure state defined (halt vs. default) and does no path silently substitute an unauthenticated value?",
+    "On L2s, does the consumer also check the sequencer-uptime feed so a sequencer outage is treated as stale rather than read as truth?"
+  ],
+  "related_patterns": ["on-chain-aggregation", "constant-product-amm", "uniswapx-pattern", "liquidation-mechanism", "perpetual-futures", "reveal-mechanism"],
+  "design_principles": [
+    "The oracle is a trust boundary, not a data source: name the trust in one sentence or the integration is not understood",
+    "A failed oracle must halt, never degrade to a plausible number",
+    "Freshness and cost trade off; pick the delivery topology deliberately rather than by default",
+    "Manipulation cost must exceed the value at risk at the chosen source and window",
+    "Put the oracle behind an adapter so the assumption is swappable and auditable in one place",
+    "For non-numeric truths, use dispute and bond, not aggregation"
+  ],
+  "best_practices": [
+    "Check `updatedAt` on every read; treat age as a first-class error",
+    "Halt on out-of-range values instead of clamping to a bound",
+    "Prefer TWAP windows sized against current venue depth and re-check periodically",
+    "Verify signatures in the consumer, and keep no unauthenticated fallback path",
+    "Document the trust assumption next to every oracle integration, not in a separate wiki",
+    "Size optimistic bonds above the maximum extractable value, and monitor disputes as a security signal",
+    "Behind an adapter, so swapping Chainlink / Band / TWAP / optimistic oracle is a configuration change",
+    "Account for the fact that a median is only as independent as the reporters' upstream sources"
+  ],
+  "ecosystem": [
+    "Chainlink Data Feeds and AccessControlledOffchainAggregator (push, threshold-triggered)",
+    "Chainlink Data Streams (pull: signed reports fetched off-chain, verified on-chain)",
+    "UMA Optimistic Oracle v2 / v3 (bond + dispute + vote)",
+    "Uniswap v2 cumulative-price TWAP",
+    "Band Protocol, API3 and adapter layers"
+  ],
+  "benefits": [
+    "Extends on-chain logic to any externally verifiable fact, including non-numeric truths, via dispute rather than averaging",
+    "The trust assumption becomes explicit and bounded: a named reporter set with a threshold, or a bond and a dispute window",
+    "The adapter boundary makes the assumption swappable, so the protocol is not locked into one provider",
+    "Staleness and sanity are surfaced as data (`updatedAt`, `answeredInRound`) rather than hidden, so consumers can and must check them",
+    "Different sources suit different needs — TWAP for manipulation resistance without a committee, optimistic for natural-language truths where a median is meaningless",
+    "Pull and push let a protocol trade read cost against freshness explicitly instead of by accident"
+  ],
+  "tradeoffs": [
+    "The oracle is the single point of failure for every consumer: a wrong or stale value liquidates good positions or rescues bad ones",
+    "Push staleness versus pull dependency: neither is free, and the choice is a real operational tradeoff",
+    "Committee independence is hard to establish — reporters sharing an upstream provider make the count an overestimate",
+    "A TWAP is retrospective by construction; it cannot answer questions about the current second",
+    "Optimistic designs trade latency for a bond-and-dispute window and reintroduce a social (voting) component in the resolution path",
+    "Sanity bounds are a blunt instrument: too tight and real crashes halt the protocol, too loose and a manipulated price passes",
+    "Provider configuration (thresholds, reporter sets) is privileged, so upgrade keys are part of the security model even though the reporting itself is decentralized"
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 6,
+    "scalability": 7,
+    "decentralization": 5,
+    "composability": 9,
+    "liquidity": 5,
+    "simplicity": 5,
+    "privacy": 5
+  },
+  "references": [
+    "UMA, Optimistic Oracle — the four-stage model (Statement with a bond, Challenge period, Dispute, Voting) and the 'optimistic' naming because disputes are rare given the incentives, https://uma.xyz/",
+    "UMA protocol docs — v2 (consumer posts a data request, third parties propose with request-specified parameters) vs v3 (consumer asserts data about its own request, escalation manager whitelists proposers/disputers); uses include crosschain bridge, prediction markets, insurance protocols, https://github.com/UMAprotocol/uma-docs",
+    "Uniswap v2 Developers, Oracles — end-of-block price recorded (not stored), added to the cumulative price weighted by time, TWAP computed from two cumulative readings divided by the interval; manipulation cost scales approximately linearly with liquidity and window length, https://developers.uniswap.org/docs/protocols/v2/concepts/oracles",
+    "Uniswap v2 Developers, Building an Oracle — fixed windows vs moving averages (simple vs exponential), the note that more weight on recent prices makes the oracle cheaper to manipulate, and the warning that the cumulative price variables are designed to eventually overflow so the averaging must concern differences, https://developers.uniswap.org/docs/protocols/v2/guides/building-an-oracle",
+    "UMA testnet OO — 'Proposers post a bond to assert that a piece of data is correct. During the challenge period, data proposals are verified and can be disputed. If correctly disputed, the data is not used and the challenger receives a reward', https://testnet.oracle.uma.xyz/",
+    "UMA docs, Disputing Oracle Data — the dispute → DVM escalation flow on live networks vs a mock oracle on testnet, https://github.com/UMAprotocol/uma-docs/blob/master/using-uma/disputing-oracle-data.md",
+    "Chainlink Data Feeds API Reference — AggregatorV3Interface latestRoundData 5-tuple (roundId, answer, startedAt, updatedAt, answeredInRound) plus decimals/description, AccessControlledOffchainAggregator behind proxy, answeredInRound deprecated, https://docs.chain.link/data-feeds/api-reference",
+    "Chainlink architecture overview — AccessControlledOffchainAggregator quorum (min oracle responses), deviation-threshold and heartbeat-threshold round triggers, OCR aggregation, https://docs.chain.link/architecture-overview/llms-full.txt",
+    "Chainlink Data Streams overview/architecture — pull-based signed reports fetched via REST/WebSocket/SDK and verified on-chain by the verifier contract, https://docs.chain.link/data-streams/overview"
+  ],
+  "version": "1.0.0"
+}

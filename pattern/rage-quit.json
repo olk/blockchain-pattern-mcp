@@ -1,0 +1,129 @@
+{
+  "name": "rage-quit",
+  "aliases": ["ragequit", "exit-window", "burn-and-exit", "moloch-exit"],
+  "category": "governance",
+  "layer": "governance",
+  "context": "A DAO holds pooled capital and makes decisions by vote. Without an exit mechanism, a minority that disagrees with a passing proposal has no remedy except to sell out at whatever price the market offers — so a controlling coalition can pass a proposal that dilutes everyone else's claim on the treasury and simply keep it. Rage quit gives every member a unilateral, near-zero-cost way to redeem a pro-rata share of the pool at any moment they are not bound by a live vote. It converts a governance capture problem into an economic one: a hostile proposal that would trigger mass exits destroys its own value, because the assets it was going to redistribute leave with the people it was diluting. Introduced in the Moloch DAO (2019) as the counterpart to the guild bank, and generalised by Moloch v2's loot, jail, and ragekick.",
+  "mechanism": "The state machine has a queue of proposals, each moving through a voting period (Moloch: 7 days) then a grace period (7 days) before processing. A member who votes YES on a proposal records `highestIndexYesVote`; that member is locked in until that proposal is processed — this is the whole mechanism, because it makes a vote have consequences. Anyone else may call `ragequit(sharesToBurn, lootToBurn)` at any time: check `canRagequit(highestIndexYesVote)` (the referenced proposal must already be processed), decrement the member's shares/loot and the global totals, and credit `fairShare(balance, sharesAndLootToBurn, initialTotalSharesAndLoot)` of every whitelisted token to the member's internal balance — the pull pattern, so actual ERC-20 transfers happen later via `withdrawBalance`. The exit is irreversible — shares are burned, not returned — so there is no round-trip that would let someone withdraw during the grace period and then rejoin with their old voting weight. Guild kick inverts the lock: a passing kick proposal jails the member and converts their shares to loot (voting power gone, economic claim intact), and anyone may then call `ragekick` to force the redemption on their behalf once the member's YES-vote lock clears. `dilutionBound` caps the damage: if the current total shares-and-loot times the bound (default 3) has fallen below the maximum total recorded at any YES vote, the proposal fails instead of obliging the YES voters to pay an unbounded share.",
+  "invariants": [
+    "A member cannot rage quit while any proposal they voted YES on is unprocessed — the vote has consequences and this is what makes voting meaningful.",
+    "Redemption is pro-rata: the withdrawn amount is the member's burned shares-and-loot divided by the total shares-and-loot at the moment of the call, not at proposal time.",
+    "Redemption is irreversible and burns the shares — there is no re-entry path that preserves voting weight.",
+    "Redemption is order-independent per share: each exit shrinks the guild bank and the share base proportionally, so a share redeemed later is worth the same as one redeemed earlier; prior exits dilute the remaining members' burden for pending proposals, which is what the dilution bound caps.",
+    "A proposal fails at processing time if the current total shares-and-loot times dilutionBound has fallen below the maximum total recorded at any YES vote on it — YES voters are never obliged to pay more than dilutionBound times their intended share.",
+    "A jailed member retains their economic claim in full; guild kick removes participation rights, not assets."
+  ],
+  "participants": [
+    {"role": "Member (share holder)", "responsibility": "Holds voting shares, can propose and vote, and can burn them at any moment to redeem a pro-rata share of the guild bank."},
+    {"role": "Loot holder", "responsibility": "Holds non-voting economic claim issued by converting shares or granted by proposal; can redeem like a shareholder but cannot sponsor or vote."},
+    {"role": "Guild bank", "responsibility": "Custodies all whitelisted tokens and pays out the computed pro-rata share on every rage quit."},
+    {"role": "Proposer / sponsor", "responsibility": "Submits proposals and sponsors them into the queue with a deposit; the deposit is returned on processing (minus the processingReward) whether the proposal passes or fails."},
+    {"role": "Processor", "responsibility": "Calls processProposal after the grace period; anyone may process and a `processingReward` is paid for the service."},
+    {"role": "Summoner / admin", "responsibility": "Minimal privilege: starts as the sole member (1 share) to sponsor the first proposals; the pre-audit LAO build additionally had a `bailout` path moving a kicked member's funds via the summoner — flagged as a major fund-theft vector and removed in the pull-pattern update."}
+  ],
+  "use_cases": [
+    "Venture guilds and grant-making DAOs pooling ETH/ERC-20s where members must be able to leave without selling their claim at a discount",
+    "Any token-weighted body where minority protection against a majority is required for participation to be rational",
+    "Guild onboarding/risk control — the guild kick + jail + ragekick sequence bounds the cost of admitting an unknown member",
+    "Continued in Baal (Moloch v3, HausDAO) with the same shares/loot/ragequit model plus a Safe-native treasury, deployed on mainnet, Arbitrum, Optimism, Base, Polygon and Gnosis Chain; and ported to Starknet by Quadratic Labs"
+  ],
+  "avoid_when": [
+    "You need members to be able to exit and return — irreversibility is the property that makes the mechanism safe",
+    "The treasury's token balances can be frozen or blacklisted for some members; the LAO audit showed `safeRagequit` could make members lose funds when an ERC-20 transfer reverted, until the pull-pattern fix",
+    "There is no meaningful pool to redeem pro rata against",
+    "You want configurable voting power per member independent of economic share"
+  ],
+  "anti_patterns": [
+    "Treating voting and exiting as unrelated — a vote with no lock-in consequence is meaningless if members can leave during the grace period",
+    "Allowing a member to hold multiple locks with different expiry times (v1's collectLootTokens/redeemLootTokens split into two steps existed only in the superseded v1 design)",
+    "Implementing ragequit as a push of all whitelisted tokens in one loop without the safeRagequit variant or the later pull-pattern fix — one blacklisted token can trap funds",
+    "Using SafeMath inside the ragequit loop — Moloch v2 deliberately omits it so an inflated-supply token cannot make ragekick fail; that is a real decision, but it must be made knowingly",
+    "Keeping admin powers like `bailout`, which the LAO audit found let anyone force-transfer a jailed member's funds to the summoner (trusted to forward them) — removed in the pull-pattern update"
+  ],
+  "known_attacks": [
+    "Bailout/summoner key compromise — in The LAO, anyone could force-transfer a jailed member's funds to the summoner if that member did not call safeRagequit; flagged as major and removed in the pull-pattern update",
+    "Blacklist griefing — a token that blocks transfers on one side of the guild bank could make ragequit revert or silently strand a member's share; the LAO audit rated `safeRagequit` making members lose funds as critical",
+    "Mass dilution griefing — an attacker who can talk enough members into exiting can inflate the cost borne by the remaining YES voters; bounded by dilutionBound, which is the mitigation",
+    "Overflow-based denial of exit — SafeMath in balance accounting meant a maliciously inflated token supply could make exits and processing revert; fixed by deliberately allowing overflows in the ragequit loop and internal balance helpers, though the audit still calls this fix risky",
+    "No-vote persistence — NO votes stay counted after the voter ragequits or is ragekicked (audit medium, won't fix)",
+    "Lost private key — members who lose their key cannot call ragequit themselves; with `bailout` removed there is no privileged recovery path in the audited code"
+  ],
+  "mitigations": [
+    "Adopt the pull pattern: burning shares/loot records the member's claim and lets them withdraw later, rather than pushing tokens in the exit transaction",
+    "Keep a safe variant that withdraws only a user-supplied subset of tokens, so one blocked asset cannot trap the rest",
+    "Remove summoner bailouts and any other admin path to another member's funds; make the recovery flow proposal-based",
+    "Enforce the `highestIndexYesVote` lock strictly and reverting rage quit until that proposal is processed",
+    "Set `dilutionBound` so that mass exits fail the proposal rather than obliging YES voters to cover an unbounded grant",
+    "Offer a guild kick followed by jail so a non-cooperative member's claim can be force-redeemed by anyone"
+  ],
+  "audit_checklist": [
+    "Is `canRagequit` enforced against the highest-index proposal the member voted YES on, and does it revert before that proposal is processed?",
+    "Is the redemption computed against `initialTotalSharesAndLoot` captured at the start of the call?",
+    "Is the loop over whitelisted tokens safe against one token reverting, and is there a variant that withdraws a user-chosen subset?",
+    "Are shares/loot burned (not returned), so there is no round-trip re-entry?",
+    "Does a kick convert shares to loot rather than destroying the economic claim?",
+    "Is the dilution bound actually checked at processProposal time?",
+    "Are there any remaining admin/summoner functions that can move a member's funds without their consent?",
+    "Can griefing tokens (reverting transfers, inflating supply) block the exit path?"
+  ],
+  "related_patterns": ["conviction-voting", "erc20-votes", "on-chain-governance", "timelock"],
+  "design_principles": [
+    "Make voting consequential — a YES vote locks you in until that proposal is processed",
+    "Destruction over transfer — burning shares removes the round-trip exploit of exit-and-rejoin",
+    "Pro-rata by present membership, not by proposal-time membership — redemption uses the live totals at exit, so exits price themselves fairly while concentrating pending proposal costs on the stayers",
+    "Participation rights and economic claims are separable (shares vs loot)",
+    "Bound the downside of a hostile vote with a dilution bound rather than relying on social consensus"
+  ],
+  "best_practices": [
+    "Implement the pull pattern for all withdrawals rather than pushing tokens inside the exit call",
+    "Offer a safe/partial variant so a single non-transferable token cannot trap a member's share",
+    "Keep the lock on the latest YES vote strictly enforced and test it with fuzzing against reentrancy",
+    "Set and document the dilution bound before launch",
+    "Remove admin fund-movement powers entirely; put recovery behind a member vote",
+    "Separate loot (economic) from shares (participation) so kicking someone is not confiscation"
+  ],
+  "ecosystem": [
+    "Moloch v1 (austintgriffith/moloch, 2019) — origin of voting shares, loot tokens, guild bank, and ragequit",
+    "Moloch v2 (MolochVentures/moloch) — multi-token guild bank, guild kick, jail, ragekick, internal balance accounting",
+    "The LAO (OpenLaw) — the Moloch v2 deployment whose ConsenSys Diligence audit drove the pull-pattern fixes",
+    "DAO Docs by Quadratic Labs (Starknet), Ragequit & Guildkick feature reference",
+    "Baal / Moloch v3 (HausDAO, used by DAOhaus) — Safe-module-based successor keeping shares/loot/ragequit, with ERC-20 shares/loot and shamans; audited by Hacken and Quantstamp (2022)"
+  ],
+  "benefits": [
+    "Makes minority protection structural: a hostile proposal triggers the exits that destroy its own value, without any on-chain enforcement of the minority's objection",
+    "Near-zero exit cost — exit is immediate and enforceable on-chain, costing only transaction fees",
+    "Removes the need to sell at a discount; a member redeems a pro-rata treasury claim rather than selling a claim on it",
+    "Enforces accountability for voting: the aggregate cost of a contentious YES vote is borne by the voters who cast it",
+    "Supports moderation without confiscation — guild kick removes participation while preserving the member's economic claim",
+    "Contains non-cooperative members: a jailed member's claim can be force-redeemed by anyone"
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 7,
+    "scalability": 7,
+    "decentralization": 9,
+    "composability": 6,
+    "liquidity": 8,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "tradeoffs": [
+    "Exits concentrate pending costs on stayers rather than discounting later exiters — per-share redemption is order-independent, but each exit shrinks the base that funds not-yet-processed proposals (bounded by dilutionBound)",
+    "No re-entry: a member who exits cannot come back with their original voting weight, which weakens long-term commitment",
+    "The YES-vote lock is a governance liveness cost — a member can be bound by a proposal they can no longer exit",
+    "Tokens that block transfers or inflate supply can grief the exit path; the pull pattern mitigates but does not remove this",
+    "Members who lose their private key cannot self-exit, so recovery needs other members' votes — an unavoidable trust dependency",
+    "Pro-rata redemption assumes the guild bank's assets are the entire economic claim; any side agreement or off-chain promise breaks the model",
+    "It protects against majority capture but does nothing about collusion in the vote itself"
+  ],
+  "references": [
+    "MolochVentures, Moloch.sol — contract source (ragequit, ragekick, canRagequit, dilutionBound), 2019 — https://github.com/MolochVentures/moloch/blob/master/contracts/Moloch.sol",
+    "MolochVentures, Moloch v2 README — guild bank, loot, jail, guild kick, ragekick rationale — https://github.com/MolochVentures/moloch",
+    "MolochVentures, Moloch v1 contracts README — ragequit/grace period/dilution bound semantics, 2019 — https://github.com/MolochVentures/moloch/blob/minimal-revenue/v1_contracts/README.md",
+    "Shayan Eskandari, Sergii Kravchenko, Daniel Luca (ConsenSys Diligence), The LAO audit report, January 2020 — https://diligence.security/audits/2020/01/the-lao/",
+    "DAO Docs by Quadratic Labs, Ragequit & Guildkick (Starknet) — feature reference — https://dao-docs.quadratic-labs.com/moloch-on-starknet/features/ragequit-and-guildkick",
+    "austintgriffith, moloch — original 2019 DAO implementation and design rationale — https://github.com/austintgriffith/moloch",
+    "HausDAO, Baal (Moloch v3) — Safe-based successor keeping shares/loot/ragequit; Hacken + Quantstamp audits 2022 — https://github.com/HausDAO/baal"
+  ],
+  "version": "1.0.0"
+}

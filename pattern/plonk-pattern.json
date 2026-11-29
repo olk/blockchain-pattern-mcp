@@ -1,0 +1,140 @@
+{
+  "name": "plonk-pattern",
+  "aliases": ["plonk", "ultraplonk", "poly-iop", "universal-snark", "custom-gate-snark", "halo2-plonkish"],
+  "category": "privacy",
+  "layer": "execution",
+  "context": "Groth16's practical dominance came at a price that is easy to forget because it is invisible in the proof object: every circuit needs its own multi-party trusted setup, and the ceremony is the operational weak point — a curve, a transcript, a domain size, and contributors who must actually show up. PLONK (2019) removes that by keeping only the circuit-independent part. Its proving key is derived from a *universal* SRS over a large domain, so one setup serves every circuit that fits beneath it; the circuit-specific structure — its custom gates and lookup tables — is not baked into the setup but committed inside the proof and verified by the verifier's constraint system. That single move is why PLONK, and the UltraPLONK extension Halo 2 popularised, became the default for proof systems that need to change circuits often or prove statements about proving. The other reason is custom gates: a PLONKish circuit is a rectangular matrix, and a constraint `q_i · p(...) = 0` switched off by setting a selector column to zero means a designer can define a gate that computes several operations at once and prove it natively, rather than decomposing everything into generic field multiplications and paying the constraint-count blow-up. The cost is honest and measurable: a PLONK proof is larger than a Groth16 proof and its verifier is slower, because the circuit description has to travel inside the proof. HyperPlonk's motivation states the other half plainly — 'for large circuits, the bottleneck in generating a Plonk proof is the need for computing a large FFT' — which is why the multilinear adaptation on the boolean hypercube exists at all.",
+  "mechanism": "Five stages, as the Halo 2 book lays them out. (1) Commit to polynomials encoding the components: cell assignments, permuted values and products for each lookup argument, and equality-constraint permutations. (2) Construct the vanishing argument that forces all circuit relations to zero — standard and custom gates, lookup argument rules, permutation rules — as a single quotient polynomial `h(X) = (gate_0(X) + y·gate_1(X) + … + y^i·gate_i(X)) / t(X)` over the vanishing polynomial `t(X) = (X^n − 1)`. (3) Evaluate every polynomial at every point needed: all relative rotations used by custom gates across all columns, plus the vanishing argument pieces. (4) Build the multipoint opening argument checking that all evaluations are consistent with their commitments. (5) Run the inner-product argument to produce the polynomial-commitment opening proof for the multipoint opening polynomial. The transcript then drives a fixed sequence of challenges — theta to compress the lookup inputs, beta and gamma for the permutation argument, y to combine the vanishing argument relations, x for the evaluations, x1/x2 for the multipoint opening, x3 and x4 for the final inner product — and the verifier's work is a handful of multi-scalar multiplications plus those checks. The arithmetisation is the part a designer actually touches: a circuit is a matrix of rows and columns with a configuration of polynomial constraints (multivariate polynomials over F that must evaluate to zero per row, where a variable may reference a cell in the current row or a column at a relative rotation with wrap-around), a sequence of lookup arguments over tuples of expressions and table columns, a row count `n` that must be the size of a multiplicative subgroup of F× (typically a power of two), equality constraints, and fixed column values. Halo 2's `Expression` type is exactly that algebra — `Constant`, `Selector`, `Fixed`, `Advice`, `Instance`, `Negated`, `Sum`, `Product`, `Scaled` — with `degree()` walked structurally, which is what lets the compiler size the domain. UltraPLONK adds the lookup arguments; `VirtualCell` is the low-level notion of a PLONK cell queried at a relative offset within a custom gate. The setup side is what distinguishes the system: `Setup(ccs, kzgSRS)` consumes a circuit-independent KZG SRS rather than generating per-circuit toxic waste.",
+  "invariants": [
+    "The universal SRS must cover the largest circuit the system will ever prove — one whose domain exceeds the SRS cannot be served without a new ceremony",
+    "The verifier's constraint system must be bound into the verifying key: the proof carries the circuit shape, so a verifier that does not check the circuit is checking nothing",
+    "Custom gates must be constrained with selectors that are fixed columns, so a prover cannot disable a gate it was meant to satisfy",
+    "Lookup argument permutations must be constrained to be permutations, or a prover can claim values are in a table when they are not",
+    "The vanishing polynomial `t(X)` must be enforced over the whole domain, not sampled, or soundness depends on the Schwartz-Zippel degree bound being respected",
+    "The inner-product argument's final pairing check must be sound — it is the single point where a forged opening would be accepted",
+    "Curve-cycle pairing: recursive composition requires the proof's verification circuit to live on a curve whose scalar field is the base field of the next (Halo's ordinary-elliptic-cycle construction), and this must be checked at design time, not discovered during integration"
+  ],
+  "participants": [
+    {"role": "Circuit designer", "responsibility": "Defines the matrix, the polynomial constraints, the custom gates and the lookup arguments; the gate set is where the efficiency lives or dies."},
+    {"role": "Universal setup participants", "responsibility": "Produce the circuit-independent SRS once, via MPC or a ceremony; the ceremony is the only trusted-setup event in the system."},
+    {"role": "Prover", "responsibility": "Computes the FFT, the vanishing argument and the opening proofs; pays for the large circuit and the field arithmetic."},
+    {"role": "Verifier", "responsibility": "Runs the transcript challenges and the pairing checks against its own constraint system; must hold the circuit description."},
+    {"role": "Recursive wrapper", "responsibility": "When composing proofs, embeds a verifier inside a circuit — which requires a curve cycle, and is why Halo's ordinary-cycle construction exists."},
+    {"role": "Circuit consumer", "responsibility": "Decides which proving system and curve a statement will use; the choice constrains recursion and proving time."}
+  ],
+  "use_cases": [
+    "zkEVMs and general-purpose proving where the circuit changes frequently and a per-circuit ceremony is impractical",
+    "Recursive proof composition, where a verifier is embedded in a circuit — Halo's contribution, using ordinary elliptic-curve cycles rather than pairing-friendly cycles",
+    "Circuits with a natural custom gate, where proving the operation natively beats decomposing it into generic multiplications",
+    "Lookup-heavy circuits (byte-range checks, address validation, opcode tables), where lookup arguments are cheaper than explicit constraints",
+    "Projects that need one ceremony to cover many circuits over time, and would otherwise accumulate setup logistics and ceremony risk",
+    "Hybrid designs where UltraPLONK's custom gates supply flexibility while the underlying commitment scheme supplies recursion"
+  ],
+  "avoid_when": [
+    "Proof size and on-chain verification cost dominate and the circuit is fixed for the system's lifetime — Groth16's 192-byte proof and near-constant-time verifier win there",
+    "The circuit is small enough that R1CS decomposition costs nothing and the setup ceremony is a solved problem you can reuse",
+    "A verified, publicly-audited setup already exists for your curve and domain, and no circuit churn is anticipated",
+    "You need maximum recursion depth on pairing-friendly curves and accept a trusted setup, where the ecosystem is more mature",
+    "The dominant cost is the prover's FFT and you can avoid it with a multilinear formulation (HyperPlonk) rather than a univariate one"
+  ],
+  "anti_patterns": [
+    "Running a fresh ceremony per circuit when a universal SRS would serve them all, and paying the logistical cost each time",
+    "Using a universal setup on a domain too small for a planned circuit, discovering the limit only at proving time",
+    "Treating custom gates as free — an under-constrained gate (selector not fixed, or a permitted low-degree relation that is not actually sound) silently breaks soundness",
+    "Assuming the proof is self-describing: the verifier must hold and check the constraint system, or the gate definitions are not being enforced",
+    "Choosing a univariate formulation for very large circuits without comparing against the multilinear alternative, where FFT cost dominates",
+    "Attempting recursive composition on a curve pair without the required field relationship, and discovering it after the circuit is written",
+    "Reusing a circuit's constraint system across versions without re-checking gate and lookup definitions, since the circuit lives in the verifier"
+  ],
+  "known_attacks": [
+    "Trusted-setup compromise in the universal SRS: a malicious contributor or an unverified transcript would break soundness for every circuit at once — the blast radius is why the single ceremony must be audited",
+    "Under-constrained custom gate admitting a witness that does not correspond to the intended computation — the classic circuit-design vulnerability, and the one the selector discipline exists to prevent",
+    "Lookup argument soundness failures where a prover supplies values that are not genuinely in the table",
+    "FFT/prover bottleneck denial of service: proofs for very large circuits are expensive enough to be a spam vector if verification is free",
+    "Field/curve mismatch in recursive composition, where the verification circuit cannot be arithmetised on the chosen curve",
+    "Verifier circuit not bound into the verifying key, allowing a proof for one circuit to be presented as a proof for another"
+  ],
+  "mitigations": [
+    "Run the universal setup once, from a published ceremony with a verifiable transcript, and pin the contributor binaries and hashes",
+    "Audit the SRS size against the largest planned circuit before launching, not after",
+    "Bind the constraint system into the verifying key and have the verifier check it",
+    "Constrain every gate with fixed selector columns and review each gate's permitted degree",
+    "Audit lookup argument implementations against the reference construction",
+    "Use a multilinear (HyperPlonk-style) formulation when FFT dominates prover time",
+    "Plan the curve cycle for recursion at design time and verify the field relationship",
+    "Rate-limit or fee-gate proof submission so verifier cost cannot be weaponised"
+  ],
+  "audit_checklist": [
+    "Is the SRS circuit-independent, and is it large enough for the largest circuit planned?",
+    "Is the setup transcript published, verifiable, and were contributor binaries pinned?",
+    "Does the verifier hold and check the constraint system rather than trusting the proof's circuit description?",
+    "Is every custom gate switched by a fixed selector column, and is its degree within the vanishing argument's bound?",
+    "Are lookup arguments constrained as permutations against their tables?",
+    "Is the vanishing polynomial enforced over the whole domain rather than sampled?",
+    "For recursive composition: is the curve cycle's field relationship verified, and does the embedded verifier's cost fit the domain?",
+    "For very large circuits: has the FFT cost been compared against a multilinear alternative?"
+  ],
+  "related_patterns": ["zksnark-groth16", "zkstark-pattern", "zk-rollup", "validium", "onchain-ai-inference", "fhe-pattern"],
+  "design_principles": [
+    "Separate the circuit-independent setup from the circuit-specific structure, so one ceremony serves many circuits",
+    "A custom gate that computes the operation natively is worth more than the constraint count it saves",
+    "The circuit lives in the verifier, so the verifier's constraint system is part of the system's public interface",
+    "Proof size buys the flexibility of universal setup and custom gates; that trade is deliberate",
+    "Recursion is a curve problem before it is a cryptography problem",
+    "When the FFT dominates, the commitment scheme's field is the lever, not the proof system"
+  ],
+  "best_practices": [
+    "Size the universal SRS against the largest circuit you expect, with headroom",
+    "Run one auditable ceremony and publish the transcript",
+    "Bind the constraint system into the verifying key and verify it",
+    "Constrain custom gates with fixed selectors and audit each gate's degree",
+    "Use lookup arguments for table membership rather than explicit range constraints",
+    "Evaluate a multilinear formulation when circuit size makes FFT the prover bottleneck",
+    "Plan curve cycles before designing recursive circuits",
+    "Keep the proving key derivation deterministic so key generation is reproducible from the circuit description"
+  ],
+  "ecosystem": [
+    "PLONK (ePrint 2019/953)",
+    "UltraPLONK / Halo 2 (zcash/halo2, halo2 book)",
+    "Halo — recursive proof composition without a trusted setup (ePrint 2019/1021)",
+    "HyperPlonk (ePrint 2022/1355)",
+    "gnark backend/plonk (BN254, BLS12-377, BLS12-381, BW6-761, BW6-633, BLS24-315, BLS24-317)"
+  ],
+  "benefits": [
+    "One universal setup serves every circuit that fits the domain, removing per-circuit ceremony logistics and its failure mode",
+    "Custom gates let a designer prove an operation natively instead of decomposing it, which is where the real constraint savings come from",
+    "Lookup arguments make table membership cheap, which is the dominant cost in byte-range and opcode validation circuits",
+    "Circuit-independence makes it practical to change circuits, the property recursive zkEVMs depend on",
+    "No pairing-friendly curve cycle required for recursion, per Halo's construction using ordinary elliptic cycles",
+    "Supported across several curves in production tooling, so curve choice is not forced"
+  ],
+  "tradeoffs": [
+    "Larger proofs and slower verification than Groth16, because the circuit description and commitments travel inside the proof",
+    "The universal SRS is a single point of catastrophic failure — a compromised setup breaks every circuit, not one",
+    "Domain size bounds circuit size, so an undersized SRS cannot be extended incrementally",
+    "Prover cost is dominated by the FFT for large circuits, which is the motivation for the multilinear alternative",
+    "The circuit must be re-verified by every verifier, so constraint-system bugs are now a soundness surface of the proving system itself",
+    "Custom-gate design is genuinely hard, and an under-constrained gate is a soundness break that no audit of the framework will find for you"
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 5,
+    "scalability": 6,
+    "decentralization": 7,
+    "composability": 8,
+    "liquidity": 3,
+    "simplicity": 4,
+    "privacy": 9
+  },
+  "references": [
+    "Gabizon, Williamson, Ciobotaru, 'PLONK: Permutations over Lagrange-bases for Oecumenical Noninteractive arguments of Knowledge', ePrint 2019/953 — the universal-setup construction, referenced as the canonical PLONK paper by gnark's plonk backend, https://eprint.iacr.org/2019/953",
+    "The halo2 Book, Proving system — the five stages: commit to polynomials, construct the vanishing argument (standard and custom gates, lookup rules, permutation rules), evaluate at all necessary points including all relative rotations, construct the multipoint opening argument, run the inner-product argument for the polynomial-commitment opening proof, https://zcash.github.io/halo2/design/proving-system.html",
+    "The halo2 Book, PLONKish Arithmetization — 'The arithmetization used by Halo 2 comes from PLONK, or more precisely its extension UltraPLONK that supports custom gates and lookup arguments'; the matrix definition, polynomial constraints over F evaluating to zero per row with relative rotations and wrap-around, lookup arguments, row count n as the size of a multiplicative subgroup of F×, equality constraints, and selectors switching a constraint off by setting q_i = 0, https://github.com/zcash/halo2/blob/main/book/src/concepts/arithmetization.md",
+    "Bowe, Grigg, Hopwood, 'Recursive Proof Composition without a Trusted Setup' (Halo), ePrint 2019/1021 — 'the first practical example of recursive proof composition without a trusted setup, using the discrete log assumption over normal cycles of elliptic curves'; all previously known realizations 'required a trusted setup and cycles of expensive pairing-friendly elliptic curves', https://eprint.iacr.org/2019/1021",
+    "Chen, Bünz, Boneh, Zhang, 'HyperPlonk: Plonk with Linear-Time Prover and High-Degree Custom Gates', ePrint 2022/1355, EUROCRYPT 2023 — 'For large circuits, the bottleneck in generating a Plonk proof is the need for computing a large FFT'; the multilinear adaptation on the boolean hypercube that removes the FFT and supports much higher-degree custom gates without harming prover time, plus Orion opening under 10kb and a simplified Virgo FRI opening, https://eprint.iacr.org/2022/1355",
+    "consensys/gnark, backend/plonk package documentation — Setup(ccs, kzgSRS) consuming a circuit-independent KZG SRS, and the supported curves BN254, BLS12-377, BLS12-381, BW6-761, BW6-633, BLS24-315, BLS24-317, https://pkg.go.dev/github.com/consensys/gnark@v0.8.1/backend/plonk",
+    "zcash/halo2, halo2_proofs/src/plonk/verifier.rs — the verifier's transcript challenges (ChallengeBeta, ChallengeGamma, ChallengeTheta, ChallengeX, ChallengeY), commitment reading per column count, batch verification, and the per-gate evaluation chain over vk.cs.gates, https://github.com/zcash/halo2/blob/main/halo2_proofs/src/plonk/verifier.rs",
+    "zcash/halo2, halo2_proofs/src/plonk/circuit.rs — the Expression algebra (Constant, Selector, Fixed, Advice, Instance, Negated, Sum, Product, Scaled) with structural degree computation, and VirtualCell as a PLONK cell queried at a relative offset inside a custom gate, https://github.com/zcash/halo2/blob/main/halo2_proofs/src/plonk/circuit.rs"
+  ],
+  "version": "1.0.0"
+}

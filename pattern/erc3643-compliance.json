@@ -1,0 +1,118 @@
+{
+  "name": "erc3643-compliance",
+  "aliases": ["t-rex", "security-token-standard", "permissioned-erc20", "regulated-token"],
+  "category": "identity",
+  "layer": "token-standard",
+  "context": "A utility token can be permissionless; a security token cannot. Securities law requires knowing who is allowed to hold an asset, restricting transfers to eligible investors, enforcing jurisdictional limits, freezing positions when required, and recovering access when an investor loses their key. ERC-3643 (T-REX) provides the on-chain machinery for this by combining a permissioned ERC-20 with an on-chain identity system of attestations and claim issuers, so eligibility is proven cryptographically rather than trusted to a transfer agent's private database.",
+  "mechanism": "The standard is a set of cooperating contracts rather than one interface. The Token is an ERC-20 that is nevertheless permissioned: before any transfer it consults the Compliance module's `canTransfer`, and a transfer only succeeds if the sender holds enough *free* balance (total minus frozen tokens), both wallets are unfrozen, the token is unpaused, the recipient is whitelisted in the Identity Registry and verified, and `canTransfer` returns true. `mint` and `forcedTransfer` bypass the compliance rules but still require a verified recipient; `burn` bypasses all eligibility checks. The Identity Registry maps each investor address to an ONCHAINID identity contract (ERC-735 claim holder) plus an ISO-3166 country code. Eligibility is proved by signed claim attestations from Trusted Issuers — registered KYC/AML providers whose contract addresses are stored in the Trusted Issuers Registry together with the claim topics each issuer may sign. The Claim Topics Registry stores the globally required claim topics for the token, and `isVerified(address)` returns true only if the linked identity holds every required topic signed by an authorised issuer with all claims currently valid. Identity Registries are per-token (each with its own Trusted Issuers and Claim Topics registries) but may share one Identity Registry Storage whitelist. Two role sets cut across the contracts: the Owner (ERC-173) administers the token and registries and appoints Agents, while Agents are delegated operational addresses that can mint, burn, pause, freeze and force-transfer on the owner's behalf. For a lost key, the token requires a recovery mechanism (`recoveryAddress` reassigns tokens from the lost wallet to a new one, keeping a recovery history); for regulatory action, it requires `freeze`/`unfreeze` (address-level plus partial token-level) and `pause`; and it requires `forcedTransfer` and batch operations (`batchTransfer`, `batchMint`, `batchForcedTransfer`, ...) for remediation and gas-efficient distribution.",
+  "invariants": [
+    "A transfer may only proceed if the sender holds enough free (unfrozen) balance, both wallets are unfrozen, the token is unpaused, the recipient is a verified identity in the Identity Registry, and the Compliance module's `canTransfer` returns true.",
+    "Frozen tokens remain in the holder's balance but cannot be moved — frozen amount is tracked separately from total balance.",
+    "`isVerified` is the single source of eligibility truth, and is re-evaluated at transfer time rather than cached from a previous block.",
+    "Only the Owner or an appointed Agent can mint, burn, freeze, unfreeze, pause, or force-transfer.",
+    "The Trusted Issuers Registry determines who may issue attestations; an unregistered issuer's claims carry no weight.",
+    "Required claim topics are enforced globally — an identity missing any required topic fails `isVerified` regardless of its other claims.",
+    "Forced transfers bypass compliance rules but still require a verified recipient; burns bypass all eligibility checks. Agent-authorised exceptions exist for regulatory remediation, not as general transfer paths."
+  ],
+  "participants": [
+    {"role": "Owner / issuer (ERC-173)", "responsibility": "Administers the token and registries; appoints Agents; sets required claim topics."},
+    {"role": "Agent", "responsibility": "Operational role that can mint, burn, pause, freeze/unfreeze and force-transfer."},
+    {"role": "Investor", "responsibility": "Holds the token; must be a verified identity to receive transfers."},
+    {"role": "Identity Registry", "responsibility": "Maps addresses to identities and holds whitelisting state."},
+    {"role": "Trusted Issuer", "responsibility": "An external KYC/AML provider that signs claim attestations within its allowed claim topics."},
+    {"role": "Compliance module", "responsibility": "Arbitrary per-transfer eligibility rules (jurisdiction, transfer restrictions, lock-up periods)."},
+    {"role": "Claim Topics Registry", "responsibility": "Stores the globally required claim topics for the token; the per-issuer topic scope lives in the Trusted Issuers Registry."}
+  ],
+  "use_cases": [
+    "Tokenised securities and equity where only accredited or eligible investors may hold",
+    "Real-world asset tokenisation where KYC/AML eligibility is mandatory",
+    "Security tokens with jurisdictional transfer restrictions or lock-up periods",
+    "Fund or SPV share tokenisation requiring an investor whitelist",
+    "Any regulated asset needing on-chain freezing, forced transfer and key-recovery compliance"
+  ],
+  "benefits": [
+    "Eligibility is proven on-chain from signed attestations, so the identity of holders is verifiable by anyone rather than trusted to a private database.",
+    "Composable compliance: the Compliance module is an independent contract, so one token can swap transfer rules without redeploying the identity stack.",
+    "Freeze, pause, forced-transfer and batch operations cover the regulatory remediation toolkit that a permissionless ERC-20 lacks.",
+    "Key-loss recovery is a first-class requirement rather than an afterthought, so investors are not permanently locked out.",
+    "Modular separation of identity, claims and compliance lets multiple tokens share a single identity and issuer infrastructure.",
+    "Backwards compatible with ERC-20 at the ABI level, so wallets and explorers render it while the permissioning is enforced underneath."
+  ],
+  "tradeoffs": [
+    "Deliberately permissioned: it is not a censorship-resistant asset, and the Owner can freeze a holder's entire position at any time — that is a regulatory feature and a trust liability simultaneously.",
+    "Identity is the liveness dependency: if Trusted Issuers go offline or an attestation expires mid-holding, the token can become untransferable, stranding positions.",
+    "Compliance rules are only as good as their configuration; the standard supplies the hooks, not correct jurisdiction logic, which remains off-chain expert work.",
+    "Many coordinating contracts mean high deployment and gas cost, and each additional registry is another point of misconfiguration.",
+    "Gas-heavy compared to plain ERC-20: every transfer runs identity checks and compliance logic, so throughput is significantly lower.",
+    "ERC-20 compatibility is only at the ABI — wallets that assume permissionless transfers will show misleading availability, and indexers must handle Agent-initiated forced transfers.",
+    "Operational dependence on a small set of Trusted Issuers reintroduces centralisation that the underlying blockchain was meant to avoid.",
+    "Frozen and paused state must be respected by every integrating protocol (wallets, DEXs, bridges), which frequently do not."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 4,
+    "scalability": 5,
+    "decentralization": 3,
+    "composability": 7,
+    "liquidity": 4,
+    "simplicity": 4,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Eligibility-gate bypass — a transfer path (mint, forced transfer, or an unguarded ERC-20 function) that skips the Identity Registry's `isVerified` check, letting an unverified address receive a security token. Note `mint`/`forcedTransfer` bypass compliance rules by design, so the identity check is the only gate on those paths.",
+    "Stale-attestation trading — an investor's accreditation or jurisdiction claim expires, but a cached `isVerified` result or a missed expiry check lets them continue to hold or transfer.",
+    "Agent compromise or over-privilege — an Agent can mint, burn, pause and force-transfer; a leaked Agent key is a direct regulatory and fund-loss event, so Agents must be narrowly scoped.",
+    "Frozen-fund lockup — freezing a position the holder cannot act on, with no standard appeal or unfreeze path guaranteed by the protocol.",
+    "Claim-topic misconfiguration — setting required topics too permissively admits ineligible investors; setting them too strictly locks out compliant holders.",
+    "Trusted Issuer compromise or rug — a malicious or compromised issuer signs attestations it is not authorised to sign, admitting ineligible holders."
+  ],
+  "mitigations": [
+    "Route the identity check (`isVerified`) through every token-receiving path — including `mint`, `forcedTransfer`, and batch operations — exactly as on an ordinary transfer; never leave an identity-bypass branch. (`mint`/`forcedTransfer` bypass compliance by design, but must never bypass identity.)",
+    "Re-evaluate `isVerified` at transfer time and honour attestation expiry, rather than caching eligibility from an earlier block.",
+    "Scope Agents to the minimum privileges each needs, use separate Agent addresses per function class, and rotate them; prefer the Owner for high-risk actions.",
+    "Keep the Owner a multisig or timelocked so freezing, pausing and forced transfers cannot be executed unilaterally by one key.",
+    "Whitelist Trusted Issuers deliberately and require the Claim Topics Registry to restrict each issuer to the attestations it may sign.",
+    "Configure required claim topics to exactly the regulatory minimum — no broader — and re-review them as regulation changes.",
+    "Document that frozen/paused state must be respected by integrations, and require DEXs/lending to honour it before listing the token."
+  ],
+  "audit_checklist": [
+    "Does every token-receiving path — including mint, forced transfer and batch — enforce the identity (`isVerified`) check, with no unguarded ERC-20 entry point?",
+    "Is `canTransfer` consulted on every ordinary transfer (transfer/transferFrom) and required to return true, with no path that should be compliance-gated skipping it?",
+    "Are frozen tokens excluded from free balance, and can frozen funds never be transferred without an Agent action?",
+    "Is eligibility (`isVerified`) re-checked at transfer time, honouring attestation expiry?",
+    "Are Agent privileges minimal, and are mint/burn/pause/freeze/forceTransfer correctly gated on Owner-or-Agent?",
+    "Is the Owner protected (multisig/timelock) so single-key compromise cannot freeze or force-transfer?",
+    "Does the Trusted Issuers Registry restrict each issuer to its allowed claim topics?",
+    "Are required claim topics set no broader than the regulatory minimum?",
+    "Does the token support the key-loss recovery and forced-transfer mechanisms the jurisdiction requires?",
+    "Are freeze/pause state changes emitting events so integrators and indexers can react?"
+  ],
+  "related_patterns": ["erc1155", "erc20-votes", "erc4626-vault", "tokenization", "merkle-whitelist", "soulbound-token", "erc4337"],
+  "design_principles": [
+    "Permissioned by construction — eligibility is checked at the token layer, not assumed at the wallet.",
+    "Proved identity, not asserted identity — eligibility rests on signed attestations from registered issuers with scoped claim topics.",
+    "Compose compliance as a module — transfer rules evolve independently of the identity and token contracts.",
+    "Regulatory toolkit built in — freeze, pause, forced transfer and recovery are required capabilities, not extensions."
+  ],
+  "best_practices": [
+    "Deploy the full identity + claims + compliance stack together; a partial deployment silently weakens eligibility.",
+    "Keep the Owner on a multisig or timelock and scope Agents narrowly, one per privilege class.",
+    "Configure required claim topics to the regulatory minimum and re-audit them when regulation changes.",
+    "Re-verify `isVerified` at every transfer and honour attestation expiry — never cache eligibility.",
+    "Enforce the identity check on mint and forced-transfer paths exactly as on normal transfers, even though those paths bypass compliance by design.",
+    "Make wallets/DEXes honour freeze and pause state before listing; permissioned tokens break permissionless venue assumptions.",
+    "Test expiry, frozen-balance and key-recovery paths explicitly, since they never appear in ordinary transfer tests."
+  ],
+  "ecosystem": [
+    "T-REX as the reference implementation and the origin of the standard",
+    "Identity Registry, Trusted Issuers Registry and Claim Topics Registry contracts",
+    "EIP-20 and EIP-173 (contract ownership) as the base layers",
+    "KYC/AML providers (trusted issuers) supplying signed claim attestations"
+  ],
+  "references": [
+    "Joachim Lebrun, Tony Malghem, Kevin Thizy, Luc Falempin, Adam Boudjemaa, ERC-3643: T-REX - Token for Regulated EXchanges, 2021 — https://eips.ethereum.org/EIPS/eip-3643",
+    "Nick Mudge, Dan Finlay, ERC-173: Contract Ownership Standard, 2018 — https://eips.ethereum.org/EIPS/eip-173",
+    "ERC-3643 Association, Official ERC-3643 smart contract suite (T-REX reference implementation) — https://github.com/ERC-3643/ERC-3643"
+  ],
+  "version": "1.0.0"
+}

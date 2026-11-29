@@ -1,0 +1,110 @@
+{
+  "name": "merkle-whitelist",
+  "aliases": ["merkle-allowlist", "merkle-distributor", "allowlist-merkle-proof", "membership-proof-gate"],
+  "category": "security",
+  "layer": "execution",
+  "context": "A token launch, a presale or an airdrop needs to restrict access to a specific list of addresses — but the list may be hundreds of thousands of entries. Storing them in contract storage costs roughly 20,000 gas per cold SSTORE, so a 100,000-address allowlist is a multi-million-gas write that nobody will pay on mainnet. The pattern replaces the stored set with a single 32-byte commitment: build a Merkle tree off-chain, store only the root, and have each eligible address submit a sibling path that the contract verifies in O(log n) keccak operations. It is the mechanism behind the ENS airdrop (137,000 addresses), the Uniswap Merkle distributor, and essentially every allowlist-gated mint since 2020.",
+  "mechanism": "Leaves are `keccak256` digests — conventionally of a tightly-packed encoding of identity and entitlement, e.g. `keccak256(abi.encodePacked(index, account, amount))` — and internal nodes are `keccak256` of two sorted children (`keccak256(abi.encodePacked(sorted(a,b)))`) so that off-chain and on-chain construction cannot disagree on order. `MerkleProof.processProof(proof, leaf)` walks the path, hashing each level with sorted-pair semantics, and `verify(proof, root, leaf)` compares the rebuilt hash to the stored root. The contract stores only `bytes32 merkleRoot` plus a claimed-set: either a `mapping(address => bool)` or, for large batches, a `BitMaps` bitmap indexed by leaf index, which packs 256 claims per storage slot and turns the double-claim guard from a 20,000-gas SSTORE into a ~5,000-gas warm bit set. A mature implementation caps `MAX_PROOF_DEPTH` (commonly 32) to prevent gas-griefing via an arbitrarily long but valid proof, marks the claim before transferring tokens to follow checks-effects-interactions, and composes with ERC-2771 so claims can be relayed gaslessly.",
+  "invariants": [
+    "On-chain leaf construction must match off-chain exactly; the contract never trusts a leaf supplied by the caller beyond hashing the fields it derives from calldata.",
+    "Leaves must be second-preimage safe: double-hash them (hash of a hash), or at minimum avoid 64-byte leaf pre-images that a sorted internal-node pair could be reinterpreted as — otherwise an internal node can be submitted as a leaf.",
+    "Each entitlement can be claimed at most once: the claim flag is set before any external transfer, in the same transaction.",
+    "The claiming address must equal the address encoded in the leaf, unless the design intentionally allows a designated claimant.",
+    "The merkle root is immutable once the claim window opens; changing it mid-flight invalidates proofs already distributed to users.",
+    "Proof length is bounded so a valid but pathologically long proof cannot be used to burn a claimer's gas."
+  ],
+  "participants": [
+    {"role": "Snapshot/allowlist builder", "responsibility": "Produces the sorted-pair tree and publishes the root, the per-address proofs and (ideally) the underlying snapshot data."},
+    {"role": "Distributor contract", "responsibility": "Stores the root and claim bitmap; verifies proofs and releases tokens or NFT mints."},
+    {"role": "Claimant", "responsibility": "Fetches its proof, submits it, and pays gas unless relayed."},
+    {"role": "Indexing / front-end service", "responsibility": "Serves proofs per address — the only place the full list has to be available."},
+    {"role": "Optional authority (EIP-712 alternative)", "responsibility": "In signature-based variants, signs vouchers so the list need not be published at all."}
+  ],
+  "use_cases": [
+    "Token airdrops and distribution claims (ENS, 1inch-style campaigns)",
+    "Allowlist-gated NFT mints with per-address quotas",
+    "Whitelist access to a launchpad or protocol (guaranteed slots, reduced fees)",
+    "Committed-capital / allowlist allocation in a points or farming programme",
+    "Any access gate whose membership list is too large to store on-chain but small enough to commit to"
+  ],
+  "benefits": [
+    "Storage cost is O(1) regardless of list size — one 32-byte root versus millions in SSTOREs; deployment becomes independent of the number of eligible addresses.",
+    "Verification cost is O(log n): a million-leaf tree needs roughly twenty sibling hashes, so a claim stays cheap.",
+    "The list itself need not be public; only the root is committed, so an unpublished allowlist is still enforceable.",
+    "Enforceable entirely by the contract — no off-chain check, no API in the trust path for the membership decision.",
+    "Composes with any entitlement type: equal amounts, per-address quotas, tiered allocations, or NFT mint slots."
+  ],
+  "tradeoffs": [
+    "It proves membership, not uniqueness or fairness — the commitment says who is in the list, never why they are in it or that the list was computed correctly.",
+    "The proof-servicing layer is a de facto trusted party in practice: if the front-end cannot produce a proof, the address simply cannot claim.",
+    "Off-chain and on-chain construction must agree on leaf encoding and pair ordering; any divergence makes every proof fail and is invisible until claims start.",
+    "User experience is worse than a plain transfer — users must fetch a proof, and a broken proof server means unclaimable tokens.",
+    "A mutable root is a rug surface: if the root can be changed after claims open, previously valid proofs silently become invalid.",
+    "Proof-length and leaf-format validation are the two places bespoke implementations get exploited; using a maintained library removes most of the risk."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 10,
+    "scalability": 9,
+    "decentralization": 7,
+    "composability": 7,
+    "liquidity": 6,
+    "simplicity": 6,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Second-preimage / leaf-for-node confusion: submitting an internal node as a leaf, which succeeds when a leaf pre-image collides with a sorted internal-node pair (the 64-byte case OpenZeppelin warns about); mitigated by double-hashing leaves.",
+    "Front-running the claim: a watcher sees a pending claim and submits it first — harmless when the leaf binds the claimant address, fatal when the leaf encodes only an amount or index.",
+    "Over-claiming via mismatched leaf fields: if `amount` is taken from calldata while the leaf encoded `account, amount`, a caller can request a different amount for their own leaf.",
+    "Gas griefing with an over-long proof: unbounded `proof.length` allows a valid-but-huge path that burns the claimant's gas budget.",
+    "Root mutation: a mutable `setMerkleRoot` after claims open lets an operator invalidate legitimate proofs or redirect entitlements.",
+    "Missing zero-address / zero-amount checks allowing empty leaves to match an empty proof."
+  ],
+  "mitigations": [
+    "Double-hash leaves (`keccak256(bytes.concat(keccak256(abi.encode(...))))`), and document the exact construction on-chain.",
+    "Encode every field the contract will act on into the leaf — index, account, amount — and derive the leaf in-contract from calldata rather than accepting it.",
+    "Require `proof.length <= MAX_PROOF_DEPTH` and reject `leaf == root` / zero-account cases.",
+    "Make the root immutable (`bytes32 public immutable MERKLE_ROOT`) or, if it must change, version it and migrate with a timelock.",
+    "Set the claimed bitmap (or mapping) before transferring tokens, following checks-effects-interactions.",
+    "Publish the snapshot data and the tree alongside the root so third parties can recompute it and proofs can be generated client-side."
+  ],
+  "audit_checklist": [
+    "Is the leaf double-hashed and does it include the claimant address and every entitlement field?",
+    "Does the contract reconstruct the leaf itself rather than accepting a caller-provided leaf?",
+    "Is proof length bounded, and are zero address / zero amount rejected?",
+    "Is the claim flag set before any external token transfer?",
+    "Is the merkle root immutable after the claim window opens, or versioned with a timelock?",
+    "Does the pair-ordering (sorted pair) convention match between the tree builder and `MerkleProof.processProof`?",
+    "Is a claim deadline enforced and is the unclaimed balance sweepable to a treasury?"
+  ],
+  "related_patterns": ["eip712-typed-data", "meta-transactions-erc2771", "erc3643-compliance", "data-timestamping", "erc998-composable"],
+  "design_principles": [
+    "Commit to a set, not to its contents: a single root replaces an unbounded list with an O(1) storage commitment.",
+    "Verify membership, never authorisation — the tree proves who is in the list, nothing about merit or correctness.",
+    "Bind the claim to the claimant so a front-runner gains nothing.",
+    "Make the claim path stateless: proof-in, entitlement-out, with no server in the trust path."
+  ],
+  "best_practices": [
+    "Use OpenZeppelin's `MerkleProof.verify` / `verifyCalldata` and `BitMaps` rather than a hand-written loop.",
+    "Document the leaf construction in the contract source so integrators can regenerate proofs independently.",
+    "Publish the full tree and snapshot data (repo or IPFS) so users can build their own proofs if your API disappears.",
+    "Combine with ERC-2771 for gasless claims, and consider an EIP-712 voucher variant when the list must stay private.",
+    "Add a claim deadline and a sweep function for unclaimed allocation; it is standard in real distributions."
+  ],
+  "ecosystem": [
+    "OpenZeppelin Contracts `MerkleProof` (verify / verifyCalldata / multiproof) and `BitMaps` for claim tracking",
+    "ENS airdrop MerkleDistributor (137,000 addresses, ~90k gas per claim)",
+    "Uniswap MerkleDistributor (immutable root, keccak256(index, account, amount) leaves, isClaimed/_setClaimed bitmap)",
+    "Signature-based alternative: OpenZeppelin EIP-712 vouchers with an on-chain nonce",
+    "Gasless variants built on ERC2771Context (relayer-submitted claims)"
+  ],
+  "references": [
+    "Juliette Chevalier, OpenZeppelin's MerkleProof Utility: A Deep Dive, 2025 — https://www.juliet.tech/blog/merkleproof-deep-dive",
+    "ChainScore Labs, How to Set Up a Governance Token Claim with Merkle Proofs (leaf construction, ENS-scale economics, proof-depth checks), 2025 — https://chainscorelabs.com/guides/governance-operations-architecture/governance-token-design/how-to-set-up-a-governance-token-claim-process-with-merkle-proofs",
+    "Obinna Franklin Duru, MerkleAirdrop.sol (immutable root, BitMaps claim tracking, MAX_PROOF_DEPTH, ERC2771Context), 2025 — https://github.com/obinnafranklinduru/tailored-airdrop/blob/main/src/MerkleAirdrop.sol",
+    "OpenZeppelin Contracts, MerkleProof.sol (sorted-pair commutative hashing, verify/verifyCalldata/multiproof, 64-byte leaf warning) — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/v5.6.1/contracts/utils/cryptography/MerkleProof.sol",
+    "Uniswap, merkle-distributor (MerkleDistributor.sol + second-preimage discussion, issue #35) — https://github.com/Uniswap/merkle-distributor",
+    "Self Labs, example Airdrop.sol (MerkleProof.verify with index/account/amount leaf), 2025 — https://github.com/selfxyz/self/blob/main/contracts/contracts/example/Airdrop.sol"
+  ],
+  "version": "1.0.0"
+}

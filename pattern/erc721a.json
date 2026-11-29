@@ -1,0 +1,111 @@
+{
+  "name": "erc721a",
+  "aliases": ["azuki-erc721", "lazy-initialization-nft", "batch-mint-nft"],
+  "category": "token-standard",
+  "layer": "nft",
+  "context": "The OpenZeppelin reference ERC-721 writes one ownership slot per minted token, so a 10,000-token mint costs roughly 10,000 cold SSTOREs and can exceed the block gas limit outright. ERC-721A is Azuki's rewrite of the same interface: it keeps full IERC721 compliance while making a batch mint of N tokens cost the same as minting one, by deferring per-token ownership initialisation until the first transfer. It was released open source after the Azuki mint of 8,700 tokens in January 2022 and became the de facto default for large drops.",
+  "mechanism": "Ownership is stored in `_packedOwnerships`, a slot per token holding an address plus bit-packed flags (whether the next slot is initialised, burn status, start timestamp). Crucially, a slot that has never been written is *implicitly* owned by whoever owns the preceding slot, so `_packedOwnershipOf(tokenId)` walks backwards from the queried token ID decrementing until it finds an explicitly written owner — inheritance is computed, not stored. A batch mint therefore performs exactly three SSTOREs regardless of quantity: the starting token's slot, the recipient's balance, and `_currentIndex`. Balances are deliberately kept in a mapping (`_packedAddressData`) rather than derived by summing ownership slots; dropping it would save a little gas but make `balanceOf` O(n), and Azuki judged on-chain interoperability more valuable than that saving. Ownership writes are *lazy per address*: Alice who mints #100-102 and Bob who mints #103-104 each write one slot, and the remaining tokens in Alice's run inherit. The first transfer of an uninitialised slot pays the deferred cost (two extra SSTOREs and five extra SLOADs); every later transfer is normal, and cost converges to O(1) as the collection circulates. `_mintERC2309` emits a single ERC-2309 `ConsecutiveTransfer` instead of N `Transfer` events, is capped at 5000 tokens per call on-chain, and is only valid inside the constructor.",
+  "invariants": [
+    "Token IDs are minted sequentially from `_startTokenId()`; only IDs greater than `_sequentialUpTo()` may be spot-minted.",
+    "An uninitialised ownership slot inherits its owner from the preceding slot — a zero address in an uninitialised slot means 'inherit', not 'burned'.",
+    "A burned token must have its slot explicitly flagged as burned, otherwise the walk-back would resurrect the previous owner.",
+    "`_startTokenId()` and `_sequentialUpTo()` must never change after minting begins.",
+    "A `Transfer` event is emitted for every minted token even though ownership is only lazily written.",
+    "`_mintERC2309` may only be called during construction; calling it later makes the contract non-compliant with ERC-721.",
+    "An owner cannot hold more than `2**64 - 1` tokens, enforced by the uint64-packed balance."
+  ],
+  "participants": [
+    {"role": "Collection contract", "responsibility": "Extends ERC721A and decides mint price, quantity limits and sale phase logic."},
+    {"role": "Minter", "responsibility": "Calls `_mint`/`_mintERC2309` with a quantity and receives a near-constant gas cost."},
+    {"role": "First transferee", "responsibility": "Pays the deferred initialisation cost when moving a lazily-initialised token."},
+    {"role": "Indexer / marketplace", "responsibility": "Must handle ERC-2309 ConsecutiveTransfer events or fall back to `ownerOf` for uninitialised slots."}
+  ],
+  "use_cases": [
+    "Large public mints where per-token SSTOREs would exceed the block gas limit",
+    "Punk-style launches where hundreds or thousands of tokens must mint in one transaction",
+    "Gas-sensitive collections where the mint fee is user-facing and materially affects accessibility",
+    "Collections without enumeration needs, where the Enumerable write overhead is pure waste"
+  ],
+  "benefits": [
+    "A batch mint costs three SSTOREs regardless of quantity — 10,000 tokens mint for roughly the price of one under a naive implementation.",
+    "Eliminates the block gas limit as a constraint on collection size, since mint cost is O(1) in quantity.",
+    "Full IERC721 compliance: `Transfer` events are still emitted per token, so existing marketplaces work unchanged.",
+    "The balance mapping keeps `balanceOf` O(1) and on-chain, preserving interoperability rather than pushing state to an indexer.",
+    "ERC-2309 support in the constructor lets indexers process huge mints as a single event instead of thousands.",
+    "The minting cost is now independent of quantity, which lets a project set a flat, predictable mint price."
+  ],
+  "tradeoffs": [
+    "Deferred writes mean the *first* transfer of a token is more expensive — total cost is higher if the collection is never circulated, lower if it is.",
+    "`ownerOf` is not a simple mapping read; it walks backwards through uninitialised slots, so read costs and gas estimation are higher and the code must handle the walk explicitly.",
+    "`_mintERC2309` is capped at 5000 tokens per call on-chain (`_MAX_MINT_ERC2309_QUANTITY_LIMIT`), so larger constructor batches must loop or fall back to `_mint`.",
+    "The uint64-packed balance caps an owner at `2**64 - 1` tokens, and `_sequentialUpTo()` splits sequential IDs from the spot-mint range, which must be chosen at deployment.",
+    "Substituting ERC-2309 `ConsecutiveTransfer` for `Transfer` outside construction makes the contract non-compliant, and the constructor-only constraint is easy to violate in a refactor.",
+    "Smart contract wallets that receive via `_safeMint` are called back once per token, so a huge mint to a contract still costs N callback invocations.",
+    "Anyone reasoning about the raw storage layout must understand the implicit-inheritance rule; audits and integrations that assume a plain owner mapping will misread the contract."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 10,
+    "scalability": 9,
+    "decentralization": 9,
+    "composability": 8,
+    "liquidity": 7,
+    "simplicity": 5,
+    "privacy": 3
+  },
+  "known_attacks": [
+    "Reentrancy during `_safeMint` to a contract recipient: the receiver is called once per token and can re-enter mid-loop. ERC721A guards by re-reading `_currentIndex` after the loop and reverting if it moved.",
+    "Indexing blind spots: indexers that only subscribe to `Transfer` and not ERC-2309 `ConsecutiveTransfer` will show a collection as nearly empty after a large constructor mint.",
+    "Spot-mint confusion: IDs above `_sequentialUpTo()` can be re-minted after a burn, so supply-uniqueness assumptions that hold for sequential IDs do not hold globally.",
+    "Gas estimation failures for wallets that simulate the first transfer of an uninitialised token without accounting for the deferred SSTOREs.",
+    "Collateral and wrapper mispricing if an integrator prices the collection by enumerating storage rather than tracking events."
+  ],
+  "mitigations": [
+    "Keep `_startTokenId()` and `_sequentialUpTo()` immutable after construction — override them as constants, not as configurable state.",
+    "Never call `_mintERC2309` outside the constructor; use `_mint` for runtime mints so `Transfer` events stay complete.",
+    "Bound mint quantity per transaction so per-token receiver callbacks stay predictable.",
+    "Preserve the `_currentIndex` re-entrancy guard in `_safeMint` — removing it opens a reentrancy path through `onERC721Received`.",
+    "Use `_initializeOwnershipAt(index)` to pre-initialise a batch when a very large first transfer would otherwise be unusually expensive.",
+    "Document the implicit-inheritance storage model in the repo so integrators and auditors do not assume a plain owner mapping.",
+    "Expose `_sequentialUpTo` decisions at deployment time; changing them later breaks ID ordering assumptions held by marketplaces."
+  ],
+  "audit_checklist": [
+    "Is the `_currentIndex` check after the `_safeMint` loop intact, preventing reentrancy via `onERC721Received`?",
+    "Are `_startTokenId()` and `_sequentialUpTo()` constants that cannot change post-deployment?",
+    "Is `_mintERC2309` reachable only from the constructor?",
+    "Does `ownerOf` correctly distinguish an uninitialised slot (inherit) from an explicitly burned slot?",
+    "Is the uint64 balance packing safe against an owner exceeding `2**64 - 1` tokens?",
+    "Are `_batchTransferFrom` token IDs validated as strictly ascending?",
+    "Does spot minting reject an ID below or equal to `_sequentialUpTo()`, and correctly allow re-mint of a burned spot ID?",
+    "Have integrators been told to subscribe to ERC-2309 `ConsecutiveTransfer` events?"
+  ],
+  "related_patterns": ["erc721", "erc721-enumerable", "erc721-burnable", "erc6551-tba", "dynamic-nft", "erc1155"],
+  "design_principles": [
+    "Compute what can be inferred — implicit inheritance removes the majority of storage writes without changing the external behaviour.",
+    "Defer cost to first use rather than paying it eagerly for every token.",
+    "Preserve standards compliance exactly, so no integration is required to adopt the optimisation.",
+    "Keep O(1) reads on-chain; do not trade interop for a marginal gas saving."
+  ],
+  "best_practices": [
+    "Cap the per-transaction mint quantity even though gas is now O(1), because per-token receiver callbacks are not.",
+    "Use `_mintERC2309` in the constructor for a huge initial batch, and `_mint` everywhere else.",
+    "Call `_initializeOwnershipAt(index)` to pre-initialise when you know a large batch will move soon.",
+    "Override `_sequentialUpTo()` deliberately if spot mints are required; the default is the full uint256 range.",
+    "Do not combine ERC721A with an Enumerable-style extension without re-checking the write-cost assumption it was built on.",
+    "Verify that your indexer consumes both `Transfer` and ERC-2309 `ConsecutiveTransfer` before launch."
+  ],
+  "ecosystem": [
+    "chiru-labs/ERC721A — the reference implementation",
+    "Azuki, which released the implementation publicly in January 2022",
+    "ERC-2309 consecutive transfer extension used for constructor-time batch mints",
+    "Widely used as the default ERC-721 base for large PFP and launch collections"
+  ],
+  "references": [
+    "Azuki (chiru-labs), ERC721A — Improved ERC721 implementation with gas savings for batch mints, 2022 — https://github.com/chiru-labs/ERC721A",
+    "Azuki (chiru-labs), ERC721A Design Notes, 2022 — https://github.com/chiru-labs/ERC721A/blob/main/docs/design.md",
+    "Azuki, Introducing ERC721A: an improved ERC721 implementation, 2022 — https://www.azuki.com/erc721a",
+    "William Entriken, Dieter Shirley, Jacob Evans, Nastassia Sachs, ERC-721: Non-Fungible Token Standard, 2018 — https://eips.ethereum.org/EIPS/eip-721",
+    "Sean Papanikolas, ERC-2309: ERC-721 Consecutive Transfer Extension, 2019 — https://eips.ethereum.org/EIPS/eip-2309"
+  ],
+  "version": "1.0.0"
+}

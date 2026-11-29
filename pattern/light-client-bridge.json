@@ -1,0 +1,130 @@
+{
+  "name": "light-client-bridge",
+  "aliases": ["on-chain-verified-bridge", "header-verified-bridge", "trust-minimised-bridge", "ibc-light-client", "consensus-verified-relay"],
+  "category": "bridge",
+  "layer": "bridge",
+  "context": "Every bridge has to answer one question: who says the deposit happened on the source chain? The answer is the whole security model, and the two possible answers are a trusted set and a verified consensus. A guardian or validator set answers it by attestation: a quorum signs a message, the destination trusts the quorum, and the security is exactly 'the quorum does not collude'. That is a real, deployable design (Wormhole, and the messenger layer CCIP and LayerZero both add) but it is trust where the word is usually avoided, and it fails in a specific way: a compromised quorum mints unbacked assets, and the loss is total rather than proportional. The light-client bridge answers differently — it runs the source chain's *own consensus verification* as on-chain code. IBC's 07-Tendermint client, the oldest and most deployed, stores not headers but a compressed consensus state: the `AppHash` that commits to counterparty state, the hash of the next validator set so the next update has a root of trust to chain from, and the block timestamp. Anyone can submit a header carrying the validator set and enough signed votes to pass Tendermint's skipping verification (`verifyCommitLightTrusting`: a trust-level share of the trusted set must have signed the new commit), and the client stores a new consensus state. The destination chain therefore does not trust a bridge operator; it trusts the source chain's consensus maths, re-executed locally. The cost is that the destination chain must be able to afford it — and IBC's answer is that it stores three fields rather than a full header, precisely so it can.",
+  "mechanism": "Four steps, repeated per update. (1) The client keeper's `UpdateClient` receives a `ClientMessage` — for 07-tendermint, a `Header` carrying the signed header (height, timestamp, commitment root, current and next validator-set hashes, validator commits), the validator set itself, plus a `TrustedHeight` and trusted validator set to update from. (2) `VerifyClientMessage` dispatches to `verifyHeader`, which checks the trusted fields against the stored consensus state (trusted set must hash to `nextValidatorsHash`, same revision, header newer than trusted height) and then runs a single CometBFT `light.Verify` step: `verifyCommitTrusting` requires a trust-level share of the trusted set to have signed the new commit, and `verifyCommitFull` requires >2/3 of the header's own set. (Off-chain light clients bisect *heights* — fetching intermediate headers when a long skip will not verify directly — but each on-chain update is one such step.) (3) `CheckForMisbehaviour` runs a cheap predicate *after* verification and *before* any state is written: if a consensus state already exists at this height and differs, the chain forked and the evidence is already in hand; or if the header's timestamp is not strictly between its neighbouring consensus states, time monotonicity is violated. Either result routes to `UpdateStateOnMisbehaviour`, which sets `frozen_height` and makes `Status()` return something other than `Active`, stopping packet flow in both directions until governance recovers the client (e.g. ibc-go `MsgRecoverClient` with a substitute client) or out-of-band social consensus resolves it. (4) Otherwise the header is *compressed* by `UpdateState`: not stored as a header, but reduced to the consensus state (AppHash + next validator-set hash + timestamp), because those are the only three things needed to prove counterparty key/value pairs and to serve as the next update's root of trust. Security then reduces to the counterparty staying Byzantine-fault-tolerant: the client's trust level is the BFT threshold, and if the malicious validator subset exceeds it, the client can be convinced of an invalid block — which is why misbehaviour evidence is accepted from any off-chain actor and why freezing is the response rather than rejecting the header.",
+  "invariants": [
+    "The trusted period must expire: a header older than `trusting_period` is rejected, which bounds how long a stale consensus state can be replayed",
+    "`max_clock_drift` (10 seconds in the ibc-go test defaults) bounds how far ahead of local time a header's BFT time may be",
+    "Timestamps must be strictly monotonic across consensus states — the misbehaviour predicate turns a non-increasing timestamp into a freeze, not a rejection",
+    "A misbehaviour freeze must be irreversible through the light client itself: ordinary updates cannot unfreeze it, and recovery is a governance action (ibc-go `MsgRecoverClient` with a substitute client) or wider out-of-band social consensus",
+    "Every proof is verified against the ICS-23 proof-specs and ICS-24 commitment paths committed in the client state; a proof from an unverifiable path must fail rather than fall through",
+    "Two headers at the same height both of which the client would have accepted *is* the misbehaviour definition — the client must be willing to accept that evidence from anyone"
+  ],
+  "participants": [
+    {"role": "Relayer (permissionless)", "responsibility": "Submits headers and packets; carries no special right. Anyone may relay, which is what removes the operator trust assumption."},
+    {"role": "Light client on the destination chain", "responsibility": "Stores the compressed consensus state, runs the CometBFT skipping verification (`light.Verify` per update), and answers proof queries."},
+    {"role": "Counterparty chain", "responsibility": "Its consensus rules are the security assumption; its validator set defines the trust threshold."},
+    {"role": "Connection / channel layer", "responsibility": "Plugs the client into packet flow, so a frozen client stops messages rather than corrupting them."},
+    {"role": "Misbehaviour reporter", "responsibility": "Any off-chain actor; supplies conflicting headers or fork evidence that freezes the client."},
+    {"role": "Governance / social consensus", "responsibility": "Decides what to do after a freeze — the one step the light client cannot perform itself."}
+  ],
+  "use_cases": [
+    "Connecting chains whose consensus algorithms are both supported by an on-chain light client (IBC between Cosmos chains)",
+    "Trust-minimised token transfer where the alternative is accepting that a guardian quorum can forge deposits",
+    "Message passing that must continue to be provable after a governance compromise, because proof of the counterparty's state is independent of the messenger's keys",
+    "Base for generalising to other consensus types — the same client interface is implemented for other consensus algorithms",
+    "Canonical example of the pattern's *detectable* failure mode: when the counterparty equivocates inside the trust window, the light client does not steal, it freezes — a bounded and recoverable loss. A total >2/3 takeover producing a single chain is undetectable by the client"
+  ],
+  "avoid_when": [
+    "The source chain's consensus cannot be verified cheaply enough on the destination chain, or no light client exists for it — a header-chain bridge then needs a trusted intermediary anyway",
+    "The destination chain cannot guarantee at least one relayed update per trusting period: an expired client stops verifying packets until governance recovers it",
+    "Throughput demands exceed what on-chain signature verification plus proof verification can absorb",
+    "You need instant finality semantics; the light client gives you the counterparty's finality, which may be probabilistic",
+    "A single failure freezes everything: if availability matters more than trust minimisation, a quorum-and-slashing design degrades differently"
+  ],
+  "anti_patterns": [
+    "Calling it trustless and then trusting a relayer to only submit valid headers — relayers are permissionless and must be treated as hostile, with the client as the only defence",
+    "Storing full headers when only the consensus state (AppHash, next validator-set hash, timestamp) is needed, which makes on-chain verification expensive enough that teams skip verification instead",
+    "Setting `trusting_period` at or above the counterparty's real unbonding period — the spec requires it strictly below, and ADR-026 recommends 2/3 of the unbonding period, because validators can equivocate costlessly once unbonded",
+    "Treating a misbehaviour report as an invalid-header report: freezing is correct and rolling back the state is not",
+    "Bypassing the substitute-client recovery path: letting governance hand-edit the trusted height or validator set after a fork instead of going through `MsgRecoverClient`, which silently un-freezes a chain that equivocated without the voting-period safety window",
+    "Reimplementing the header check as a naive 'check all votes' loop instead of the spec's two-stage verify (trusting check against the trusted set, full commit check against the header's own set), or dropping either stage because it is easier to write"
+  ],
+  "known_attacks": [
+    "Supermajority safety break on the counterparty: if the malicious subset exceeds the client's trust level, the client can be convinced of an invalid block; and if a >2/3 cabal produces a single chain with no competing fork, there is no detectable misbehaviour at all — misbehaviour evidence only freezes the client when conflicting headers exist",
+    "Equivocating fork inside the trusting period: malicious validators double-sign two headers at one height and the client follows the attacker's fork; this is why `verifyHeader` uses Tendermint's own skipping verification and why conflicting headers are freezable misbehaviour evidence",
+    "Freeze griefing / censorship attack: submitting convincing misbehaviour evidence freezes the client at an attacker-chosen height, denying service to legitimate traffic",
+    "Client-state poisoning via a malicious relayer: submitting a header that is valid but from an unexpected validator set, if the trust threshold is misconfigured",
+    "Trusting-period abuse: an old but not-yet-expired consensus state being replayed to accept a stale proof",
+    "Data availability attack on the counterparty: not prevented by the bridge at all — the bridge can only attest to whatever header the counterparty's DA layer makes available"
+  ],
+  "mitigations": [
+    "Set `trusting_period` below the counterparty's real unbonding period so forks become detectable within the window",
+    "Verify with the counterparty's own algorithm (`verifyHeader` → CometBFT `light.Verify`: trusting check plus full commit check), not a convenient subset, and treat the spec as normative",
+    "Accept misbehaviour evidence from any reporter and make the freeze irreversible to ordinary updates; recovery is a governance action (`MsgRecoverClient` with a substitute client)",
+    "Monitor clock drift and header-age; stale and future headers are the cheapest signal that something is wrong",
+    "Keep the light client and the connection layer separate so a freeze halts packets cleanly instead of corrupting state",
+    "Document the counterparty's BFT assumption and the implied trust level as part of the bridge's security model"
+  ],
+  "audit_checklist": [
+    "Does `verifyHeader` check the trusted fields (trusted set hashes to `nextValidatorsHash`, same revision, increasing height) and run both the trusting check and the full commit check?",
+    "Does `CheckForMisbehaviour` run before any state write, and does a detected fork actually freeze the client?",
+    "Is the freeze irreversible through ordinary updates — recoverable only via the governance recovery path (`MsgRecoverClient` with a substitute client), waiting for misbehaviour evidence to expire so the client is not refrozen?",
+    "Is `trusting_period` strictly below the counterparty's unbonding period (2/3 per ADR-026), and is `max_clock_drift` a small clock-skew bound rather than a second trust window?",
+    "Are proof paths and proof-specs committed to the client state, and are unknown paths rejected rather than ignored?",
+    "Is the relayer treated as untrusted — can an adversary's header be accepted and what happens if it is?",
+    "Does a frozen client halt all verification (`VerifyMembership`/`VerifyNonMembership` as well as updates), and is the off-chain relayer's behaviour defined for a frozen client?",
+    "Is the stored state minimal (consensus state) rather than full headers, keeping verification affordable?"
+  ],
+  "related_patterns": ["wormhole-messaging", "ccip-messaging", "layerzero-omnichain", "optimistic-rollup", "on-chain-aggregation"],
+  "design_principles": [
+    "The counterparty's consensus, re-executed locally, is the only acceptable root of trust for a bridge",
+    "Compress the stored state to what is provably needed — a smaller state keeps verification affordable enough to actually perform",
+    "Store a chain of consensus states so each update has a root of trust without re-verifying all history",
+    "Fail closed: freeze on equivocation, recover only via governance with a substitute client, never roll back on-chain",
+    "Relayers are transport, not authority — permissionlessness is what removes the operator from the trust graph",
+    "Keep proofs, headers and message delivery orthogonal; each has its own verification cost and its own trust story"
+  ],
+  "best_practices": [
+    "Set `trusting_period` to 2/3 of the counterparty's unbonding period (ADR-026), never at or above it",
+    "Implement the counterparty's verification exactly as its spec defines; never a convenient subset",
+    "Make misbehaviour submission permissionless and gas-cheap so honest reporters are not priced out",
+    "Treat freeze as a designed outcome with a documented operational runbook, not as an error path",
+    "Version the client state layout so an upgraded client can still verify against older consensus states",
+    "Monitor per-client: last update height, header age, clock drift and freeze status",
+    "Document the BFT trust threshold alongside the bridge, because it is the pattern's only real assumption"
+  ],
+  "ecosystem": [
+    "IBC 07-Tendermint light client",
+    "ibc-go modules/light-clients/07-tendermint",
+    "ICS-07 Tendermint Client specification",
+    "ICS-23 generalised Merkle proof format"
+  ],
+  "benefits": [
+    "Trust is minimised toward the source chain's own consensus guarantees, not toward a bridge operator's key set",
+    "Permissionless: relayers can be replaced, censored or run in parallel without affecting the security argument",
+    "A compromise of the bridge's own keys does not let an attacker forge a deposit, because deposits require a counterparty consensus state",
+    "A fork produces a bounded, recoverable outcome (freeze) rather than an unbounded one (unbacked minting)",
+    "Freeze and recovery are auditable: the on-chain state records exactly which height stopped being trusted"
+  ],
+  "tradeoffs": [
+    "On-chain verification cost is real and paid on every update; chains with expensive signature verification must use a different client",
+    "Requires a trusting/unbonding window, so the bridge is only as responsive as the counterparty's finality and slashing parameters",
+    "Every new counterparty consensus algorithm needs a new light-client implementation and an ongoing audit surface",
+    "A misbehaviour report is a denial-of-service vector: anyone can freeze the client if the evidence is convincing",
+    "When the counterparty's BFT threshold is exceeded, detection is not guaranteed: a clean single-chain takeover is invisible to the client, and only an equivocating fork produces the recoverable freeze",
+    "The destination chain must host and version the client state, so cross-chain feature support becomes a destination-chain maintenance problem"
+  ],
+  "quality_attributes": {
+    "security": 9,
+    "cost_efficiency": 4,
+    "scalability": 4,
+    "decentralization": 9,
+    "composability": 7,
+    "liquidity": 5,
+    "simplicity": 4,
+    "privacy": 5
+  },
+  "references": [
+    "Cosmos IBC, 07-Tendermint Client specification (ICS-007) — header fields, Misbehaviour {h1,h2}, verifyClientMessage, verifyHeader and checkForMisbehaviour, https://github.com/cosmos/ibc/blob/main/spec/client/ics-007-tendermint-client/README.md",
+    "Cosmos Docs, Tendermint Light Client overview — 'IBC does not store full header. Instead it stores only the information it needs to prove verification of key/value pairs ... (i.e. the header AppHash) and the information necessary to use the consensus state as the next root of trust', https://docs.cosmos.network/ibc/latest/light-clients/tendermint/overview",
+    "Cosmos Docs, Handling Updates and Misbehaviour — the VerifyClientMessage → CheckForMisbehaviour → UpdateStateOnMisbehaviour flow and the requirement to freeze so Status() no longer returns Active, https://docs.cosmos.network/ibc/v7.8.x/light-clients/developer-guide/updates-and-misbehaviour",
+    "ibc-go, modules/light-clients/07-tendermint/misbehaviour_handle.go — CheckForMisbehaviour (duplicate height, BFT time violation), verifyMisbehaviour, https://github.com/cosmos/ibc-go/blob/main/modules/light-clients/07-tendermint/misbehaviour_handle.go",
+    "Tendermint Core, Light Client Specification / Core Verification — accuracy and completeness, the bisection-based verification, failure model and unbonding-period assumption, https://docs.tendermint.com/master/spec/light-client/verification",
+    "ibc-go ADR-026, IBC Client Recovery Mechanisms — `MsgRecoverClient` governance recovery of frozen/expired clients via a substitute client, and the 2/3-of-`UnbondingPeriod` trusting-period rule, https://github.com/cosmos/ibc-go/blob/main/docs/architecture/adr-026-ibc-client-recovery-mechanisms.md"
+  ],
+  "version": "1.0.0"
+}

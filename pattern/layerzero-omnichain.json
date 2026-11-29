@@ -1,0 +1,108 @@
+{
+  "name": "layerzero-omnichain",
+  "aliases": ["oapp", "omnichain-messaging", "endpointv2", "uln", "lz-oapp"],
+  "category": "bridge",
+  "layer": "bridge",
+  "context": "A cross-chain application needs one contract per chain that share state — an omnichain fungible token whose supply moves between chains, an NFT that is bridged, a game whose inventory spans chains — and the cross-chain plumbing keeps changing. Each new bridge integration is a bespoke message format, a bespoke verification mechanism and a bespoke retry story. LayerZero's Omnichain Application standard replaces that with a fixed four-party architecture: the OApp (application contract on each chain), the Endpoint V2 (per-chain entry point that assigns nonces, builds packets and emits events), Decentralized Verifier Networks (DVNs, which attest a packet was really sent on the source chain) and Executors (who deliver and execute it on the destination). The application only writes `send` and `_lzReceive`; everything else is configured per pathway.",
+  "mechanism": "A message moves in four phases. (1) The OApp's `send()` performs only local state change and message encoding, then calls `_lzSend`, which forwards `MessagingParams` to `EndpointV2.send`; the Endpoint resolves the send library for `(sender, dstEid)` — a per-OApp override or the default — and invokes it. (2) The Endpoint computes the next outbound nonce for `(sender, dstEid, receiver)`, builds a `Packet{nonce, srcEid, sender, dstEid, receiver, guid, message}` where `guid = GUID.generate(nonce, eid, sender, dstEid, receiver)`, and the send library serialises it into an `encodedPacket` and returns a `MessagingFee{nativeFee, lzTokenFee}`. The Endpoint asserts the supplied fees cover the quote, emits `PacketSent(encodedPacket, options, sendLibrary)` — the single event off-chain infrastructure listens to — refunds any excess to a caller-supplied address, and returns a `MessagingReceipt{guid, nonce, fee}`. Underpayment reverts. (3) Paid DVNs observe the event and submit attestations to the destination chain's receive library (ULN302 by default); once the configured DVN set and block-confirmation threshold are satisfied, the receive library calls `EndpointV2.verify(origin, receiver, payloadHash)`, which checks the caller is a valid receive library for the pathway before inserting the payload hash into the inbound channel. Peer registration is enforced later, by the OApp in `lzReceive`. (4) An Executor calls `EndpointV2.lzReceive`, which first clears the payload — preventing reentrancy and double execution — then invokes the OApp's `lzReceive` with the executor as caller and untrusted `extraData`; the OApp entry is only callable by the Endpoint and only succeeds if `_origin.sender == peers[_origin.srcEid]`. Horizontal composability is layered on top: during `_lzReceive` the OApp may call `EndpointV2.sendCompose(to, guid, index, message)`, producing a second, independent packet handled by an `ILayerZeroComposer` at `lzCompose`, with per-index gas and value options.",
+  "invariants": [
+    "The Endpoint is the only caller of `lzReceive`, and it only succeeds when `_origin.sender` equals the registered peer for `_origin.srcEid`.",
+    "Outbound nonces are monotonic per `(sender, dstEid, receiver)`; the GUID derived from nonce + endpoints + addresses uniquely identifies a packet.",
+    "The payload is cleared before external execution, so `lzReceive` cannot be re-entered for the same packet.",
+    "Supplied fees must cover the quoted `MessagingFee`; underpayment reverts, and any excess is refunded to the caller-supplied address.",
+    "Each pathway is configured on both ends — send config (DVNs + Executor) on the source chain and receive config (DVN set) on the destination — and the two must match; changing a config does not affect in-flight packets already verified.",
+    "Sending from the same address on two chains produces different packets (srcEid differs) and therefore different GUIDs — cross-chain replay of a packet is impossible."
+  ],
+  "participants": [
+    {"role": "OApp (source)", "responsibility": "Applies local state change, encodes the message and pays the messaging fee."},
+    {"role": "Endpoint V2 (per chain)", "responsibility": "Owns nonces, packet construction, send/receive library routing, composer queue and the delegate-authority configuration surface."},
+    {"role": "DVN", "responsibility": "Independently observes the source chain and submits verification attestations to the destination chain's receive library; multiple DVNs can be configured per pathway."},
+    {"role": "Executor", "responsibility": "Delivers the verified packet by calling lzReceive with caller identity and extraData, executing it within configured gas."},
+    {"role": "OApp (destination) / Composer", "responsibility": "Validates origin, decodes, applies business logic, and may forward a composed message."}
+  ],
+  "use_cases": [
+    "Omnichain fungible tokens (OFT) whose supply is burned/minted across chains",
+    "Omnichain NFTs (ONFT) bridged between chains",
+    "DeFi protocols with a per-chain deployment sharing a single liquidity and accounting model",
+    "Cross-chain governance or messaging where the sender and receiver are the same contract address on each chain",
+    "Any application that wants to swap its cross-chain provider without rewriting its business logic"
+  ],
+  "benefits": [
+    "Application code is chain-agnostic: `send` and `_lzReceive` are the same on every chain, so supporting a new chain is a deployment task.",
+    "Security is configurable per pathway — the destination chooses which DVNs must attest and how many confirmations are required, and different pathways can have different trust thresholds.",
+    "Packet identity is explicit and verifiable: nonce + endpoint IDs + addresses give a GUID that off-chain infrastructure and contracts both reason about.",
+    "Composability in both directions: vertical (nested `_lzSend` inside `_lzReceive`, e.g. ABA ping-pong in one atomic transaction) and horizontal (`sendCompose`/`lzCompose` as a separate packet).",
+    "Fees are quoted on-chain via `quote()`, so integrators can price a cross-chain call without a separate API."
+  ],
+  "tradeoffs": [
+    "Security is economic, not absolute: if you configure a single DVN, that DVN is a liveness and trust dependency; multisig DVN sets and confirmation thresholds are what make it credible.",
+    "Endpoint configuration is the real security surface — `setSendLibrary`, `setReceiveLibrary`, `setConfig` and `setDelegate` can re-route or delay all traffic, so the delegate authority must be tightly scoped.",
+    "Execution-failure recovery is operational: a reverted `lzReceive` reverts the whole delivery transaction (the payload stays verified), so the Executor simply retries, with `lzReceiveAlert` logging failures for monitoring and `skip`/`nilify`/`burn`/`clear` as escape hatches for stuck payloads; `setReceiveLibrary` grace periods exist for library migration, letting in-flight messages verify under the old library during upgrades.",
+    "Fee volatility is a UX problem: messaging fees are quoted at send time and there is a race between quote and execution that can revert the transaction.",
+    "ExtraData from the Executor is untrusted and must be validated by the application — a documented footgun in `lzReceive`.",
+    "Coupling to a specific protocol's Endpoint means the chain must have that Endpoint deployed, and governance of the Endpoint is outside the application's control."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 6,
+    "scalability": 9,
+    "decentralization": 5,
+    "composability": 10,
+    "liquidity": 7,
+    "simplicity": 7,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Endpoint delegate compromise: the OApp's `delegate` may call any endpoint security method; a malicious or compromised delegate can swap send/receive libraries and redirect or block all messages.",
+    "Untrusted Executor extraData: applications that read Executor-supplied fields without validation can be tricked into acting on attacker-chosen execution parameters.",
+    "Composer spoofing: `sendCompose` records per (msg.sender, to, guid, index), but a composer must itself assert both `msg.sender == endpoint` and the trusted OApp (`_from`) — a composer that checks only one is forgeable.",
+    "Fee griefing / quote race: a quote obtained earlier no longer covers the send, causing reverts and stuck UX for naive integrations.",
+    "Single-DVN liveness failure: with one DVN, its outage or censorship halts the pathway entirely.",
+    "Nonce/pathway misconfiguration: registering a peer with the wrong `srcEid` lets a legitimate-looking packet from an unintended chain be accepted."
+  ],
+  "mitigations": [
+    "Configure multisig DVN sets with a meaningful confirmation threshold per pathway; treat the DVN set as the security parameter of the deployment.",
+    "Scope `delegate` narrowly and, where possible, avoid delegating configuration at all; audit every `setConfig`/`setSendLibrary` call.",
+    "In `lzReceive`, assert `msg.sender == endpoint` (via `OAppReceiver`) and `_origin.sender == peers[_origin.srcEid]`; treat `extraData` as untrusted input.",
+    "In composers, assert both `msg.sender == endpoint` and `_from == trustedOApp`, and rely on the Endpoint's compose queue for per-(guid, index) non-reuse (duplicate `sendCompose` reverts; delivered composes are marked received).",
+    "Always call `quote()` immediately before `send` and fund the exact `MessagingFee`, with the refund address able to receive refunds.",
+    "Register peers deliberately per `srcEid` and verify them after deployment."
+  ],
+  "audit_checklist": [
+    "Is `_lzReceive` restricted to the Endpoint and does it verify `_origin.sender` against the registered peer for `_origin.srcEid`?",
+    "Is the delegate authority scoped, and who can change it?",
+    "Is `extraData` validated rather than trusted?",
+    "For composers: are both `msg.sender == endpoint` and the trusted-OApp (`_from`) check present, and is compose-queue reuse prevented by the Endpoint?",
+    "Does every pathway have a DVN set larger than one, and an appropriate confirmation threshold?",
+    "Are send/receive libraries and configs verified after deployment on every supported chain?",
+    "Is the fee quote-to-send gap handled so a price move reverts rather than underpaying?"
+  ],
+  "related_patterns": ["multi-chain-deployment", "create2-deterministic", "ccip-messaging", "wormhole-messaging", "clone-factory-eip1167"],
+  "design_principles": [
+    "Separate application logic from transport: the OApp encodes intent, the Endpoint owns routing and identity.",
+    "Make every packet individually identifiable and verifiable — nonce plus endpoints plus addresses as a GUID.",
+    "Configure security per pathway, not globally, so trust matches the value being moved.",
+    "Clear before you execute: payload invalidation before external calls makes reentrancy structurally impossible."
+  ],
+  "best_practices": [
+    "Inherit `OApp.sol`/`OAppSender`/`OAppReceiver` so Endpoint-only entry and peer validation are enforced rather than reimplemented.",
+    "Use `quoteSendString`-style functions so integrators get an on-chain fee quote instead of guessing.",
+    "Treat the receive-side config (`setConfig`) as part of your security model and review it whenever you add a chain.",
+    "Estimate `lzReceive` gas honestly — budget `addExecutorLzReceiveOption` gas for the `sendCompose` call inside `_lzReceive`, plus a per-index `addExecutorLzComposeOption(index, gas, value)` allowance for each compose leg.",
+    "Publish the DVN set and thresholds per pathway so integrators and auditors can evaluate the trust assumptions."
+  ],
+  "ecosystem": [
+    "LayerZero V2 `EndpointV2` (contract: quote / send / verify / lzReceive / sendCompose / lzCompose, delegates, nonce and messaging-channel state)",
+    "OApp standard: `OApp.sol`, `OAppSender`, `OAppReceiver`, `OAppOptionsType3`, `OptionsBuilder`",
+    "DVNs and Executors as paid, per-pathway off-chain services",
+    "Higher-level primitives built on OApp: OFT (omnichain fungible token), ONFT (omnichain NFT)",
+    "`ILayerZeroComposer` for horizontal composability via composed packets"
+  ],
+  "references": [
+    "LayerZero Labs, OApp Technical Reference (send/transport/receive phases, Endpoint security methods), 2026 — https://docs.layerzero.network/v2/concepts/technical-reference/oapp-reference",
+    "LayerZero Labs, OApp Overview (`_lzSend`/`_lzReceive`, eids, fees, receive config, composability), 2026 — https://docs.layerzero.network/v2/developers/evm/oapp/overview",
+    "LayerZero Labs, EndpointV2.sol (packet construction, GUID, verify, lzReceive payload clearing, delegate authority), 2026 — https://github.com/LayerZero-Labs/LayerZero-v2/blob/main/packages/layerzero-v2/evm/protocol/contracts/EndpointV2.sol",
+    "LayerZero Labs, Design Patterns & Extensions (sendCompose / lzCompose horizontal composability), 2026 — https://docs.layerzero.network/v2/developers/evm/oapp/message-design-patterns"
+  ],
+  "version": "1.0.1"
+}

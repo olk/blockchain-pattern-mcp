@@ -1,0 +1,109 @@
+{
+  "name": "sidechain-validator",
+  "aliases": ["sidechain", "validator-set-security", "pos-sidechain", "sovereign-chain"],
+  "category": "l2-scaling",
+  "layer": "scaling-l2",
+  "context": "A rollup derives its security from the settlement chain: it posts data and proofs there, and L1 enforces correctness. That inheritance costs compatibility — a rollup must either run a modified VM or accept a proving system that constrains what it can execute. A sidechain makes the opposite trade: it runs a full, independent blockchain with its own validator set and consensus, connected to the parent chain only by a bridge. In exchange for giving up L1-verified state, it gets full execution freedom, fast finality with no challenge window, and the ability to run a different consensus or a sovereign validator set. The price is the security of the validator set and, critically, of the bridge.",
+  "mechanism": "A sidechain has its own genesis block, its own consensus (commonly a BFT engine or Tendermint-style finality), and its own validators who stake a sidechain token. Users bridge by locking an asset in a contract on the parent chain and having the corresponding representation minted on the sidechain; unwinding burns the representation and releases the escrow. Because the parent chain cannot verify the sidechain's state, the bridge is the trust boundary: it accepts an attestation from the sidechain's validator set and acts on it. Polygon PoS is the canonical example — Heimdall checkpoints (a Merkle root over the hashes of a Bor block interval, not a state root) anchor the bridge on Ethereum, and a security-council-style guardian multisig (commonly reported as 5-of-8; exact threshold not re-verified against on-chain state here) can pause the bridge. The security property that distinguishes a sidechain from a rollup is therefore precise: rollup state validity is enforced by L1 consensus, while sidechain state validity is enforced by an honest-majority assumption over a validator set that is typically much smaller and economically distinct from the parent's.",
+  "invariants": [
+    "The bridge MUST NOT mint or release more value than it holds in escrow; a compromised validator set must not be able to drain the parent-chain contract.",
+    "The validator set's economic security must be a conscious, documented choice — it is the entire trust model.",
+    "Withdrawals from the sidechain MUST depend only on the sidechain's finality, which may be probabilistic or BFT, not on a parent-chain challenge window.",
+    "Guardian/multisig keys used for emergency pausing MUST be held by a body whose composition is disclosed and whose actions are monitored.",
+    "A validator set must not be able to validate both a deposit and its conflicting withdrawal — the checkpointing mechanism must prevent double-finality."
+  ],
+  "participants": [
+    {"role": "Sidechain validators", "responsibility": "Run full nodes, participate in consensus, stake the sidechain token, and attest to bridge withdrawals."},
+    {"role": "Sequencer / proposer", "responsibility": "Orders transactions and produces blocks under the sidechain's consensus rules."},
+    {"role": "Parent-chain escrow / bridge contract", "responsibility": "Custodies deposited assets and acts on validator attestations."},
+    {"role": "Guardian multisig", "responsibility": "Emergency pause and, depending on the design, an additional signing role on withdrawals."},
+    {"role": "Users", "responsibility": "Bridge assets and accept that sidechain finality is not L1 finality."}
+  ],
+  "use_cases": [
+    "Applications needing a consensus or VM the parent chain cannot support (Polygon PoS, BNB Smart Chain, Cosmos-style chains)",
+    "High-throughput consumer chains where a seven-day withdrawal window is unacceptable",
+    "Chains requiring sovereign validator sets for regulatory or jurisdictional reasons",
+    "Protocols that need fast finality for internal accounting"
+  ],
+  "benefits": [
+    "No challenge period: finality is fast and deterministic under BFT consensus.",
+    "Full execution freedom — the sidechain can change its VM, gas schedule, or consensus without L1 approval.",
+    "Independent fee market and possibly its own gas token, giving the chain monetary sovereignty.",
+    "Lower architectural complexity than a rollup: no proving system, no dispute game, no data-availability sampling.",
+    "Lower operational cost, since data is not posted to the parent chain."
+  ],
+  "tradeoffs": [
+    "Security is bounded by the validator set's economic stake, not by the parent's consensus — a much stronger assumption than 1-of-N honesty.",
+    "Bridge attacks are existential: compromising a validator majority mints unbacked assets and drains the parent escrow, which is exactly what happened to the Ronin bridge.",
+    "Lower security budget and smaller validator count than the parent chain.",
+    "Users must understand that a sidechain is not secured by Ethereum, a distinction routinely blurred by marketing.",
+    "Cross-chain composability requires trusting the bridge twice, since a message crossing two sidechains inherits the weaker link.",
+    "No automatic forced exit — there is no L1-verified state to escape to."
+  ],
+  "quality_attributes": {
+    "security": 4,
+    "cost_efficiency": 8,
+    "scalability": 8,
+    "decentralization": 5,
+    "composability": 5,
+    "liquidity": 7,
+    "simplicity": 8,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Bridge compromise via validator collusion or key compromise — the canonical failure mode (Ronin, 2022: over $600M drained by a validator majority).",
+    "Censorship by a validator majority that refuses to include specific transactions or attest to withdrawals.",
+    "Governance capture: a validator set that can change bridge parameters can also change the rules protecting user funds.",
+    "Checkpoint/reorg attacks where the bridge accepts an attestation from a sidechain fork that is later reorganised, so parent-chain releases rest on state the sidechain no longer recognises.",
+    "Time-delayed finality misrepresented as final, causing integrators to release funds against a state that can still be reorganised.",
+    "Contractual mislabelling — treating a sidechain deployment as 'secured by Ethereum' in documentation, which misprices the risk."
+  ],
+  "mitigations": [
+    "Diversify and stake-weight the validator set; publish the stake distribution.",
+    "Use a guardian multisig with disclosed members as an emergency pause, independent of the validator set.",
+    "Publish and monitor checkpoints so users can independently verify the sidechain's state anchoring.",
+    "Rate-limit and cap bridge outflows so a single compromise cannot drain escrow in one transaction.",
+    "Document the trust model explicitly in every integration surface, and never claim L1 security inheritance.",
+    "Enforce confirmation delays on inbound sidechain events before releasing assets on the parent chain."
+  ],
+  "audit_checklist": [
+    "What exactly does the bridge require before releasing or minting — a quorum of validators, a multisig, or a proof?",
+    "How large and how stake-weighted is the validator set, and how is the stake distribution monitored?",
+    "Is there an emergency pause, who controls it, and is it independent of the validator set?",
+    "Is the bridge contract audited, and does it cap per-transaction and per-epoch outflows?",
+    "Does documentation state plainly that this is a sidechain and not an L2 rollup?",
+    "Can the parent-chain escrow be drained faster than a guardian pause can be executed?",
+    "Are confirmation delays enforced before cross-chain assets are released?"
+  ],
+  "related_patterns": ["optimistic-rollup", "zk-rollup", "validium", "lock-mint-bridge", "optimistic-bridge", "wormhole-messaging", "rollup-as-a-service"],
+  "design_principles": [
+    "Security must be stated honestly: a sidechain inherits nothing from the parent beyond the bridge.",
+    "The bridge is the contract; the validator set is the trust assumption behind it.",
+    "Prefer an explicit, disclosed validator set over an implicit one.",
+    "Fast finality is bought with a stronger trust assumption, never for free."
+  ],
+  "best_practices": [
+    "Choose a sidechain only when execution or finality requirements genuinely justify losing L1 security inheritance.",
+    "Audit the bridge contract and rate-limit its outflows independently of the validator set.",
+    "Publish validator set composition, stake distribution, and checkpoint history for independent verification.",
+    "Keep the guardian multisig on a separate key infrastructure from validators.",
+    "Enforce confirmation delays on inbound sidechain events before releasing parent-chain assets.",
+    "Label the network as a sidechain in every user-facing surface to prevent users assuming L1 finality."
+  ],
+  "ecosystem": [
+    "Polygon PoS (Heimdall + Bor) with a guardian multisig as the canonical sidechain",
+    "BNB Smart Chain as a large-stake sidechain with its own validator set",
+    "Cosmos Hub and the IBC bridge model for sovereign-chain interoperability",
+    "Avalanche L1s (formerly subnets) as sovereign chains with their own validator sets; the C-Chain itself is part of the Primary Network",
+    "Polygon AggLayer as the migration path toward stronger cross-chain security guarantees"
+  ],
+  "references": [
+    "Adrià Torralba-Agell and Cristina Pérez-Solà, A Taxonomy of Security Analysis of Blockchain Layer 2 Scalability Solutions, 2023 — https://www.0xadriatorralba.me/assets/pdf/AdriaTorralba-Agell_SecurityAssumptionsL1L2.pdf",
+    "Quantstamp, L2 Security Framework, 2023 — https://github.com/quantstamp/l2-security-framework",
+    "ChainScore Labs, Optimistic Rollup Bridge vs Sidechain Bridge: Security Inheritance, 2025 — https://chainscorelabs.com/differences/rollup-architecture-and-proof-systems/rollup-bridge-architectures/optimistic-rollup-bridge-vs-sidechain-bridge-security-inheritance",
+    "Pomegra, Polygon: Sidechain Ecosystem, 2025 — https://pomegra.io/learn/library/track-d-other-assets/crypto-basics/chapter-10-layer-2-scaling/polygon-sidechains",
+    "Ethereum.org, Sidechains — https://ethereum.org/en/developers/docs/scaling/sidechains/",
+    "Polygon Developer Docs, Polygon PoS Architecture Overview (Heimdall-v2 + Bor, checkpoints) — https://docs.polygon.technology/pos/architecture/overview"
+  ],
+  "version": "1.0.0"
+}

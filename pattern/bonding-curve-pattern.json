@@ -1,0 +1,98 @@
+{
+  "name": "bonding-curve-pattern",
+  "aliases": ["continuous-token-model", "ctm", "token-issuance-curve"],
+  "category": "defi-trading",
+  "layer": "defi-trading",
+  "context": "A bonding curve replaces the LP-and-pool launch with a deterministic pricing function p(s) that maps the amount of token supply already sold to a spot price, and mints tokens on demand against a single collateral reserve. It exists where an issuer cannot or will not pre-seed a two-sided pool: the classic case is a fair launch where the issuer refuses to hold inventory, but the modern dominant case is the pump-style virtual-reserve launch where the contract seeds a downstream CPMM at the moment the curve graduates. Raydium's LaunchLab documents the three shapes it ships — constant-product (virtual-reserves, the default), fixed-price, and linear-price — and makes the key economic point explicit: a pure curve launch has no impermanence in the Uniswap sense, because there is no counterparty side to rebalance against. The contract itself is the only liquidity provider, and the reserve is effectively a locked TVL position that never gets withdrawn at a loss to LPs.",
+  "mechanism": "Two primitives and one integral. `buy(amountIn)` mints tokens: the contract computes the new supply s1 from the reserve received, using the closed-form antiderivative of the price curve where one exists, and Newton iteration where it does not (the quadratic price curve p(s)=k·s² has the exact root s1 = cbrt(s0³ + 3·cost/k), so the loop is only needed for unusual families). `sell(amount)` burns tokens and pays the integrated refund for the *decreasing* segment — the asymmetric cost/proceeds formulas are the whole point and are where naive implementations lose user funds. Critical implementation detail from the Raydium derivations: supply and cost are both integers in smallest denomination on-chain, so the continuous integral must be implemented as its discrete fixed-point analog, and the curve must be price-continuous at handoff. For the virtual-reserves family the marginal price at graduation equals the CPMM opening price exactly, because the effective reserves are (S_max − s, V_q + cost(0,s)); for a true quadratic price curve it does not, because the integrated average price sits strictly above the marginal price, and the resulting step at graduation must be absorbed into the rounding of S_graduate (typically ~0.8·S_max) or the token gaps down visibly at the transition.",
+  "invariants": [
+    "The reserve backing outstanding tokens equals the integral of the price curve from 0 to s — any other number means the curve is mispriced relative to its own definition.",
+    "cost(s0, s1) must equal proceeds(s1, s0) minus the fee band; a buy followed immediately by the mirrored sell must never be profitable.",
+    "S_max is a hard ceiling on supply; a curve whose domain extends past S_max breaks the reserve's redemption guarantee.",
+    "The marginal price at graduation must equal the seeded CPMM's opening price, or the migration itself becomes a free arbitrage for anyone watching.",
+    "Every user-facing mint/burn must accept a min/max output bound and a deadline, since the price moves within the block."
+  ],
+  "participants": [
+    {"role": "Buyer", "responsibility": "Deposits collateral, receives newly minted tokens at the integral of the curve across the purchased segment."},
+    {"role": "Seller", "responsibility": "Returns tokens, receives the integrated refund for the burned segment, net of fees."},
+    {"role": "Curve contract", "responsibility": "Holds the sole collateral reserve, issues and burns supply, and enforces S_max."},
+    {"role": "Protocol treasury / fee recipient", "responsibility": "Accrues buy/sell fees from the reserve, separated from the redemption backing."},
+    {"role": "Graduation trigger", "responsibility": "Seeds the downstream CPMM once the reserve crosses the threshold, transferring the unsold supply and remaining collateral."}
+  ],
+  "benefits": [
+    "No LP inventory required, no seeding, and no pre-existing market cap to manipulate at launch.",
+    "No impermanence for holders: there is no counterparty side to rebalance against, so a seller's price impact is purely the curve, not divergence from an LP exit.",
+    "Deterministic and auditable — the entire market is a pure function of (reserve, s), so pricing can be verified off-chain without simulating the AMM.",
+    "The issuer's realised price is an area-under-curve integral, which makes the distribution curve a direct, provable statement about who bought what and when.",
+    "Graduation hands the community to a standard AMM at a price that can be made exactly continuous."
+  ],
+  "tradeoffs": [
+    "The curve's shape is a policy choice expressed as mathematics: quadratic rewards early buyers with a near-zero opening price while late buyers pay a steep premium, linear is gentler, and the parameterisation is rarely explained to users.",
+    "A curve launch concentrates all capital in one contract with no liquidity providers to withdraw, so the entire reserve is exposed to that contract's bugs for its whole life — there is no redeployable liquidity.",
+    "The market maker is the protocol, so there is no fee revenue to LPs; the only yield is staking or sale proceeds.",
+    "Buying the first tokens is buying the flattest part of the curve, and there is no mechanism preventing the deployer from buying into the position before public launch unless the code enforces a timelock.",
+    "Curve families without a closed-form inverse require Newton iteration in the hot path, which is a gas and precision cost; the common families (constant-product, linear, fixed-price — and even quadratic-price) all invert in closed form, so iteration is only needed for unusual curves.",
+    "Graduation creates a discontinuity for non-virtual-reserve curves, and the protocol absorbs it by choosing S_graduate rather than by making the curve continuous."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 9,
+    "scalability": 7,
+    "decentralization": 6,
+    "composability": 6,
+    "liquidity": 7,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Asymmetric cost/proceeds bug: implementing sell as the same integral as buy over the same segment lets a round-trip deposit/withdraw extract value from the reserve. The two formulas differ and both must be derived from the same antiderivative.",
+    "Rounding extraction on tiny trades: because on-chain cost is integer, the marginal cost of the smallest trade unit can round to zero near the flat region of the curve, letting an attacker mint supply for free.",
+    "First-mover / insider sniping: with no minimum purchase or launch timelock, the deployer (or a colluding first wallet) buys the cheap flat region before public access.",
+    "S_max bypass: if the domain check is `s + minted <= S_max` computed against the wrong variable (e.g. per-transaction rather than cumulative), supply can exceed the ceiling and the reserve backing becomes insufficient.",
+    "Pull-over-push refund drain: sending ETH on redeem without a reentrancy guard reopens the classic withdraw reentrancy on a contract that, by design, holds everyone's deposits in one balance.",
+    "Graduation price step: on a quadratic price curve, the seeded CPMM opens strictly above the curve's marginal price because the average price exceeds it — a free arbitrage and a visible token gap for anyone watching the migration."
+  ],
+  "mitigations": [
+    "Derive both cost and proceeds from one antiderivative and test their round-trip identity, asserting the loss is strictly non-negative.",
+    "Revert when a mint would produce zero tokens or a refund would round to zero, and enforce a minimum trade size.",
+    "Use the virtual-reserves family where price continuity at graduation is required; the Raydium derivations show the constant-product curve is exactly continuous at handoff while the quadratic price curve is not.",
+    "Use checks-effects-interactions with a reentrancy guard on buy/sell, and prefer pull-based refunds where the curve holds the native asset.",
+    "Hard-tie the launch to a timelock or commit-reveal so the deployer cannot transact before a publicly known timestamp.",
+    "Cap S_max in the contract and compute the cap against cumulative sold supply, not per-call supply."
+  ],
+  "audit_checklist": [
+    "Are cost(s0,s1) and proceeds(s1,s0) derived from the same antiderivative, and does a property test confirm round-trip is always non-profitable?",
+    "Is the integral implemented in integer fixed-point, and are the smallest-unit edge cases (one wei in, one wei out) explicitly tested?",
+    "Does every public mint/burn take minOutput/maxInput and a deadline?",
+    "Is S_max enforced against cumulative supply, and what happens if S_max is reached — does the curve revert cleanly or does it become a honeypot?",
+    "Is the reserve segregated from fee accrual, and can fees ever be withdrawn in a way that breaks redemption?",
+    "At graduation, is the seeded CPMM's opening price equal to the curve's marginal price, and if not, how large is the gap and who absorbs it?",
+    "Can the deployer or any privileged address transact before the public launch timestamp?",
+    "Are native-asset refunds pushed or pulled, and is the refund path reentrancy-guarded?"
+  ],
+  "related_patterns": ["constant-product-amm", "stable-swap-curve", "erc4626-vault", "staking-rewards", "uniswapx-pattern"],
+  "design_principles": [
+    "Price is a pure function of state, so the market can be evaluated without simulating execution.",
+    "The reserve is the redemption guarantee; anything that can move it without minting supply is a break of the invariant.",
+    "Asymmetric cost and proceeds are the defining feature of a curve, not an implementation detail.",
+    "Handoff to a standard AMM should be price-continuous or the transition is itself an arbitrage."
+  ],
+  "best_practices": [
+    "Use the virtual-reserves (constant-product) form when graduation matters; it is the only one of the common families that is exactly price-continuous.",
+    "Publish the curve parameters and the closed-form cost formula on the token's own page before launch.",
+    "Favour fixed-point closed forms over Newton iteration; if iteration is required, bound the iteration count and revert on non-convergence rather than returning the last iterate.",
+    "Keep the curve contract minimal and immutable, and treat graduation as a one-way, non-upgradeable action."
+  ],
+  "ecosystem": [
+    "Raydium LaunchLab (curve_type 0 ConstantProduct, 1 FixedPrice, 2 LinearPrice) as the reference production implementation",
+    "Pump-style virtual-reserve launches as the dominant modern consumer of the pattern",
+    "Bancor's reserve-ratio formulation as the generalisation (reserveRatio = poolBalance / (price · supply), giving 1/3 for a quadratic price curve)",
+    "Curation-market and Harberger-tax deployments as the non-token applications of the same mathematics"
+  ],
+  "references": [
+    "Raydium, Bonding curves, LaunchLab algorithm derivations, 2025 — https://raydium.mintlify.app/algorithms/bonding-curves",
+    "Burve Labs, Exploring the Versatility of Bonding Curve Models in Decentralized Finance, Whitepaper, 2024 — https://burve.io/papers/Whitepaper_BurveLabs.pdf",
+    "Slava Balasanov, How to Make Bonding Curves for Continuous Token Models, 2018 — https://medium.com/relevant-community/how-to-make-bonding-curves-for-continuous-token-models-3784653f8b17"
+  ],
+  "version": "1.0.0"
+}

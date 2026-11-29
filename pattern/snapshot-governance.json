@@ -1,0 +1,133 @@
+{
+  "name": "snapshot-governance",
+  "aliases": ["offchain-governance", "gasless-governance", "signature-governance", "snapshot-space"],
+  "category": "governance",
+  "layer": "governance",
+  "context": "On-chain governance costs a transaction per action, which prices out exactly the low-stakes participation that builds a governance culture, and puts every vote in the public mempool where it can be analysed and bought. Snapshot's answer is to run the entire governance process off-chain and make only the consequential result on-chain. A proposal body is stored as an IPFS CID, the proposal is an EIP-712-signed message, votes are signed messages submitted to a hub, voting power is computed by pluggable strategies that read chain state at a fixed snapshot timestamp, and the tally — easy to verify, hard to contest — is then optionally pushed to an on-chain executor (a Timelock in the classic Snapshot-X design). This is not the same thing as snapshotting voting power at a past block on-chain; that is checkpoint/delegation accounting and belongs to the erc20-votes record. What this pattern owns is the decision to move the whole vote off the chain.",
+  "mechanism": "A space is the organisation: it is keyed by an ENS name, and it configures which strategies determine voting power, who may create proposals, how long a vote runs, the quorum, and which voting types (single-choice, approval, ranked-choice, weighted, quadratic) are allowed. Voting power is never a stored number — it is a query. A strategy implements `getVotingPower(blockNumber/timestamp, voter, params, userParams)` and the hub evaluates the whitelisted strategies at the proposal's snapshot point, aggregating the results. Strategies exist for ERC-20 balance-of, Compound-style checkpoint tokens, OpenZeppelin-style ERC20Votes-style delegated balances, NFT ownership, whitelisted member lists with per-member VP, and arbitrary custom logic — the design goal is 'Turing-complete governance'. Actions (proposals, votes, settings changes) are signed envelopes; the hub records them with a monotonically increasing `mci` so the entire API stream can be replayed. Execution is a separate concern: in Snapshot-X a proposal carries an execution strategy plus an encoded payload, and once the voting period ends anyone can permissionlessly forward that payload for execution. Notably, Shutter Network encryption can keep ballot choices encrypted until the vote ends.",
+  "invariants": [
+    "Voting power is evaluated at the proposal's fixed snapshot timestamp, never at the time the vote is cast — this is what makes the tally reproducible and immune to balance changes during the period.",
+    "Every action is a signed message over a domain-separated EIP-712 envelope; the hub never holds keys and cannot forge a ballot.",
+    "Actions are totally ordered by `mci`, so the hub's state is reconstructible from the message stream alone.",
+    "Voting power is a function of the whitelisted strategy set only; the space's configuration determines the outcome, and changing it mid-vote must not retroactively alter an in-flight vote.",
+    "Execution is permissionless and gated solely by the vote's terminal condition — no admin can execute early.",
+    "The proposal body is content-addressed (IPFS CID), so the text voters saw is the text that gets tallied."
+  ],
+  "participants": [
+    {"role": "Space admin", "responsibility": "Configures strategies, validators, voting types, quorum and timing; this is the real power centre of an off-chain space."},
+    {"role": "Proposer", "responsibility": "Publishes the proposal body to IPFS and signs a proposal envelope with the chosen snapshot timestamp."},
+    {"role": "Voter", "responsibility": "Signs a vote envelope; pays no gas and never touches a block."},
+    {"role": "Voting strategy contract", "responsibility": "Computes a voter's power at a given timestamp from on-chain state (ERC-20 balances, NFT ownership, delegated checkpoints, membership lists)."},
+    {"role": "Snapshot hub / sequencer", "responsibility": "Orders and stores signed actions, computes the tally, serves it via GraphQL, and exposes the replayable message log."},
+    {"role": "On-chain executor (Timelock)", "responsibility": "Optionally anchors the result and executes the proposal's payload after the voting period — the only part that costs gas."}
+  ],
+  "use_cases": [
+    "High-frequency, low-stakes decisions where per-vote gas would suppress participation — parameter tweaks, grants, marketing sign-off",
+    "DAOs that want a configurable voting power source (token balance, NFT ownership, delegated checkpoint balances, membership list) without deploying a custom Governor",
+    "Weighted and quadratic ballots over token holdings, typically implemented as sqrt-style weightings in a strategy",
+    "Shielded ballots where revealing positions mid-vote would distort later votes (via Shutter encryption)",
+    "Protocols that want an off-chain deliberative process but an on-chain timelocked executor"
+  ],
+  "avoid_when": [
+    "The decision must be settled with the same finality guarantees as the protocol itself — off-chain votes are not consensus-secured",
+    "You need votes to be unbribable by on-chain market moves and no trusted snapshot timestamp exists",
+    "The space admin is a single key: off-chain governance centralises power in configuration, which is far cheaper to abuse than an on-chain Governor",
+    "Legal or audit requirements demand that the vote itself be recorded on-chain",
+    "You need voters to be able to see and react to intermediate tallies without revealing positions"
+  ],
+  "anti_patterns": [
+    "Treating off-chain votes as on-chain consensus — the hub is a trusted sequencer, and compromising it fabricates outcomes that the chain cannot detect",
+    "Leaving a single EOA as the sole space admin, which is strictly worse governance than a multisig-governed on-chain Governor",
+    "Using live balances instead of a fixed snapshot timestamp, which reintroduces flash-loan and last-second manipulation of the tally",
+    "Changing the strategy list or quorum after proposals are open, so different proposals in the same space are tallied by different rules",
+    "Assuming the IPFS CID pins the proposal body — the CID only fixes the content identity; persistence still needs pinning or gateway availability",
+    "Storing anything sensitive off-chain and treating off-chain as private — hub messages are public and signed by the voter's key"
+  ],
+  "known_attacks": [
+    "Hub compromise or capture — the sequencer decides ordering and serves the tally; a malicious hub can censor or reorder signed messages even though it cannot forge them",
+    "Admin key compromise — the space owner can swap strategies, whitelist validators, or change voting types, which retroactively changes what 'a vote' means",
+    "Snapshot-timestamp manipulation — if the snapshot is chosen as 'current' at proposal creation rather than a fixed earlier timepoint, a proposer can time it around balance movements",
+    "Off-chain replay and fork divergence — two hubs serving different orderings produce different outcomes; the `mci` ordering exists to make divergence detectable, not impossible",
+    "IPFS body loss — the CID in the signed envelope is fixed, but if the content is unpinned and garbage-collected, the voters' text becomes unrecoverable while the vote remains valid",
+    "Vote buying via lending — a voter borrows the token, votes at a snapshot after the borrow, and repays; only helps if the snapshot is strictly before the window, so strategy-level snapshot discipline is the defence"
+  ],
+  "mitigations": [
+    "Set the snapshot timestamp strictly in the past (e.g. a block several blocks before proposal creation) and make the strategy read historical balances rather than current ones",
+    "Make space administration a multisig and publish configuration changes; consider the Space contract's own on-chain configuration as the authority",
+    "Verify the hub's message stream against the `mci` ordering and archive it, so third parties can replay and confirm the tally",
+    "Pin proposal bodies (IPFS pinning service, Filebase/Pinata) and include the full body hash in the signed envelope",
+    "Anchor the final tally on-chain (e.g. write the result or execute through a Timelock) so the outcome is not purely a hub assertion",
+    "Use Shutter-style encryption for the ballot when mid-vote position disclosure would distort the result"
+  ],
+  "audit_checklist": [
+    "Is the voting-power snapshot timestamp fixed in the past and independent of when the vote was cast?",
+    "Are all actions domain-separated EIP-712 envelopes, and is the hub never given custody of keys?",
+    "Can the space admin change strategies or quorum while a vote is open, and if so is that blocked?",
+    "Is the proposal body pinned and its CID committed inside the signed envelope?",
+    "Is execution gated only by the vote's terminal condition, with no admin fast-path?",
+    "Does the strategy aggregation handle overflow when summing multiple strategies' voting power?",
+    "Is the message log (with `mci`) publicly replayable so the tally can be independently recomputed?",
+    "Are encrypted (Shutter) ballots decrypted only after the voting period, and is the decryption key held by a trusted committee?"
+  ],
+  "related_patterns": ["erc20-votes", "quadratic-voting", "conviction-voting", "on-chain-governance", "ipfs-storage", "timelock"],
+  "design_principles": [
+    "Voting power is a query against a fixed past state, never a stored number — reproducibility beats convenience",
+    "Sign, do not transact — EIP-712 envelopes make the vote verifiable and free",
+    "Separate deliberation from execution — the hub deliberates, a timelock executes",
+    "Pluggable strategies make the power source explicit, auditable, and replaceable without redeploying governance",
+    "Make the message stream replayable so the result is verifiable by anyone, not just trusted"
+  ],
+  "best_practices": [
+    "Always pin proposal bodies and include the body CID in the signed envelope; CIDs are content addresses, not availability guarantees",
+    "Put the space admin behind a multisig and expose strategy/quorum changes publicly",
+    "Choose a snapshot timestamp strictly before proposal creation and verify strategies read historical state",
+    "Archive the signed message log so anyone can replay the tally independently",
+    "Anchor the final result on-chain (timelocked execution) when the decision has real economic effect",
+    "Use encrypted ballots when intermediate tallies would let later voters copy earlier positions"
+  ],
+  "ecosystem": [
+    "Snapshot (snapshot-labs) — the hub, GraphQL API, and space model; gasless off-chain multi-governance",
+    "Snapshot-X — on-chain Space contract with Authenticators, Proposal-Validation, Voting, and Execution strategies (Turing-complete governance)",
+    "Snapshot voting strategies: erc20-balance-of, erc20-balance-of-checkpoint (Compound-style), erc20-votes (OpenZeppelin-style), erc721/erc1155 owner, whitelist with per-member VP",
+    "Shutter Network — encrypted ballot integration for shielded Snapshot voting",
+    "ENS names as space identifiers; IPFS for proposal bodies; IPFS Pinning Service API for persistence"
+  ],
+  "benefits": [
+    "Zero gas cost per vote, which removes the participation tax that suppresses low-stakes governance",
+    "Votes never enter the public mempool, so positions are not broadcast before the window closes",
+    "Fully customisable voting power — token balances, NFTs, delegated checkpoint balances, membership lists, or arbitrary custom logic — without redeploying a Governor",
+    "Flexible ballot types (single-choice, approval, ranked, weighted, quadratic) per space",
+    "Results are easy to verify and hard to contest: signed envelopes plus a replayable ordered message log",
+    "Encryption of ballots (Shutter) is available for cases where revealing positions mid-vote would distort the result",
+    "Proposals are content-addressed, so the text voted on is verifiably the text that was tallied"
+  ],
+  "quality_attributes": {
+    "security": 5,
+    "cost_efficiency": 10,
+    "scalability": 9,
+    "decentralization": 5,
+    "composability": 9,
+    "liquidity": 5,
+    "simplicity": 8,
+    "privacy": 6
+  },
+  "tradeoffs": [
+    "Trust is concentrated in the hub and the space admin — a malicious hub can censor or reorder (though not forge) signed messages, and a single admin key governs the whole rule set",
+    "Off-chain votes do not inherit the protocol's finality guarantees; the on-chain executor is the only consensus-secured step",
+    "The space's configuration is its constitution and can change without any on-chain governance action, unlike a deployed Governor",
+    "No automatic enforcement — a passing proposal does nothing unless someone submits the execution payload",
+    "Vote-buying pressure still exists; it is mitigated by snapshotting, not eliminated",
+    "IPFS persistence is a separate operational concern — a CID fixes content identity but not availability",
+    "Encryption for ballot secrecy adds a trusted decryption committee and latency, which is itself a centralisation surface"
+  ],
+  "references": [
+    "snapshot-labs, Snapshot documentation — overview and gasless off-chain multi-governance, https://docs.snapshot.box/",
+    "snapshot-labs, Snapshot documentation — GraphQL API reference (proposals, votes, vp, `mci` replay field), https://docs.snapshot.box/tools/api",
+    "snapshot-labs/snapshot-docs, Snapshot-X protocol overview — Space, Authenticators, Voting and Execution strategies, https://github.com/snapshot-labs/snapshot-docs/blob/master/snapshot-x/protocol/overview.md",
+    "snapshot-labs, Voting strategies reference — getVotingPower interface, checkpoint/ERC20Votes/whitelist strategies, https://docs.snapshot.box/snapshot-x/protocol/voting-strategies",
+    "snapshot-labs/snapshot-docs — signed-messages, voting systems, strategies overview, https://github.com/snapshot-labs/snapshot-docs",
+    "IPFS Docs, Best Practices for Storing NFT Data using IPFS — CIDv1 / ipfs:// URIs and pinning, https://docs.ipfs.tech/how-to/best-practices-for-nft-data/",
+    "EIP-712: Typed structured data hashing and signing — the envelope format Snapshot uses for proposals/votes, https://eips.ethereum.org/EIPS/eip-712"
+  ],
+  "version": "1.0.0"
+}

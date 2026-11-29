@@ -1,0 +1,138 @@
+{
+  "name": "rebase-mechanism",
+  "aliases": ["elastic-supply", "elastic-supply-token", "rebasing-token", "rebase-token"],
+  "category": "token-standard",
+  "layer": "token-standard",
+  "context": "Rebasing flips the convention that every yield-bearing token inherits from ERC-20: the *balance* moves rather than the *value of the balance*. stETH is the canonical implementation and its mechanics are stated precisely — `balanceOf(account) = shares[account] × totalPooledEther / totalShares`, rebased daily at 12:00 UTC, where `totalPooledEther` is the sum of three components (buffered balance held on the contract, transient balance already sent to the deposit contract but not yet acknowledged in beacon state, and beacon balance accumulated in validator accounts and relayed by oracles) and the share rate is carried at 1e27 precision. A holder's `shares` never change at a rebase (they change only on transfers, mints and burns); their balance rises. The pattern exists because that is the only distribution of staking yield that requires the holder to do nothing at all — no claim, no second token, no vault — and it predates the ratio-token alternative: Ampleforth's AMPL was the first elastic-supply token, Olympus' sOHM ran it for years (1 OHM staked before the first rebase was ~269.24 at the final one) before migrating to gOHM. What makes it a pattern worth its own record is the bill that comes with it. A rebase is a *global balance mutation* that every contract holding the token experiences whether it knows about it or not, and the standard ERC-20 interface offers no way to signal it — stETH does not even emit `Transfer` on rebase. Euler's write-up on stETH names the consequences directly: a vault that records 'you deposited X' internally will not credit the rebased surplus, so the yield 'effectively accrues to the contract, not the depositor' (unverified via compliant fetch: source fetch blocked, 403), and if the contract cannot skim the unaccounted-for balance the reward is irretrievably lost. Uniswap's v2 docs warn that 'many contracts involving decentralised trading and liquidity provisioning will break upon interacting with your token' — because a positive rebase leaves an unaccounted surplus in the pair (skim-able by anyone until `sync()` runs) and a negative rebase leaves reserves unbalanced so the next trader bears the difference.",
+  "mechanism": "Two units and a rate. The contract stores `shares[account]` per holder and a global `sharesTotal`; `totalPooledEther` is the reported pool value. Balance is always derived as `shares × totalPooledEther / sharesTotal`, never stored, so the rebase is a single write to `totalPooledEther` (equivalently, an update of the share rate) and every holder's balance moves simultaneously with no per-holder loop and no transfer. Lido's oracle reports the beacon-chain balance, which is what drives the total supply adjustment; the reported components matter because a transient balance (deposited but not yet acknowledged in beacon state) is counted, so the rebase can move before the deposit is confirmed. Because shares are the real claim, a non-rebasing wrapper is trivial: wstETH holds `shares` and becomes exchangeable for a growing amount of stETH, which is the standard escape hatch for integrations that cannot tolerate balance mutation. The rebase is not guaranteed positive. Lido's integration documentation spells out the negative case: a slashing event reduces total supply, and Aave's specification walks through what a 1% negative rebase does — aSTETH `totalSupply` falls to 990 per 1,000 and each holder's balance adjusts downward with it. In practice the rebase oracle is a real liveness dependency and a real bug surface: in July 2026 Lido reported a rebase APR of 2.04% against an expected 2.15% because the oracle under-reported a 32 ETH validator deposit in progress, and the shortfall was carried into a later rebase once fixed. That is the failure mode in one sentence — a rebasing token's supply is a function of an oracle report, so an oracle bug becomes a token bug.",
+  "invariants": [
+    "`totalShares` must be conserved by a rebase: a rebase changes the rate (or `totalPooledEther`), never the share counts, or holders' claims would change",
+    "`balanceOf(a) = shares[a] × totalPooledEther / totalShares` must hold for every holder after every rebase, with rounding accounting for the dust",
+    "A rebase may be negative (slashing) and consumers must be able to survive it; a protocol that assumes positive-only rebases has an unhandled branch",
+    "Sum of all balances must equal `totalSupply` within rounding at all times, including immediately after a rebase",
+    "The rate must only be driven by reported pool value — never by a caller's input — or one holder can rebase the token at will",
+    "Transfers must move both shares and the derived balance consistently; the token must remain a well-behaved ERC-20 for tooling that only sees balances"
+  ],
+  "participants": [
+    {"role": "Holder", "responsibility": "Owns shares; their balance moves at each rebase without any action."},
+    {"role": "Rebase oracle", "responsibility": "Reports the underlying pool value that drives the rate; a liveness and correctness dependency of the token itself."},
+    {"role": "Holder contract (vault, pool, lending market)", "responsibility": "Must track shares or detect balance deltas; a contract that records a fixed deposit amount silently loses the rebase surplus."},
+    {"role": "Integrator", "responsibility": "Chooses whether to accept the rebasing token or its share-based wrapper, and adapts accounting accordingly."},
+    {"role": "Slashing event (negative)", "responsibility": "The exogenous loss that produces a negative rebase, which is the branch most integrations never handle."},
+    {"role": "Indexer / analytics", "responsibility": "Reads `balanceOf` at different times and therefore reads different values for the same account."}
+  ],
+  "use_cases": [
+    "Liquid staking tokens where the holder wants staking yield with zero interaction (stETH and its equivalents)",
+    "Elastic-supply tokens that target a price band by varying supply rather than by minting and burning (AMPL)",
+    "Protocol revenue distributed to all holders proportionally with no claim step (sOHM's original design)",
+    "Environments where the non-rebasing alternative is a wrapper the user would forget to hold",
+    "Simulations of inflationary or deflationary economics inside a single token"
+  ],
+  "avoid_when": [
+    "The token will be held by contracts that record deposit amounts internally — vault-like systems, concentrated-liquidity positions, lending markets — because the surplus is lost or needs bespoke handling",
+    "The token will be traded on an AMM pair, where a positive rebase is skim-able until `sync()` and a negative rebase unbalances reserves onto the next trader",
+    "Integrations cannot be audited for the negative-rebase branch, which is the branch that has actually caused losses",
+    "A share-based wrapper is acceptable to users — wstETH and gOHM solve the composability problem without mutating balances",
+    "You need the yield to be composable in the same transaction as the position, which a daily or oracle-driven rate cannot guarantee"
+  ],
+  "anti_patterns": [
+    "Recording a fixed 'amount deposited' in a contract while holding a rebasing token, so the rebase accrues to the contract rather than the depositor",
+    "Assuming rebases are always positive, leaving the slashing branch unhandled in accounting and solvency logic",
+    "Leaving a positive-rebase surplus unaccounted in a pool, where anyone can `skim()` the difference until `sync()` runs",
+    "Treating `shares` and `balanceOf` as interchangeable in an integration, when only shares are the stable claim",
+    "Driving the rate from anything a caller can influence, which would let one party rebase the token",
+    "Failing to handle the Aave-style case where a negative rebase reduces aToken `totalSupply` and every holder's balance together, without re-pricing collateral consistently",
+    "Reading a balance at one time and a balance at another and treating the difference as a transfer, producing phantom volume in analytics",
+    "Ignoring the oracle's transient-balance component, so deposits in flight are counted or omitted inconsistently across rebases"
+  ],
+  "known_attacks": [
+    "skim() on the positive-rebase surplus: anyone can take the unaccounted difference from a pair until `sync()` is called",
+    "Negative-rebase insolvency: a slashing event shrinks every holder's balance, so positions sized against pre-slash balances become undercollateralised and liquidatable in a single event",
+    "Oracle under-reporting corrupting supply: Lido's July 2026 rebase at 2.04% instead of 2.15% because a 32 ETH validator deposit in progress was omitted from the report",
+    "Vault surplus loss: an integrator holding a rebasing token with no way to skim has its accrued rewards effectively donated to the contract",
+    "Accounting divergence between share-priced and balance-read integrators, which produces inconsistent solvency calculations across a protocol's own modules",
+    "Front-running a known rebase, where the price is discontinuous at a scheduled, publicly-known time"
+  ],
+  "mitigations": [
+    "Integrators should hold shares (or a share-based wrapper) rather than a rebalancing balance wherever possible",
+    "Where the balance must be held, detect surplus and credit it explicitly rather than leaving it skim-able",
+    "Handle negative rebases explicitly in solvency and liquidation logic; treat a slashing-driven rebase as a margin event",
+    "Call `sync()` on any pool holding the token after every rebase",
+    "Index balances with timestamps, or index shares, so analytics do not read phantom transfers",
+    "Diversify the rebase oracle's inputs and alert when the reported rate deviates from an independently estimated one",
+    "Monitor a token's `totalSupply` against the underlying pool's reported value; divergence is the signal"
+  ],
+  "audit_checklist": [
+    "Does any contract in the system hold the token while recording a fixed deposit amount?",
+    "Is the negative-rebase (slashing) branch handled in solvency, liquidation and accounting?",
+    "Are pool balances synced after each rebase, or is a positive surplus left skim-able?",
+    "Is the rebase rate derived only from reported pool value, with no caller-influenced input?",
+    "Do integrators distinguish `shares` from `balanceOf` where the distinction matters?",
+    "Does the system's own aToken/index accounting handle a supply decrease consistently with holder balances?",
+    "Is the oracle's treatment of in-flight deposits consistent across rebases?",
+    "Do analytics and accounting read balances with timestamps, or do they invent transfers from rebase deltas?",
+    "Is there alerting on divergence between reported pool value and token totalSupply?"
+  ],
+  "related_patterns": ["auto-compounding", "liquid-restaking-lrt", "native-restaking-eigenlayer", "erc4626-vault", "erc4337", "on-chain-aggregation"],
+  "design_principles": [
+    "Shares are the claim; the balance is derived — store the stable unit and derive the volatile one",
+    "A rebase must never iterate holders; one global rate write moves every balance",
+    "Balance mutation is an un-signallable event, so every downstream contract must be designed knowing it happens",
+    "The yield distribution is frictionless by construction, and the integrability cost is paid by everyone else",
+    "The rebase rate is an oracle output, so oracle correctness is token correctness",
+    "A negative rebase is a designed event, not an edge case, and must be survivable"
+  ],
+  "best_practices": [
+    "Prefer a share-priced wrapper (wstETH, gOHM) wherever the integrator cannot handle balance mutation",
+    "Never record a fixed deposit amount while holding a rebalancing balance",
+    "Sync pools after every rebase",
+    "Model a negative rebase in liquidation and solvency tests",
+    "Index on shares or on timestamped balances, never on raw balance deltas",
+    "Treat the rebase oracle as part of the token's security model and alert on divergence",
+    "Document the rebase schedule so integrators can avoid boundary conditions"
+  ],
+  "ecosystem": [
+    "Lido stETH / wstETH (daily rebase, 1e27 share rate, buffered/transient/beacon components)",
+    "Ampleforth AMPL (first elastic-supply token)",
+    "Olympus sOHM → gOHM (rebasing superseded by share-based)"
+  ],
+  "benefits": [
+    "Yield reaches the holder's wallet with no claim, no second token and no vault interaction",
+    "One global rate write distributes to every holder, so distribution is O(1) rather than per-depositor",
+    "The share price is a clean, auditable quantity: totalPooledEther / totalShares",
+    "A non-rebasing wrapper is trivial to derive from the same shares, so protocols get both forms from one contract",
+    "Frictionless for retail holders who would otherwise leave rewards unclaimed or lose a wrapper to a bridge"
+  ],
+  "tradeoffs": [
+    "Every downstream contract experiences a global balance mutation it cannot observe through the ERC-20 interface",
+    "Vault-like systems lose the surplus unless they can skim it, so the reward effectively accrues to the contract",
+    "AMM pairs are structurally unsafe: positive rebase leaves a skim-able surplus, negative rebase unbalances reserves onto the next trader",
+    "A negative rebase is a margin event — positions sized against pre-slash balances can liquidate immediately",
+    "Supply is a function of an oracle report, so an oracle bug becomes a token bug (Lido's 2026 32 ETH deposit under-reporting)",
+    "Balance-based analytics invent phantom transfers from rebase deltas, corrupting volume and holder metrics",
+    "A daily or report-driven rate means yield is not available synchronously, which breaks same-transaction composability"
+  ],
+  "quality_attributes": {
+    "security": 5,
+    "cost_efficiency": 8,
+    "scalability": 9,
+    "decentralization": 7,
+    "composability": 3,
+    "liquidity": 6,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "references": [
+    "Doug Hoyte (Euler), 'stETH and the Hazards of Rebasing Tokens', 8 September 2022 [unverified via compliant fetch: Medium 403 on fetch and retry; claims kept per REChain policy] — the vault problem ('the contract's balance increases but the record of how much you can withdraw does not... the Lido rewards effectively accrue to the contract, not the depositor'), why eTokens are not rebasing while aTokens are, and wstETH as the non-rebasing interface, https://medium.com/eulerfinance/steth-and-the-hazards-of-rebasing-tokens-855ddfaa9a1b",
+    "Lido Help, 'What is stETH?' — 'a transferable rebasing utility token representing a share of the total ETH staked', rebasing daily at 12PM UTC so 'the amount of stETH in your address will increase with the current APR', https://help.lido.fi/en/articles/5230610-what-is-steth",
+    "IPOR Docs, stETH Index — balanceOf(account) = shares[account] × totalPooledEther / totalShares, the buffered / transient / beacon decomposition of totalPooledEther with the beacon balance relayed by oracles, the 1e27 precision share rate and simulate_rebase_after_report, https://docs.ipor.io/ipor-derivatives/ipor-index/ipor-steth-index",
+    "Lido Docs, Aave integration specification (retired; Aave V2 direct-stETH integration deprecated in favour of wstETH on V3/V4 — content preserved in archive) — the negative-rebase case where a 1% supply decrease changes aSTETH totalSupply to 990 aSTETH per 1,000 and adjusts each holder's balance, https://docs.lido.fi/integrations/aave/specification (archived: https://web.archive.org/web/2024/https://docs.lido.fi/integrations/aave/specification)",
+    "Lido Docs, Lido tokens integration guide — 'Normally, stETH rebases happen daily when the Lido oracle reports the Consensus Layer ether balance update. The rebase can be positive or negative', the Aave V2 integration lesson (custom AStETH with a stETH share-based rebasing index), and the note that stETH does not emit `Transfer` on rebase, https://docs.lido.fi/guides/lido-tokens-integration-guide",
+    "Lido Governance, '[Security Disclosure] 25/7/2026 Minor Underreporting of Total Protocol CL-side balances in Accounting Oracle Report' — a single in-flight 32 ETH validator deposit omitted from the Accounting Oracle report, reported APR 2.04% vs 2.15% expected (corrected to 2.29% in the next report), working assumption a race condition desyncing CL/EL/KAPI responses with exact root cause unconfirmed, no funds at risk, https://research.lido.fi/t/security-disclosure-25-7-2026-minor-underreporting-of-total-protocol-cl-side-balances-in-accounting-oracle-report/11756",
+    "Gate News, 'Lido Reports stETH Rebase APR at 2.04% on July 26 Due to Oracle Underreporting 32 ETH Deposit', 26 July 2026 — APR 2.04% vs 2.15% expected, shortfall attributed to a missing deposit in the oracle report rather than slashing, next rebase to include the uncalculated balance, https://www.gate.com/news/detail/lido-reports-steth-rebase-apr-at-204-on-july-26-due-to-oracle-22945205",
+    "Uniswap v2 troubleshooting docs — 'many contracts involving decentralised trading and liquidity provisioning will break upon interacting with your token'; negative rebases unbalance reserves onto the next trader, positive rebases leave a skim-able surplus captured via `skim()`; current page confirms the same rebase semantics with CHAI-style wrappers as the integration fix, https://developers.uniswap.org/docs/protocols/v2/guides/troubleshooting",
+    "Olympus Docs, Staking & Legacy Rebasing — sOHM's rebasing to reflect staking growth via supply and suppress OHM's unit price, with 1 OHM staked before the first rebase reaching ~269.24 at the final rebase, and the gOHM successor, https://docs.olympusdao.finance/main/legacy/staking",
+    "Allium Docs, stETH Rebase schema — shares as the underlying accounting unit with balances derived by multiplying shares by the current share price, and raw_shares_delta going negative for slashing events, https://docs.allium.so/historical-data/supported-blockchains/evm/ethereum/assets/steth-rebase"
+  ],
+  "version": "1.0.0"
+}

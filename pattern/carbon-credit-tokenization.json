@@ -1,0 +1,122 @@
+{
+  "name": "carbon-credit-tokenization",
+  "aliases": ["carbon-bridge", "tco2-bridging", "offset-tokenization", "corc-tokenization"],
+  "category": "nft",
+  "layer": "nft",
+  "context": "Carbon credits live in off-chain registries (Verra, Gold Standard, ACR, Puro) and are unusable by DeFi until they are represented on-chain. Tokenization bridges a registry credit into an ERC-20 (or batch NFT) so it can be pooled, traded, used as collateral, or retired programmatically. The hard problem is not the token contract — it is *double counting*. A credit's environmental benefit can only be claimed once, so bridging must move the credit into a 'locked/tokenized' state in the source registry that cannot be simultaneously claimed off-chain. The canonical bridging flow retires the credits in the registry with the batch NFT's unique id written into the retirement note, and the registry-issued serial number for that retirement is then submitted on-chain to the BatchNFT, creating a bidirectional, publicly auditable link. Verra's response — prohibiting token creation from *retired* credits and exploring only 'immobilising' credits in registry accounts — is the single most important governance fact in this pattern, and led to the deprecation of the Verra BatchNFT bridge (existing Verra TCO2 remains directly retirable on-chain). CarbonPlan's analysis of the Toucan flow (28% from 'zombie' projects, 99.9% of bridged Verra credits pre-2016 and therefore CORSIA-ineligible) is the canonical evidence that the token contract does not launder credit quality.",
+  "mechanism": "Two-step, human-in-the-loop by necessity. (1) A `BatchNFT` is created per **project and vintage** — mixing projects or vintages in one batch is explicitly prohibited by the bridge's own rules. (2) The credits are retired in the source registry with the BatchNFT's unique id (plus beneficial owner and links) written into the retirement note, and the retirement is made public. (3) The registry-issued serial number for that retirement is submitted on-chain to the BatchNFT, completing the bidirectional link (NFT id in the registry note, serial number on the NFT) and moving it to an `awaits approval` state. (4) A trusted **verifier** from the bridge community checks the serial number is genuine and correct, moving it to `approved` and therefore tokenised. (5) The batch NFT is fractionalised into fungible `TCO2` tokens, one token = 1 tCO2e, named with an information-rich prefix encoding registry, project, and vintage. Note this retire-based BatchNFT flow is the now-deprecated Verra bridge; new bridging runs through integrations like the two-way Puro bridge. The Toucan Puro bridge uses an **escrow contract**: on a detokenisation or retirement request, the TCO2 is escrowed on-chain until the request is processed in the registry and finalised on-chain, so an in-flight request cannot be double-spent. Retirements emit a `Retired` event (yielding a `retirementEventId`) and (in the newer flow) mint a `RetirementCertificate` ERC721 NFT that references those on-chain retirement event ids, making the claim verifiable. Carbon pool tokens (e.g. BCT, CHAR, NCT) are separate, redeemable for underlying TCO2, and only TCO2 can be retired. The entire integrity story rests on step 4 — a human verifier — and on the registry's own serial numbers.",
+  "invariants": [
+    "A credit must be in a 'locked/tokenized' state in the source registry for as long as its on-chain token exists — never simultaneously claimable off-chain and on-chain.",
+    "One registry serial number maps to exactly one batch, and one batch to exactly one (project, vintage) pair; never mix vintages or projects in a batch.",
+    "The link must be bidirectional and public: the registry retirement note must contain the NFT id, and the NFT must contain the registry serial number.",
+    "An in-flight detokenisation or retirement must be escrowed on-chain until finalised in the registry, so it cannot be double-initiated.",
+    "Only fully-backed fungible TCO2 (not pool tokens like BCT/CHAR/NCT) may be retired; retirements must be irrecoverable and must reduce circulation permanently.",
+    "A serial number must be verifier-approved before the batch is tokenised; un-approved batches must not be sellable, collateralisable, or poolable.",
+    "Retirement amount must be bounded by the retired (tokenised) amount held by the caller — the same TCO2 cannot be retired twice."
+  ],
+  "participants": [
+    {"role": "Credit holder / project", "responsibility": "Retires registry credits with the NFT id in the note and submits the serial number for approval."},
+    {"role": "Verifier", "responsibility": "A trusted community member who checks each serial number against the registry before approval; the human trust anchor of the whole bridge."},
+    {"role": "Bridge contract (BatchNFT / escrow)", "responsibility": "Mints batch NFTs, stores serial numbers, escrows TCO2 on detokenisation/retirement requests, and finalises them after registry processing."},
+    {"role": "Source registry (Verra, Puro, etc.)", "responsibility": "Issues and retires credits, issues the unique serial numbers, and enforces the tokenized/locked state."},
+    {"role": "TCO2 holder", "responsibility": "Holds the fungible tokenised credit and may retire it to make the environmental claim."},
+    {"role": "Pool token issuer (KlimaDAO, Base Carbon Pool)", "responsibility": "Issues pool tokens (KLIMA, BCT, NCT) backed by deposited TCO2, making them composable but not directly retirable."},
+    {"role": "Offtake buyer / corporate", "responsibility": "Buys and retires credits to offset emissions; relies on the retirement record as the audit trail."}
+  ],
+  "use_cases": [
+    "Making registry credits usable as DeFi collateral or in liquidity pools.",
+    "Programmatic retirement ('offsetting') by a protocol or DAO without a registry login.",
+    "Pooling many small credits (Base Carbon Pool) into a single high-liquidity token for market-making.",
+    "Impact-linked finance and ReFi, where the credit is the underlying asset."
+  ],
+  "benefits": [
+    "Credits become composable: poolable, collateralisable, and transferable with instant settlement.",
+    "Retirement becomes programmatic and auditable on-chain, with a verifiable link between the registry serial number and the on-chain record.",
+    "Fractionalisation into TCO2 makes batch-level credits usable at the one-tonne granularity buyers actually transact at.",
+    "Pool tokens (BCT/NCT) concentrate thin credit supply into deep, liquid pools, improving price discovery.",
+    "A public retirement trail lets stakeholders verify every trade and retirement, reducing information asymmetry."
+  ],
+  "tradeoffs": [
+    "The bridge cannot fix credit quality: CarbonPlan found ~28% of Toucan-bridged credits came from 'zombie' projects (inactive until BCT demand, or >95% retired via Toucan), and 99.9% of bridged Verra credits pre-date 2016 and are CORSIA-ineligible.",
+    "Double-counting risk is structural: if the registry 'locked/tokenized' state is not enforced (or is bypassed), the same credit can back both an on-chain token and an off-chain claim — the exact failure the escrow and the retirement-note linkage exist to prevent.",
+    "Verifier-gated approval is a human trust anchor with no on-chain guarantee; it is slow, centralised, and a single malicious/compromised verifier can approve fraudulent batches (Toucan blocklisted projects found bridging phased-out credits for exactly this reason).",
+    "Registry dependency: the on-chain token is only as good as the off-chain registry's serial numbers and its willingness to recognise 'tokenized' state; Verra has restricted/prohibited token creation from retired credits.",
+    "Mixed-vintage or mixed-project batches destroy the per-vintage integrity that buyers rely on; the bridge forbids it in guidance but the risk is in off-chain registry misuse.",
+    "Pool tokens add a layer of abstraction (KLIMA/BCT vs TCO2) that must be redeemed before retirement; a failure at the redemption layer strands the claim.",
+    "No smart-contract guarantees about *additionality* or permanence of the underlying environmental benefit — those are registry/methodology questions the token cannot answer."
+  ],
+  "quality_attributes": {
+    "security": 5,
+    "cost_efficiency": 5,
+    "scalability": 6,
+    "decentralization": 3,
+    "composability": 9,
+    "liquidity": 8,
+    "simplicity": 4,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Double counting / double bridging: bridging the same registry credit twice (e.g. two batches claiming one serial number, or re-bridging an already-tokenized batch) mints twice the TCO2 against one environmental benefit. Mitigated by escrow and the retirement-note ↔ NFT-id linkage, but only as strong as the registry's serial-number uniqueness.",
+    "Fraudulent / misattributed serial number: a bad actor submits a serial number from a different project, vintage, or quantity, or from a retired/fraudulent project; if the verifier misses it, the batch is tokenised against a claim that does not exist. Toucan blocklisted two projects for bridging HFC-23 credits that should no longer be issued.",
+    "Mixed-vintage batching: retiring credits of different vintages in one registry event breaks per-vintage accounting and can let a buyer receive a vintage they did not pay for.",
+    "Escrow race / stuck in-flight request: if a detokenisation or retirement is escrowed on-chain but the registry request is never finalised (or finalises off-chain without the on-chain finalisation), the TCO2 is locked indefinitely or the registry and chain disagree.",
+    "Pool-token redemption failure / inflation: if the pool token (BCT/NCT/KLIMA) can be minted against TCO2 that is already retired or escrowed, the abstraction layer becomes unbacked.",
+    "Registry rug / policy change: Verra (or another registry) changes its terms to prohibit or invalidate tokenized credits, stranding on-chain tokens that no longer map to a registry claim.",
+    "Phased-out / non-additional credits: credits issued by methodologies or vintages that are no longer valid (like HFC-23) are bridged and sold as if current, a quality attack the token contract cannot detect."
+  ],
+  "mitigations": [
+    "Enforce a strictly one-to-one registry serial number ↔ batch NFT ↔ tokenized-amount mapping, and reject duplicate serial numbers on-chain.",
+    "Lock/tokenize the credit in the source registry for the token's lifetime, so it cannot be claimed off-chain while the token exists.",
+    "Require verifier approval (or, in future, a decentralised arbitration service) before a batch is tokenised, sellable, or poolable.",
+    "Forbid (or strictly separate) batches that mix projects or vintages, and validate the serial number encodes a single (project, vintage).",
+    "Escrow TCO2 on detokenisation and retirement requests until the registry request is processed and finalised on-chain, preventing in-flight double-spend.",
+    "Emit a `Retired` event and mint a `RetirementCertificate` NFT referencing the on-chain retirement event ids (plus beneficiary/message), so the claim is independently auditable.",
+    "Only allow retirement of fully-backed fungible TCO2 (not pool tokens), bounded by the caller's retired holdings, so a token cannot be retired twice.",
+    "Track and gate credit quality upstream (vintage cutoffs, methodology eligibility, blocklists) — the token contract cannot launder quality, so the bridge must."
+  ],
+  "audit_checklist": [
+    "Is there a strict one-to-one mapping between registry serial number, batch NFT, and tokenized amount, with duplicate serials rejected?",
+    "Is the credit in a 'locked/tokenized' state in the source registry for the token's lifetime (no simultaneous off-chain claim)?",
+    "Is verifier (or decentralised) approval required before a batch is tokenised, sold, pooled, or used as collateral?",
+    "Are batches strictly limited to a single (project, vintage), and is mixed-vintage retirement prevented/flagged?",
+    "Are detokenisation and retirement requests escrowed on-chain until the registry request is finalised, preventing in-flight double-spend?",
+    "Does retirement emit a verifiable event/certificate referencing the on-chain retirement event ids, and can the underlying registry linkage (serial number) be checked against the registry?",
+    "Is retirement bounded by the caller's retired TCO2 balance, and is retirement of pool tokens (BCT/NCT) correctly disallowed (redeem to TCO2 first)?",
+    "Does the bridge account for registry policy changes (e.g. Verra prohibiting tokenization from retired credits) and can it halt bridging if the source registry changes its rules?",
+    "Are credit-quality gates (vintage cutoff, methodology eligibility, project blocklist) enforced, given that the token contract cannot verify quality?",
+    "Is the human verifier a single point of trust, and is there a path (e.g. decentralised arbitration) to reduce that trust?"
+  ],
+  "related_patterns": ["erc1155", "erc721", "erc6551-tba", "erc4626-vault", "arweave-permanent", "erc3643-compliance", "tokenization", "green-blockchain-patterns"],
+  "design_principles": [
+    "Bridging a credit must *move* it into a locked/tokenised registry state, never *copy* it — one environmental benefit, one on-chain representation.",
+    "Link the two registries bidirectionally (registry retirement note ↔ on-chain batch id) so the claim is publicly auditable end to end.",
+    "One credit = one serial number = one batch; never mix projects or vintages within a batch.",
+    "Escrow in-flight state (detokenisation, retirement) until the off-chain action finalises, so requests cannot be double-spent.",
+    "Programmatic retirement must be verifiable against the registry, not just a burn on-chain.",
+    "The token contract cannot guarantee credit quality — quality gates must live in the bridge and the registry, not in Solidity."
+  ],
+  "best_practices": [
+    "Track credit quality upstream (vintage cutoffs, methodology, blocklists) — a perfectly implemented token over a bad credit is still a bad credit.",
+    "Require human or decentralised verifier approval of serial numbers before tokenisation; never auto-approve off-registry data.",
+    "Use escrow for all async registry operations (detokenise, retire) and only finalise on-chain after the registry confirms.",
+    "Emit retirement events/certificates carrying the registry id so offtakers can audit the claim independently.",
+    "Gate retirements to fully-backed fungible TCO2, not pool tokens, and bound each retirement by the caller's retired balance.",
+    "Enforce strict (project, vintage) homogeneity per batch, and document why (per-vintage buyer accounting and additionality).",
+    "Build in a kill-switch / halt on bridging if the source registry changes policy (as Verra did), so the bridge can pause rather than stranding tokens."
+  ],
+  "ecosystem": [
+    "Toucan Protocol (BatchNFT → TCO2 fungible tokens, escrow-based two-way Puro bridge, direct on-chain Verra retirements, verifier approval, RetirementCertificate NFT, BCT/NCT/CHAR pool tokens) as the canonical implementation",
+    "KlimaDAO (KLIMA token, Base Carbon Pool, BCT pool abstraction, DAO-owned carbon treasury)",
+    "MOSS and C3 (alternative registry bridges; C3T for Gold Standard/Verra/ACR/CAR methodologies)",
+    "Source registries: Verra VCS (the dominant standard; restricted/prohibited tokenization from retired credits), Puro.earth (engineered removal), Gold Standard, ACR, Climate Action Reserve"
+  ],
+  "references": [
+    "Toucan Protocol, TCO2 smart contracts (retire, retireFrom, retireAndMintCertificate, requestRetirement, requestDetokenization, escrow-based Puro bridge, Verra direct retirements only), 2024 — https://docs.toucan.earth/developers/smart-contracts/tco2.md",
+    "Toucan Protocol, Documentation (bridging flow, BatchNFT, serial numbers, retirement notes, verifier approval, fractionalisation to TCO2, double-counting prevention), 2024 — https://docs.toucan.earth/llms-full.txt",
+    "Verra, Verra Addresses Crypto Instruments and Tokens (prohibits tokens based on retired credits; explores immobilising credits in registry accounts), 2022 — https://verra.org/verra-addresses-crypto-instruments-and-tokens/",
+    "KlimaDAO, Digital Carbon (tokenization of registry credits, composability, Toucan/Klima pools), 2023 — https://docs.klimadao.finance/ecosystem/digital-carbon",
+    "CarbonPlan, Zombies on the blockchain — Carbon offsets on the blockchain (28% zombie-project credits, 84.8% Paris-Agreement cut-off, 99.9% pre-2016 CORSIA-ineligible), 2022 — https://carbonplan.org/research/toucan-crypto-offsets",
+    "Toucan Protocol, Verra Bridge [Deprecated] (BatchNFT retire/serial/verifier/fractionalize flow, HFC-23 AM0001 blocklist), 2024 — https://docs.toucan.earth/resources/archives/verra-bridge-deprecated.md"
+  ],
+  "version": "1.0.1"
+}

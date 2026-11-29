@@ -1,0 +1,107 @@
+{
+  "name": "nonce-management",
+  "aliases": ["keyed-nonce", "nonce-lanes", "two-dimensional-nonce", "replay-protection", "parallel-nonce"],
+  "category": "account-abstraction",
+  "layer": "execution",
+  "context": "A single monotonically increasing `nonce` per sender does two jobs at once: it orders transactions and it prevents replay. That coupling is limiting everywhere the two requirements diverge. A user with two pending swaps cannot submit both without knowing the second nonce; a relayer offering the first transaction a free option cannot stop the second one being front-run; a smart account cannot run an administrative channel in parallel with normal operations; and a multisig's per-proposal nonces interact badly with the account's own sequence. The pattern that addresses all of these is a two-dimensional nonce — a high-dimensional key selecting an independent sequence — so ordering is only enforced within a lane, and every lane is independently replay-protected.",
+  "mechanism": "ERC-4337 splits the single `uint256` nonce of a UserOperation into a 192-bit `key` and a 64-bit `sequence`, stored per key in the EntryPoint and exposed through `getNonce(sender, key)`. The sequence is validated and incremented monotonically per `(sender, key)`; any key can be introduced at any time starting at 0. Accounts that want classic behaviour simply require `userOp.nonce < type(uint64).max` (key 0). The same idea is being pushed at the protocol level: RIP-7712 adds a `nonceKey` dimension to RIP-7560's native account-abstraction transaction type with an on-chain `NonceManager` pre-deployed contract holding `mapping(address => uint256 nonceKey => uint256 nonceSequence)`, where `nonceKey == 0` falls back to the legacy EOA nonce. For contracts that manage their own nonces, OpenZeppelin's `NoncesKeyed` follows the ERC-4337 scheme — the first 192 bits are the key and the result carries the key prefix — while plain `Nonces` implements the monotonic single-sequence case for permits and meta-transactions. Because nonces are per-account state rather than per-transaction fields, the same scheme applies to signed (EIP-2612 permit, ERC-2771 forwarder, Governor vote-by-signature) and to relayed authorisations.",
+  "invariants": [
+    "A `(account, key)` sequence is strictly monotonic and each value may be used exactly once — this is the sole replay guarantee.",
+    "Every nonce value is globally unique for the account, because the key prefix is part of the value; two lanes cannot collide.",
+    "Ordering is only guaranteed within a lane: a lane's transactions execute in sequence order, lanes are unordered relative to each other.",
+    "Migrating a keyed nonce scheme to a different key width must not reset the counter for existing keys, or previously used nonces become replayable.",
+    "A signature-consuming function must check-and-increment the nonce in the same transaction as its effect.",
+    "Legacy (key 0) behaviour must remain expressible, so EOA transactions and existing tooling keep working unchanged."
+  ],
+  "participants": [
+    {"role": "Account / smart contract", "responsibility": "Defines the key namespace and which operations belong to which lane."},
+    {"role": "EntryPoint / NonceManager", "responsibility": "Stores and validates sequences per key (ERC-4337: EntryPoint; RIP-7712: pre-deployed NonceManager)."},
+    {"role": "Bundler / builder", "responsibility": "Reads `getNonce`, tracks pending (key, sequence) pairs in the mempool, and includes at most one UserOperation per sender per bundle unless the sender is staked."},
+    {"role": "Wallet / client", "responsibility": "Presents nonce lanes to the user and fetches the next sequence per lane before signing."},
+    {"role": "Relayer", "responsibility": "Submits signed authorisations; nonce discipline is what stops a relayer from replaying or withholding to extract value."}
+  ],
+  "use_cases": [
+    "Smart accounts that need an administrative channel parallel to user operations (ERC-4337's ADMIN_KEY pattern)",
+    "Relayed and sponsored transactions where a relayer holds a free option on the signed request",
+    "Permit and meta-transaction flows that must remain valid once but not twice",
+    "Parallel independent operations (multiple swaps, several claim transactions) that should not queue behind each other",
+    "Multisig and DAO voting where proposals need independent nonces alongside account operations"
+  ],
+  "benefits": [
+    "Independent operations stop blocking each other: two swaps can be signed concurrently in separate lanes instead of requiring nonce lookahead.",
+    "Replay protection and ordering are decoupled, so an account can require ordering only where it matters (transfers) and not where it does not (claims, votes).",
+    "A relayer cannot replay a signed authorisation, because the lane's sequence has already advanced.",
+    "Migration-friendly: keyed schemes reuse the ERC-4337 layout so accounts can move between sequential and keyed behaviour without resetting state.",
+    "Cheap in the ERC-4337/OpenZeppelin layout: the key travels inside the same 32-byte word as the sequence, so there is no extra calldata cost (RIP-7712 instead uses two full words, `uint256 nonceKey || uint256 nonceSequence`)."
+  ],
+  "tradeoffs": [
+    "Everything downstream must understand lanes: `eth_getTransactionCount`-style tooling, RPCs and many wallets assume one sequential number, and some do not handle keyed nonces at all.",
+    "Users must be shown lanes explicitly, or a wallet that silently picks key 0 reintroduces the queueing problem.",
+    "Unsafe lane selection is a footgun: putting a transfer and a governance action in the same lane reintroduces the coupling the pattern removes.",
+    "Bundler mempool rules constrain parallelism: only one UserOperation per sender per bundle unless the sender is staked (ERC-4337 reputation rules).",
+    "RIP-7712 adds protocol complexity (a pre-deployed NonceManager, an extra validation frame, per-frame gas) and interacts awkwardly with EIP-7702 revocations, which still use the legacy nonce.",
+    "Concurrent lanes make reasoning about 'what order did these land in' harder, which matters for anything with economic ordering semantics."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 8,
+    "scalability": 8,
+    "decentralization": 8,
+    "composability": 7,
+    "liquidity": 4,
+    "simplicity": 5,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Cross-lane replay: reusing a consumed sequence under a different key, possible when the key is not verified against the intended operation type.",
+    "Nonce reuse by a careless relayer: submitting the same signed authorisation twice when the contract increments the nonce only on success paths or not atomically with the effect.",
+    "Front-running an ordered lane: an attacker observing a pending transaction cannot forge the victim's signature, but where authorisations are pre-signed and public (relayed permits, solver intents), a competitor can submit first or reorder lanes with economic ordering semantics to extract value.",
+    "Nonce-gap blocking: a stuck or censored low-sequence transaction in a lane blocks all higher-sequence transactions in that lane from being included, which a malicious relayer or a coincidental failure can exploit for griefing.",
+    "EIP-7702 revocation surprise under RIP-7712: keyed transactions do not bump the legacy nonce, so a previously signed EIP-7702 authorization tuple stays valid after a keyed transaction lands, defeating a nonce-bump revocation attempt."
+  ],
+  "mitigations": [
+    "Check-and-increment the nonce in the same transaction as the authorised effect, with a reentrancy guard where the effect calls out.",
+    "Verify the nonce key matches the operation type (the ERC-4337 ADMIN_KEY pattern) rather than accepting any key for any call.",
+    "Use `NoncesKeyed._useCheckedNonce(owner, key, nonce)` (or the packed `keyNonce` overload) so a wrong or replayed nonce reverts explicitly instead of silently incrementing.",
+    "When upgrading from sequential to keyed nonces, reuse the storage layout so existing sequences are preserved and not replayable.",
+    "Expose the current per-key nonce to clients (`getNonce(sender, key)`) and have the wallet read it before signing rather than guessing.",
+    "Keep key 0 for value-moving operations that genuinely need global ordering; use separate keys for claims, votes and permits."
+  ],
+  "audit_checklist": [
+    "Does every signature-consuming function check and increment the nonce in the same transaction as its effect?",
+    "Is the nonce key verified against the operation type, not merely parsed?",
+    "Does a replayed or wrong-key submission revert explicitly rather than incrementing anything?",
+    "Is the migration from sequential to keyed nonces storage-compatible, so old nonces cannot be replayed?",
+    "Are lanes chosen deliberately — value-moving operations on key 0, independent operations on separate keys?",
+    "Does tooling (RPC, wallet, indexer) correctly read per-key nonces rather than the legacy transaction count?",
+    "For ERC-4337 accounts, is `userOp.nonce` read from `getNonce(sender, key)` before bundling?"
+  ],
+  "related_patterns": ["eip712-typed-data", "meta-transactions-erc2771", "erc4337", "transaction-replacement", "multisig", "merkle-whitelist"],
+  "design_principles": [
+    "Separate ordering from replay protection — they are different requirements and one counter cannot serve both well.",
+    "Replay protection must be consumed atomically with the effect it authorises.",
+    "Lanes are a namespace, not a loophole: key 0 retains the global ordering semantics for value-moving operations.",
+    "Migration must not reset state — changing nonce width is a storage concern, not just an interface concern."
+  ],
+  "best_practices": [
+    "Adopt the ERC-4337 layout (192-bit key, 64-bit sequence) if you are building a smart account, so bundlers and tooling work unchanged.",
+    "Use OpenZeppelin's `NoncesKeyed` rather than a bespoke mapping, and `Nonces` for simple permit-style flows.",
+    "Give each independent user action its own key, and document the key namespace publicly so front-ends can pick correctly.",
+    "In wallets, show pending lanes and let users submit concurrently instead of auto-incrementing a single counter.",
+    "For relayer flows, always bind the signature to a domain that includes chainId and the verifying contract, not just a nonce."
+  ],
+  "ecosystem": [
+    "ERC-4337 Account Abstraction Using Alt Mempool — semi-abstracted nonce (192-bit key + 64-bit sequence) and `EntryPoint.getNonce`",
+    "RIP-7712 (two-dimensional nonce for RIP-7560 native account abstraction, on-chain NonceManager pre-deployed contract)",
+    "OpenZeppelin Contracts `Nonces` and `NoncesKeyed` utilities",
+    "ERC-2612 permit nonces as the canonical single-sequence signed-authorisation case",
+    "ERC-2771 forwarder per-signer nonces; Governor `GovernorNoncesKeyed` for vote-by-signature"
+  ],
+  "references": [
+    "Vitalik Buterin, Yoav Weiss, Dror Tirosh, Shahaf Nacson, Alex Forshtat, ERC-4337: Account Abstraction Using Alt Mempool, 2021 — https://eips.ethereum.org/EIPS/eip-4337",
+    "Vitalik Buterin, Yoav Weiss, Alex Forshtat, Dror Tirosh, Shahaf Nacson, RIP-7712: Nonce manager for native account abstraction, 2023 — https://github.com/ethereum/RIPs/blob/master/RIPS/rip-7712.md",
+    "Martin Lundfall, ERC-2612: Permit Extension for EIP-20 Signed Approvals, 2020 — https://eips.ethereum.org/EIPS/eip-2612",
+    "OpenZeppelin, Utils API Reference (Nonces, NoncesKeyed, ERC-4337 keyed nonce layout and upgrade-safety), 2025 — https://docs.openzeppelin.com/contracts/5.x/api/utils"
+  ],
+  "version": "1.0.0"
+}

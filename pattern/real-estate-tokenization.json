@@ -1,0 +1,113 @@
+{
+  "name": "real-estate-tokenization",
+  "aliases": ["property-tokenization", "real-estate-rwa", "fractional-property-ownership"],
+  "category": "token-standard",
+  "layer": "token-standard",
+  "context": "Property is a legal claim recorded in a county registry and enforced by courts, not a cryptographic balance. A token alone cannot make a token holder the owner of a building: an ERC-721 transfer moves a token and nothing else. Tokenized real estate therefore has to solve two problems that crypto-native assets never face — establishing that the on-chain token and the off-chain title are the same claim, and keeping them that way through secondary transfers. The working pattern is a legal wrapper first (an SPV, LLC, or trust that holds deeded title), a permissioned token representing equity in that wrapper, and on-chain gates enforcing every securities-law and land-registry constraint at the moment of transfer.",
+  "mechanism": "An SPV takes deeded title to the property. Shares in the SPV — not the building — are what the token represents, so the legal wrapper must exist before minting. Because the tokenised share is a security in most jurisdictions, transfers route through compliance machinery rather than open ERC-20 semantics: an IdentityRegistry records per-holder country, accreditation status, KYC expiry, and sanctions flags; a Compliance module returns a readable rejection reason for each rejected transfer; the token overrides `_update` so every transfer and every mint passes through those checks. Reg D 506(c) offerings gate on accredited-only and the 100/2000-holder caps are counted on-chain so they are enforceable rather than advisory; Reg S offerings exclude US persons and check country on every transfer; Rule 144-style lockups block secondary transfers while leaving issuance open; a per-holder ceiling is checked before any balance changes. Freezing, forced transfer, and wallet recovery are implemented because a court order and a lost key are both real. Rent is distributed pro-rata against a checkpointed snapshot of holders taken when the income was earned, not when it is claimed. Fabrica's structure is the same idea for land: a trust holds title at the county level, an ERC-1155 controls the trust, and the California Board of Equalization confirmed that transferring the token is a transfer of the underlying real property.",
+  "invariants": [
+    "The legal wrapper (SPV/trust) must hold title before any token is minted; a token without a corresponding legal claim is worthless.",
+    "Every transfer, mint, and burn MUST pass the compliance check — no code path may bypass the `_update` override.",
+    "Holder-count regulatory caps must be computed on-chain from actual balances, not from an off-chain registry that can drift.",
+    "Per-holder ceilings must be checked before the balance write, and the check must not be bypassable via batch or permit paths.",
+    "Revenue distribution must be pro-rata to a snapshot of holders at the time the revenue was earned, not to current holders at claim time.",
+    "A forced transfer or freeze must be attributable to a named authority and reversible only through governance, with an event trail."
+  ],
+  "participants": [
+    {"role": "SPV / legal wrapper", "responsibility": "Holds deeded title to the property; issues shares that the token represents."},
+    {"role": "Property administrator / manager", "responsibility": "Operates the property, charges debt against it, and performs the off-chain filings and payments the token cannot."},
+    {"role": "Identity registry", "responsibility": "Holds per-investor identity, jurisdiction, accreditation, KYC expiry, and sanctions status."},
+    {"role": "Compliance rule engine", "responsibility": "Evaluates configurable rules (country, accreditation, holder caps, lockups, ceilings) and returns a readable rejection reason."},
+    {"role": "Property token", "responsibility": "Permissioned ERC-20 or ERC-1155 whose _update enforces the compliance gates, with checkpointed balance history."},
+    {"role": "Rent distributor", "responsibility": "Snapshot-based pro-rata payout, claimed pull-style."}
+  ],
+  "use_cases": [
+    "Fractional ownership of individual properties offered to accredited investors under Reg D 506(c)",
+    "Offshore Reg S offerings that must exclude US persons at the contract level",
+    "Real-estate-backed lending — the token is the collateral, and a protocol can verify title state on-chain",
+    "Tokenizing land already owned so the owner gains liquidity without a legislative change",
+    "Rental income distribution to fractional holders"
+  ],
+  "benefits": [
+    "24/7 settlement and fractional ownership, cutting the deposit size that historically excludes retail from property.",
+    "Transparent, immutable ownership registry that anyone can verify without asking the transfer agent.",
+    "Compliance is enforced in the contract, so it survives integration by a DEX or a direct call, not just in the frontend.",
+    "On-chain document attestation lets an investor prove an appraisal existed at a timestamp and that a named professional signed it.",
+    "Lending protocols can verify title and mortgage state on-chain rather than trusting paperwork."
+  ],
+  "tradeoffs": [
+    "The legal wrapper is not optional — an unaudited token with no SPV has no legal standing at all.",
+    "Illiquidity: the holder set is compliance-gated, so a thin secondary market is the normal condition rather than a bug.",
+    "Secondary transfers are permissioned, which defeats permissionless composability and most DEX liquidity.",
+    "Property tax, maintenance, and foreclosure are inherently off-chain events that must be mirrored by an administrator who holds significant power.",
+    "Jurisdiction-specific: US land law, securities exemptions, and accreditation rules differ per state and per offering; the contract is only half the system.",
+    "Freeze and forced-transfer powers are necessary operationally and are also a standing confiscation risk for holders."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 5,
+    "scalability": 6,
+    "decentralization": 4,
+    "composability": 4,
+    "liquidity": 3,
+    "simplicity": 4,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Compliance bypass via a transfer path that skips `_update` (e.g. a bespoke mint/batch function or an inherited hook).",
+    "Accreditation-gate circumvention by transferring to a pooled address that mixes accredited and non-accredited holders.",
+    "Key compromise of the administrator enabling a mass freeze or forced transfer of investor property.",
+    "Holder-cap gaming: splitting a position across addresses to stay under the 100/2000-holder threshold.",
+    "Revenue-snatching — claiming rent immediately after a purchase using the current holder set rather than the snapshot.",
+    "Oracle/front-running of the attestation record, swapping an appraisal hash after an investor has committed capital."
+  ],
+  "mitigations": [
+    "Implement ERC-3643 (or a T-REX-equivalent) with compliance enforced inside `_update` on every balance-changing path.",
+    "Count holders on-chain from balances and enforce the regulatory cap at mint time, with a documented exemption path.",
+    "Store a checkpointed balance history so rent distribution is computable against any historical snapshot.",
+    "Make freeze/forced-transfer a multisig or timelocked governance action with mandatory events, never a single EOA.",
+    "Gate free minting and free transfers separately from compliance so issuance can stay open while secondary transfer is locked.",
+    "Hash and sign each property document, record the attestor by name and address, and keep revocation events so withdrawn attestations remain visible.",
+    "Legal review is a deployment gate, not a post-launch task: counsel, SPV formation, and the offering exemption come first."
+  ],
+  "audit_checklist": [
+    "Does every balance-changing function route through the compliance check, including batch, permit, mint, and burn paths?",
+    "Are Reg D/Reg S, accreditation, holder-cap, lockup, and per-holder ceiling rules implemented on-chain rather than only in the frontend?",
+    "Is the per-holder ceiling checked before the balance write, and is it enforced on the mint path too?",
+    "Is revenue distribution computed against a historical holder snapshot rather than current balances?",
+    "Are freeze, forced transfer, and recovery restricted to a multisig or timelocked governance, with events emitted?",
+    "Does the contract expose which legal document backs each property, with an immutable hash and a named attestor?",
+    "Is there a documented procedure for the case where the SPV is dissolved, foreclosed, or loses title?",
+    "Has the deployed contract passed a security audit before any real capital?"
+  ],
+  "related_patterns": ["tokenization", "tokenized-treasury-rwa", "timelock", "soulbound-token", "erc3643-compliance"],
+  "design_principles": [
+    "Legal structure first, token second — never mint a representation of an asset whose ownership structure does not yet exist.",
+    "Compliance in the contract, not the UI: it must be impossible to bypass even via a DEX, an integrator, or a direct call.",
+    "Immutable attestations with a revocation trail: proving that a document existed is possible; proving it never existed is not.",
+    "Revenue is earned by whoever held the asset when the revenue arose, which requires checkpointed balances."
+  ],
+  "best_practices": [
+    "Use an SPV or trust that actually holds title, and mirror the token class to the share class.",
+    "Start with a proven compliance stack (ERC-3643 / T-REX) rather than rolling your own rule engine.",
+    "Take distribution to the highest regulatory standard you might need — exceeding Reg D minimums is cheap; retrofitting is not.",
+    "Document the chain of custody: title deed, appraisal, inspection, and insurance each hashed and attested by a named professional.",
+    "Model rent as snapshot-based pro-rata and claim it pull-style, so one non-claiming holder cannot block others.",
+    "Have securities counsel and a third-party audit before mainnet; unaudited property tokens are a legal and reputational liability."
+  ],
+  "ecosystem": [
+    "ERC-3643 permissioned token standard and the T-REX reference suite",
+    "Securitize / Tokeny as tokenisation service providers for RWA issuance",
+    "Fabrica's ERC-1155 trust-wrapper model for US land, confirmed by the California Board of Equalization",
+    "RealT as an ERC-20 fractional property platform (Delaware series LLC, Reg D/Reg S offerings)",
+    "EleveX as an ERC-1155 fractional property platform",
+    "On-chain mortgage and lending protocols accepting property tokens as collateral"
+  ],
+  "references": [
+    "ERC-6065: Real Estate Token (Real Estate NFT), 2023 — https://ercs.ethereum.org/ERCS/erc-6065",
+    "Fabrica, Land tokenization protocol documentation and trust instruments, 2025 — https://fabrica.land/",
+    "EleveX, Tokenizing Real Estate, 2024 — https://elevex.ai/tokenizing-real-estate/",
+    "REChain, Tokenised real estate reference implementation notes, 2026 — https://rechain-nine.vercel.app/ (unverified: direct fetch returned HTTP 429; URL search-indexed with matching description; pending browser-lane escalation id 4)"
+  ],
+  "version": "1.0.0"
+}

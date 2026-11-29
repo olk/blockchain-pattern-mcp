@@ -1,0 +1,116 @@
+{
+  "name": "wormhole-messaging",
+  "aliases": ["wormhole", "vaa", "guardian-network", "cross-chain-messaging", "ntt"],
+  "category": "bridge",
+  "layer": "bridge",
+  "context": "Two blockchains cannot verify each other's state, so nothing minted on chain B can be recognised as backed by anything that happened on chain A without an assumption. Cross-chain messaging protocols supply that assumption: a set of independent validators observes events on every connected chain, and a threshold of their signatures becomes a portable, verifiable attestation — a signed VAA — that any contract on any other chain can check for itself. Wormhole is the reference design: a permissioned, reputation-based guardian network rather than a token-incentivised one, with governance for upgrades and an accounting layer that caps the damage a compromised chain can do.",
+  "mechanism": "A Core Contract on the source chain emits an application message. Guardians — 19 of the largest validator companies — each run a *full node* of every fully-observed chain, so a chain suffering a consensus attack disconnects from the network rather than producing invalid attestations; on delegated chains a configured subset observes and gossips a `SignedDelegateObservation`, and canonical guardians sign only after the delegate quorum is reached. Once 13-of-19 signatures accumulate, the message becomes a signed Verifiable Action Approval (VAA). The destination chain's Core Contract verifies the 13 signatures against the current guardian set and the emitter's address, then calls the registered handler. The Executor, which delivers messages, is explicitly untrusted: it can delay delivery but cannot forge or alter a VAA. Guardian-signed governance holds upgrades, guardian-set changes, and emergency transfers to a two-thirds supermajority. The Governor is a separate per-guardian rate limiter: it delays token-bridge messages whose aggregate notional value exceeds per-chain single-transaction or 24h USD thresholds, giving guardians a window to drop fraudulent VAAs. The Global Accountant, an integrity checker on Wormchain, is a further layer: guardians only sign a transfer if applying it does not make any chain's account balance negative, which bounds the impact of a fully compromised source chain. Native Token Transfers split the role into a Manager (per-token, handles lock/burn, rate limits, and attestation thresholds) and Transceivers (message verification, swappable for custom attesters), with an outbox/inbox pattern for relaying.",
+  "invariants": [
+    "A VAA is valid only if it carries at least the current threshold (13-of-19) of guardian signatures and the emitter matches a registered address for the source chain.",
+    "A VAA MUST be consumed at most once on the destination chain; replay protection is a hard requirement.",
+    "The Executor MUST NOT be able to alter, forge, or reorder the *content* of a VAA — only its delivery timing.",
+    "Total supply of a bridged asset across all chains MUST never exceed the amount locked or burned on the source chain.",
+    "Guardian governance actions MUST require a two-thirds supermajority, the same bar as ordinary attestations.",
+    "Chain reconfiguration (adding or removing guardians, changing the threshold) must be an explicit, observable event."
+  ],
+  "participants": [
+    {"role": "Guardians (19)", "responsibility": "Run full nodes of every connected chain, observe events, and sign VAAs to a 13-of-19 threshold."},
+    {"role": "Core Contract", "responsibility": "Publishes messages on the source chain and verifies VAA signatures on the destination chain."},
+    {"role": "Executor / relayer", "responsibility": "Delivers messages. Untrusted for content; affects only timing and availability."},
+    {"role": "Governor", "responsibility": "Per-guardian notional rate limiter: delays token-bridge transfers exceeding per-chain single-transaction or 24h USD thresholds so guardians can drop fraudulent VAAs."},
+    {"role": "Global Accountant", "responsibility": "Integrity checker that blocks transfers which would drive a chain's account balance negative."},
+    {"role": "NTT Manager and Transceivers", "responsibility": "Per-token lock/burn, rate limiting, and M-of-N attestation thresholds for token transfers."}
+  ],
+  "use_cases": [
+    "Lock-and-mint bridging of tokens between EVM chains, Solana, and non-EVM networks",
+    "Generic cross-chain messaging for applications that need a verified attestation from another chain",
+    "Native Token Transfers, where the token contract itself is the canonical record rather than a wrapper",
+    "Moving tokenised assets such as BlackRock's BUIDL across multiple chains under one token identity",
+    "Interoperability layers that aggregate many chains into one messaging fabric"
+  ],
+  "benefits": [
+    "Permissionless integration: any application can register an emitter and consume VAAs on any supported chain.",
+    "The verification is entirely on-chain — a contract checks guardian signatures itself and does not trust the relayer.",
+    "Chain-agnostic: the same VAA is verifiable on every connected chain, so bridges are not point-to-point integrations.",
+    "Separation of concerns: security (guardians) is decoupled from delivery (executor), so each can change without the other.",
+    "The Global Accountant bounds the worst case — a compromised chain cannot mint unbacked assets and drain the native chain."
+  ],
+  "tradeoffs": [
+    "A permissioned guardian set is a board of named companies, not a decentralised network; security is a reputational and legal assumption, not a cryptographic one.",
+    "A 13-of-19 threshold means thirteen colluding or compromised guardians are required to forge messages, while seven withholding guardians can halt them; a chain-level consensus failure they all observe disconnects that chain rather than producing invalid attestations.",
+    "The February 2022 exploit showed the failure mode: a signature-verification bypass in the Solana Core Contract (spoofed instruction-sysvar account) allowed minting 120,000 unbacked wETH, and Jump Crypto recapitalised the bridge to restore backing.",
+    "Verification cost scales linearly with guardian count, which constrains how large the set can grow without threshold signatures.",
+    "Availability depends on Guardian uptime and on timely manual response to Governor-queued or Accountant-rejected transfers; there is no automatic fallback.",
+    "Delegated Guardian Sets reduce operational cost but lower the effective observation quorum for the delegated chain."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 6,
+    "scalability": 8,
+    "decentralization": 5,
+    "composability": 9,
+    "liquidity": 8,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Guardian collusion or key compromise above the threshold, forging VAAs that mint unbacked assets.",
+    "Contract-level exploit on a token bridge (as in 2022) that mints without a corresponding lock or burn.",
+    "Message replay on the destination chain if the consumed-VAA set does not prevent re-execution.",
+    "Relay-level denial of service by withholding a message indefinitely; the Executor can delay but cannot alter.",
+    "Source-chain compromise producing messages that pass the accountants but still attempt to drain a native chain's escrow.",
+    "Governance capture enabling an upgrade that installs a backdoored Core Contract across every connected chain at once."
+  ],
+  "mitigations": [
+    "Use the Global Accountant as an integrity checker in enforcing mode so guardians will not sign a transfer that would drive any account negative.",
+    "Maintain replay protection on the destination chain — each VAA consumed once, tracked by its hash.",
+    "Have every guardian run a full node rather than a light node, so a chain consensus failure disconnects the network instead of producing invalid attestations.",
+    "Set NTT rate limits on both source and destination so a single compromise cannot move the full escrow in one step.",
+    "Require two-thirds supermajority for governance, matching the attestation bar.",
+    "Whitelist registered emitters per chain and restrict the applications that can consume VAAs, so only expected sources can trigger destination-side effects.",
+    "Publish the guardian set and any per-chain delegated thresholds on-chain and in the dashboard."
+  ],
+  "audit_checklist": [
+    "Does the destination contract verify the VAA signature set against the *current* guardian set and reject stale configurations?",
+    "Is the emitter address checked against the registered address for the source chain?",
+    "Is replay protection in place — is a consumed VAA rejected on second use?",
+    "Is the Executor assumed untrusted, with no path where it can influence message content?",
+    "Are rate limits configured on both the source and destination NTT managers?",
+    "Is the Global Accountant in enforcing mode rather than log-only for the chains in scope?",
+    "Is governance of the Core Contract and the guardian set restricted to a two-thirds supermajority?",
+    "For delegated chains, is the delegate quorum documented and enforced before canonical guardians sign?"
+  ],
+  "related_patterns": ["lock-mint-bridge", "tokenized-treasury-rwa", "tokenization", "sidechain-validator", "zk-rollup", "validium"],
+  "design_principles": [
+    "The relay moves bytes; the guardians establish truth. Never let the transport layer influence content.",
+    "Verification must be on-chain and independent — a contract should be able to check a message without trusting anyone.",
+    "Bound the blast radius of any single compromise: the accountant exists so one bad chain cannot drain the others.",
+    "Separate security from delivery so each can evolve without invalidating the other."
+  ],
+  "best_practices": [
+    "Use Native Token Transfers rather than a lock-and-mint wrapper where the asset is natively issued on multiple chains.",
+    "Configure the Global Accountant in enforcing mode; log-only provides no protection.",
+    "Set conservative rate limits on NTT managers and adjust them only after observing real traffic.",
+    "Register only the emitters you need per chain and restrict which applications can consume VAAs.",
+    "Monitor guardian set changes, governor actions, and NTT peer registrations as security events.",
+    "Document the guardian trust model wherever you describe the bridge's security — it is a reputation-based PoA, not a token-based one."
+  ],
+  "ecosystem": [
+    "Wormhole Guardian network (19 validators, 13-of-19 threshold) and the Core Contract on each chain",
+    "Wormhole NTT (Manager + Transceivers) as the native-issuance cross-chain token standard",
+    "Global Accountant as an integrity checker across Token Bridge and NTT flows",
+    "Wormhole Gateway / Portal bridge and Connect as consumer interfaces",
+    "Used as the cross-chain transport for BlackRock BUIDL across Ethereum, Solana, Aptos, Arbitrum, Avalanche, Optimism, Polygon, and additional networks such as BNB Chain"
+  ],
+  "references": [
+    "Wormhole Foundation, Security, 2026 — https://wormhole.com/docs/protocol/security/",
+    "Wormhole Foundation, Guardians, 2026 — https://wormhole.com/docs/protocol/infrastructure/guardians/",
+    "Wormhole Foundation, Native Token Transfers Architecture, 2026 — https://wormhole.com/docs/products/token-transfers/native-token-transfers/concepts/architecture/",
+    "Wormhole Foundation, Native Token Transfers Security, 2026 — https://wormhole.com/docs/products/token-transfers/native-token-transfers/concepts/security/",
+    "Wormhole Foundation, Global Accountant whitepaper, 2022 — https://github.com/wormhole-foundation/wormhole/blob/main/whitepapers/0011_accountant.md",
+    "Wormhole Foundation, Governor whitepaper — https://github.com/wormhole-foundation/wormhole/blob/main/whitepapers/0007_governor.md",
+    "Wormhole, Incident Report 02/02/22, 2022 — https://wormholecrypto.medium.com/wormhole-incident-report-02-02-22-ad9b8f21eec6 [unverified: fetch blocked HTTP 403 on 2026-10-24; claims corroborated via CertiK analysis below]",
+    "CertiK, Wormhole Bridge Exploit Incident Analysis, 2022 — https://www.certik.com/blog/wormhole-bridge-exploit-incident-analysis"
+  ],
+  "version": "1.0.0"
+}

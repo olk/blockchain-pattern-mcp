@@ -1,0 +1,108 @@
+{
+  "name": "walletconnect-protocol",
+  "aliases": ["walletconnect", "wc-v2", "caip-25", "wallet-rpc-bridge"],
+  "category": "developer-tooling",
+  "layer": "networking",
+  "context": "Injected browser providers only work when the dApp and the wallet are in the same browser context. Mobile wallets are separate apps. Desktop wallets are separate processes. A user holding funds in an app on their phone cannot connect it to a dApp in a desktop browser through `window.ethereum`. WalletConnect solves the general problem: a relay-mediated, encrypted JSON-RPC channel between two clients — the dApp and the wallet — regardless of platform, browser, or device. It is the default connector for anything that is not a browser extension in the same tab.",
+  "mechanism": "WalletConnect v2 deliberately decouples pairing from session. A dApp shows a URI containing a pairing topic derived from a public key; scanning or deep-linking it creates a pairing. The dApp then sends `wc_sessionPropose` over the pairing topic with its public key, relays, required namespaces (chains, methods, events), and metadata. The wallet generates its own key pair, replies on the pairing topic with its public key, and broadcasts a settlement payload (`wc_sessionSettle`) on a session topic. Both sides derive the same symmetric key via key agreement; the session topic is the SHA-256 hash of that key. From then on, all traffic flows over the session topic, encrypted, carrying CAIP-27 JSON-RPC requests such as `eth_sendTransaction`, `personal_sign`, and `eth_signTypedData_v4`. The pairing topic continues to exist alongside the session so a new session can be proposed without re-pairing. CAIP-25 replaces the one-shot connection with a persistent authorisable session: the wallet MAY return a `sessionId`, and the caller manages the session lifecycle with `wallet_createSession`, `wallet_getSession`, `wallet_revokeSession`, and `wallet_sessionChanged`, with scopes expressed through CAIP-2/CAIP-104 identifiers (accounts as CAIP-10) so one authorisation covers many chains precisely.",
+  "invariants": [
+    "Session traffic MUST be encrypted end-to-end between the two clients; the relay MUST never see plaintext.",
+    "The session topic MUST be derived from a key agreement over both parties' public keys, never from a shared secret chosen by one party.",
+    "A session's namespaces MUST define the exact chains, accounts, methods, and events the wallet has authorised; requests outside them MUST be rejected.",
+    "Session expiry MUST be enforced, and the wallet MUST be able to revoke a session unilaterally.",
+    "The pairing topic and the session topic MUST be distinct, so pairing material is not reusable as session material."
+  ],
+  "participants": [
+    {"role": "DApp client", "responsibility": "Proposes the session, derives keys, and issues CAIP-27 JSON-RPC requests over the session topic."},
+    {"role": "Wallet client", "responsibility": "Responds to the proposal, approves or rejects namespaces, signs requests, and can revoke the session."},
+    {"role": "Relay", "responsibility": "Routes encrypted messages between topics. It is untrusted with respect to content and trusted only for availability."},
+    {"role": "WalletConnect Cloud project", "responsibility": "Issues the projectId, namespacing quotas, and relay access."},
+    {"role": "In-app / browser wallet", "responsibility": "Implements the responder side inside a web view or extension."}
+  ],
+  "use_cases": [
+    "Connecting a mobile wallet to a desktop dApp",
+    "Any non-extension wallet: web-based wallets, social login wallets, and hardware bridges",
+    "Wallet-as-a-service for apps that do not want to run their own wallet infrastructure",
+    "Long-lived sessions with persistent, revocable authorisation across many chains (CAIP-25)"
+  ],
+  "benefits": [
+    "Platform-agnostic connection: the same protocol works across mobile, desktop, web view, and in-app wallets.",
+    "The relay is a dumb pipe — end-to-end encryption means it cannot read requests or signatures.",
+    "Session and pairing are decoupled, so a wallet can maintain multiple sessions from one pairing.",
+    "Namespaces express authorisation precisely per chain, method, and event, which is a real security boundary.",
+    "CAIP-25 makes the session a first-class, revocable object rather than a connection flag."
+  ],
+  "tradeoffs": [
+    "Requires a projectId from WalletConnect Cloud — a third-party dependency and a quota limit on connections.",
+    "The relay is a liveness dependency: if it is unavailable or the project is throttled, connections fail.",
+    "Deep-link handoff in browsers kills the dApp's websocket before the wallet replies, so proposals can hang unless the URI carries the full context.",
+    "Mobile UX requires a scanning or deep-link step that desktop users never face, and it is a measurable drop-off point.",
+    "Namespaced authorisation is strict, which means a dApp must request exactly what it needs or users see a confusing permission dialog.",
+    "Session keys live on the device, so wallet loss means losing active sessions until the dApp re-establishes them."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 5,
+    "scalability": 8,
+    "decentralization": 4,
+    "composability": 9,
+    "liquidity": 4,
+    "simplicity": 6,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Phishing via a malicious wallet list or a spoofed projectId prompt in a cloned dApp.",
+    "Relay-level metadata analysis: even with encrypted payloads, the relay sees topic subscriptions and message timing, which can correlate sessions.",
+    "Namespace over-request in the dApp asking for more chains/accounts than it uses, widening exposure if the wallet is compromised.",
+    "Session replay on a shared device if session keys persist after logout.",
+    "Deep-link interception by another app registering the same custom URL scheme.",
+    "ProjectId leakage allowing an attacker to consume the dApp's connection quota or impersonate the project."
+  ],
+  "mitigations": [
+    "Request the narrowest namespaces the dApp actually uses, and split dApps by chain rather than requesting everything.",
+    "Keep the projectId out of public logs and analytics; treat it as a per-project credential.",
+    "Verify chain and account display at the point of every signature request so a wrong-network session is visible.",
+    "Expire sessions and clear session keys on wallet logout; do not persist them across a shared device session.",
+    "Use deep links with claimed HTTPS or universal links where possible, to resist custom-scheme interception.",
+    "Assume the relay is untrusted: never send anything sensitive outside the encrypted envelope."
+  ],
+  "audit_checklist": [
+    "Is the projectId excluded from logs, error reporting, and client-side analytics?",
+    "Are namespaces scoped to exactly the chains, methods, and events used?",
+    "Is the active chain and account surfaced at the point of signing?",
+    "Are sessions expiring, and can they be revoked from the wallet side?",
+    "Are session keys cleared on logout and on device lock?",
+    "Is deep linking done with claimed HTTPS / universal links where the platform supports it?",
+    "Are relay topics and message contents kept end-to-end encrypted, with no plaintext payload on the topic?"
+  ],
+  "related_patterns": ["rainbowkit-pattern", "session-keys-pattern", "social-recovery-pattern", "stealth-address-pattern", "user-operations-erc4337"],
+  "design_principles": [
+    "Separate the pairing channel from the session channel — one does not constrain the other.",
+    "Treat the relay as untrusted for content and trusted only for availability.",
+    "Express authorisation as explicit, per-chain, per-method namespaces so permission is legible.",
+    "Make the session a revocable object with an identity, not a boolean connection flag."
+  ],
+  "best_practices": [
+    "Implement the proposal flow exactly: `wc_sessionPropose` → response → settlement → acknowledgement.",
+    "Include both requiredNamespaces and optionalNamespaces so users can partially approve.",
+    "Use CAIP-25 `wallet_createSession` for persistent sessions and handle `wallet_sessionChanged` notifications.",
+    "Reject any request whose method or chain is outside the approved namespaces — do this client-side as defence in depth.",
+    "Pair with RainbowKit/wagmi rather than implementing the protocol directly.",
+    "Provide a QR code and a deep link for mobile, and handle the browser-suspension case explicitly."
+  ],
+  "ecosystem": [
+    "WalletConnect v2 Sign API with pairing/session decoupling and CAIP-27 request envelopes",
+    "CAIP-25 session authorization with sessionId, wallet_getSession, wallet_revokeSession, wallet_sessionChanged",
+    "WalletConnect Cloud projectId provisioning and relay infrastructure",
+    "wagmi/RainbowKit connectors as the common integration path",
+    "EIP-6963 as the complementary in-browser discovery mechanism for extension wallets"
+  ],
+  "references": [
+    "WalletConnect, Session Proposal specification, 2024 — https://specs.walletconnect.com/2.0/specs/clients/sign/session-proposal",
+    "WalletConnect, Sign API Overview, 2024 — https://specs.walletconnect.com/2.0/specs/clients/sign",
+    "WalletConnect, RPC Methods specification, 2025 — https://specs.walletconnect.com/2.0/specs/clients/sign/rpc-methods",
+    "WalletConnect, Data Structures specification, 2024 — https://specs.walletconnect.com/2.0/specs/clients/sign/data-structures",
+    "Chain Agnostic Improvement Proposals, CAIP-25: session authorization, 2024 — https://github.com/ChainAgnostic/CAIPs/blob/master/CAIPs/caip-25.md"
+  ],
+  "version": "1.0.0"
+}

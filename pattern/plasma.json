@@ -1,0 +1,101 @@
+{
+  "name": "plasma",
+  "aliases": ["plasma-chain", "plasma-cash", "child-chain", "commit-chain"],
+  "category": "l2-scaling",
+  "layer": "scaling-l2",
+  "context": "Plasma was the first general framework for moving computation off a blockchain while keeping the root chain as the arbiter of state. A child chain executes and commits to its own blocks, publishing only periodic Merkle commitments to the root chain. Because the root chain cannot see the child's transactions, it also cannot decide who is right when a user claims ownership — so Plasma's defining contribution is not the rollup but the exit game: a challenge/response protocol where an exit is only final after a dispute period during which anyone can prove the claimant is lying. Plasma is the ancestor of optimistic rollups, ZK-rollups, and validiums, and understanding it explains why every later design either posts data to L1 or adds a proof.",
+  "mechanism": "A Plasma chain runs its own consensus (often a single operator) and periodically publishes Merkle roots of its blocks and of spent coins/coinsets to contracts on the root chain. Users exit by submitting a range proof of their coins to the root-chain contract. The exit then sits through a challenge period (typically a week). During that window anyone may challenge, most commonly by showing that the exited coins have already been spent in a later block (a spent-coin challenge), which cancels the exit; or by showing the coin was never deposited, which cancels it immediately. Plasma Cash uses a UTXO model with individually provable coin IDs; generalized Plasma replaces coins with predicate contracts and state updates, where each predicate defines what invalidates an exit for its own state type. The contracts are structured as commitment, deposit, and predicate contracts: commitment records blocks and proves inclusion, deposit custodies funds, predicate encodes the state-transition rules and the conditions under which an exit is deprecated.",
+  "invariants": [
+    "An exit must be cancellable by anyone who can produce proof of earlier spend, invalid history, or a pre-deposit transaction.",
+    "Only one party may ultimately redeem a given coin range; two exits of the same coin cannot both finalise.",
+    "The root chain must be able to arbitrate using only data the challenger can fetch — in Plasma the challenger may need to rely on the operator to publish data, which is the core weakness.",
+    "Each challenge must be closable in at most one response, or challengers can grief forever.",
+    "The operator must not be able to indefinitely delay users' exits; censorship must force a mass-exit path."
+  ],
+  "participants": [
+    {"role": "Operator / aggregator", "responsibility": "Produces child-chain blocks and publishes commitments to the root chain; can withhold data or censor transactions."},
+    {"role": "Root-chain exit contract", "responsibility": "Custodies escrowed funds, runs the exit game, and pays out on finalisation."},
+    {"role": "Exiter", "responsibility": "Submits a range proof and waits out the challenge period to redeem."},
+    {"role": "Challenger", "responsibility": "Cancels fraudulent exits by proving spend, invalid history, or pre-deposit existence."},
+    {"role": "Predicate contract", "responsibility": "Defines the state-transition rules for a specific state type and the conditions that deprecate an exit."}
+  ],
+  "use_cases": [
+    "High-frequency payments and exchange balances where L1 gas is prohibitive",
+    "Games with asset state that can be modelled as UTXOs",
+    "Nested chain hierarchies — the original design composes child chains into a tree of parent chains"
+  ],
+  "benefits": [
+    "Radical reduction in L1 footprint: only periodic Merkle roots cross the root chain, not transaction data.",
+    "Gives users a path to reclaim funds even against a malicious operator, which distinguishes it from federated sidechains.",
+    "Supports a hierarchy of chains, each anchored to the one above it.",
+    "Simple, auditable commitment scheme with cheap proofs of inclusion."
+  ],
+  "tradeoffs": [
+    "Data availability problem: if the operator withholds block data, honest users cannot construct fraud proofs and must mass-exit, which congests the root chain.",
+    "Mass exit is a genuine crisis — if all users exit simultaneously, the entire valid state must be dumped on L1, which Ethereum cannot absorb.",
+    "No general smart contract execution: most deployments were payments or simple token swaps because arbitrary contract execution broke the exit game.",
+    "Users must watch the chain periodically; the exit game gives safety only to a party that observes.",
+    "Withdrawal latency is the full challenge period plus the queue behind other exits.",
+    "Superseded in practice by optimistic and ZK rollups, which post data to L1 and remove the mass-exit failure mode."
+  ],
+  "quality_attributes": {
+    "security": 5,
+    "cost_efficiency": 9,
+    "scalability": 9,
+    "decentralization": 5,
+    "composability": 3,
+    "liquidity": 4,
+    "simplicity": 6,
+    "privacy": 3
+  },
+  "known_attacks": [
+    "Data withholding / block withholding: operator publishes a root but not the contents, freezing user exits.",
+    "Censorship: operator refuses to include a user's transaction, so the funds never appear in a block.",
+    "Invalid transactions in the chain of custody: operator forges a transaction whose sender was not the previous recipient.",
+    "In-flight attack: operator delays a valid transaction and inserts an invalid one before it, resolved by requiring each transaction to specify the block it must be included in.",
+    "Mass-exit griefing and root-chain congestion as an attack on the exit mechanism itself."
+  ],
+  "mitigations": [
+    "Post transaction data on the root chain (rollups) or use ZK proofs (validity rollups) to eliminate the data availability dependency.",
+    "Require each transaction to specify the block number it must be included in, which closes the in-flight attack without publishing all parent transactions.",
+    "Order exits by the age of the state update (UTXO/coin creation order) so front-running the exit queue is not profitable.",
+    "Use randomized challenge selection so a malicious operator cannot cheaply target honest users.",
+    "Shorten the spent-coin challenge period relative to others so last-minute challenges cannot create a race."
+  ],
+  "audit_checklist": [
+    "Can a user prove inclusion of their coins without the operator's cooperation?",
+    "Does every challenge type have a single-response closure path?",
+    "Is the exit ordering fair (oldest state first) rather than first-come-first-served?",
+    "Can an operator censor a user's transaction without the user losing funds after the challenge period?",
+    "Does the mass-exit path degrade gracefully, or does it consume the root chain's capacity for everyone?",
+    "Are challenge periods tuned so a legitimate challenger can win against a rich operator?"
+  ],
+  "related_patterns": ["optimistic-rollup", "zk-rollup", "validium", "state-channel", "optimistic-bridge", "sidechain-validator"],
+  "design_principles": [
+    "The root chain is a court, not a database: it arbitrates claims rather than validating state.",
+    "Users, not the operator, must be able to force resolution.",
+    "Dispute games must be bounded — every challenge answerable in one response.",
+    "The trust-minimal alternative is to publish data or prove correctness; Plasma deliberately chose neither."
+  ],
+  "best_practices": [
+    "Treat Plasma as a design ancestor, not a deployable design — prefer a rollup that posts data to L1.",
+    "If implementing a UTXO-style exit game, require a coin-specific challenge that invalidates the entire exit when a single coin is proven spent.",
+    "Design the predicate contract interface so new state types can be added without changing the deposit contract.",
+    "Order withdrawals by state-update age to keep the exit queue fair.",
+    "Assume the operator is hostile in every test."
+  ],
+  "ecosystem": [
+    "OMG Network (MoreVP Plasma MVP) production deployment, audited by ConsenSys Diligence",
+    "The Plasma Group framework (pigi, generalized Plasma predicates, MIH) as the research continuation",
+    "Plasma Cash (NFT-like coin IDs, sparse Merkle trees) and Plasma Debit / Cashflow research line",
+    "Loom Network's Plasma Cash reference implementation and plasma-paper"
+  ],
+  "references": [
+    "Vitalik Buterin, Plasma: Scalable Autonomous Smart Contracts, 2017 — https://plasma.io/plasma.pdf",
+    "Ethereum Community, Plasma chains, 2025 — https://ethereum.org/developers/docs/scaling/plasma/",
+    "Plasma Group, Smart Contract and Exit Games, 2020 — https://docs.plasma.group/projects/core/en/latest/src/specs/contract.html",
+    "Plasma Group, PG Contract Architecture Overview, 2020 — https://docs.plasma.group/projects/spec/en/latest/src/02-contracts/contracts-overview.html",
+    "Plasma Group, Generalized Plasma State Spec, 2019 — https://docs.plasma.group/en/latest/src/specs/generalized-plasma-state.html"
+  ],
+  "version": "1.0.0"
+}

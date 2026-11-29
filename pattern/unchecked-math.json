@@ -1,0 +1,110 @@
+{
+  "name": "unchecked-math",
+  "aliases": ["safe-math", "overflow-check", "checked-arithmetic", "wrapping-arithmetic", "panic-0x11"],
+  "category": "security",
+  "layer": "execution",
+  "context": "EVM arithmetic wraps silently: `uint8(255) + 1` is `0`, and a subtraction that should have failed returns a value near `2**256`. In a contract holding tokens, that is not an edge case — it is a balance. Before Solidity 0.8 every arithmetic operation wrapped by default and safety depended on the developer remembering to use a checked library; every audited protocol had at least one place where the check was missing. Solidity 0.8 inverted the default: overflow and underflow now revert with `Panic(0x11)`. The remaining problem is the inverse one: contracts pay gas for every check, and legitimate wrapping semantics exist in loops, modular arithmetic, and cryptography — so the pattern is now choosing deliberately between checked and unchecked, per operation, with a proof for each.",
+  "mechanism": "Checked mode (Solidity ≥ 0.8, the default) inserts overflow and underflow tests around `+`, `-`, `*`, `++`, `--`, unary negation, and `**`, reverting with `Panic(0x11)` on failure. The checked default can never be assumed by the reader — each use of `unchecked { ... }` must be proven safe. `unchecked { ... }` restores wrapping semantics for every operation inside the block, and is the only way to opt out. Its scope is lexical and does not propagate into called functions: if an `unchecked` block calls a function, that function does not inherit the setting. Solidity deliberately restricts the construct: you cannot use `_;` inside an `unchecked` block within a modifier, and you cannot use `unchecked` as a replacement for a function or loop block. Pre-0.8 code uses explicit libraries — OpenZeppelin's `SafeMath` — where `add`/`sub`/`mul` revert on violation; OpenZeppelin removed `SafeMath` in Contracts 5.0 in favour of the built-in checked arithmetic (remaining `try*` helpers moved to `Math.sol`). Division and modulo by zero always panic with `Panic(0x12)` regardless of `unchecked`; only `type(int).min / -1` overflows on division.",
+  "invariants": [
+    "Every balance, share, reserve, and price computation MUST be checked unless wrapping is provably the intended semantics.",
+    "Unchecked arithmetic MUST be justified by an explicit invariant — a monotonic counter bounded by a loop bound, or modular arithmetic over a prime field — not by convenience.",
+    "A multiplication followed by a division MUST NOT overflow at the multiplication even when the result is in range; ordering the operations differently is often the fix.",
+    "Subtraction of user-controlled balances MUST be checked, not assumed safe because of an earlier conditional.",
+    "`unchecked` MUST NOT contain external calls or any expression depending on user input without an independent bound."
+  ],
+  "participants": [
+    {"role": "Compiler", "responsibility": "Injects or elides the overflow/underflow checks according to the checked/unchecked context."},
+    {"role": "Contract author", "responsibility": "Decides per operation whether wrapping or reverting is correct, and must be able to justify the choice."},
+    {"role": "Auditor / static analysis", "responsibility": "Finds operations where wrapping is possible and harmful, including through indirect paths."},
+    {"role": "SafeMath / Math libraries", "responsibility": "Pre-0.8 checked arithmetic primitives, and OpenZeppelin's Math.sol for fixed-point operations."}
+  ],
+  "use_cases": [
+    "Loop counters incremented to a known bound — the classic safe use of `unchecked`",
+    "Modular arithmetic (secp256k1, BN254, field element arithmetic) where wrapping is the definition of correctness",
+    "Protocol fee accrual where the value is bounded by an invariant maintained elsewhere",
+    "Fixed-point and price math requiring a specific rounding order, where the overflow point must be explicit rather than silent",
+    "Migration of legacy contracts compiled before 0.8 that relied on wrapping behaviour"
+  ],
+  "benefits": [
+    "The compiler enforces the default, removing the single most common source of historical smart-contract loss.",
+    "Reverts rather than consuming all gas, unlike the pre-0.8 `invalid` opcode, and the `0x4e487b71` selector lets static analysis distinguish a panic from a `require` failure.",
+    "The failure is loud and immediate, so a missing check becomes a reverted transaction rather than a silently corrupted balance.",
+    "`unchecked` makes the exception explicit and greppable, so reviewers can audit every deviation in one pass.",
+    "Eliminated the need for SafeMath, removing a library dependency and its function-call overhead."
+  ],
+  "tradeoffs": [
+    "Checked arithmetic costs gas on every operation, which is why `unchecked` remains common in hot loops and gas-sensitive code.",
+    "A revert on overflow can be a DoS: if an attacker can drive a counter to overflow, legitimate users are locked out.",
+    "Gains from `unchecked` are gas-only — turning it on by reflex to 'save gas' removes a safety net without understanding the invariant.",
+    "Checked mode does not cover logic errors — a wrong subtraction order or a missing zero-check is still a vulnerability.",
+    "Mixing checked and unchecked across a call boundary is invisible at the call site, since the setting does not propagate into functions.",
+    "The blast radius of a single `unchecked` block is the whole block, not the one operation that needed it."
+  ],
+  "quality_attributes": {
+    "security": 9,
+    "cost_efficiency": 7,
+    "scalability": 6,
+    "decentralization": 5,
+    "composability": 6,
+    "liquidity": 4,
+    "simplicity": 8,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Unchecked multiplication overflow in share-price or reserve math — the pattern behind multiple 2020-era DeFi exploits, where `shares * price / totalShares` overflowed before the division.",
+    "Underflow in a balance or `reserve` subtraction that wraps to a near-maximum value and defeats a subsequent comparison.",
+    "Token balance inflation via an unchecked `totalSupply + amount` that wraps, breaking every downstream accounting assumption.",
+    "Gas-griefing DoS by pushing a checked counter to its overflow point so legitimate calls revert.",
+    "Protocol insolvency where a premium or fee calculation silently wraps and under-charges.",
+    "Attacker-controlled exponentiation producing an unexpectedly small value because of wrapping."
+  ],
+  "mitigations": [
+    "Keep Solidity ≥ 0.8 and do not reintroduce SafeMath; the built-in checks are cheaper and cannot be forgotten.",
+    "Reshape arithmetic to avoid intermediate overflow — multiply after divide, or use `Math.mulDiv` where the product legitimately exceeds the word size.",
+    "Scope `unchecked` to the smallest possible block containing only the justified operation.",
+    "Add an explicit comment stating the invariant that makes wrapping safe; an unexplained `unchecked` fails review.",
+    "Never place external calls or user-derived values inside an `unchecked` block.",
+    "Use fuzz tests with extreme values (`type(uint256).max`, `0`, `1`) as standard test fixtures rather than happy-path numbers.",
+    "Static analysis should flag every `unchecked` block for manual justification and every multiplication-before-division for overflow risk."
+  ],
+  "audit_checklist": [
+    "Is the compiler version ≥ 0.8 and is the `pragma` pinned so the checked default cannot silently change?",
+    "Is every `unchecked` block minimal, commented with its justifying invariant, and free of external calls?",
+    "Are all multiplications that could exceed `type(uint256).max` before a division reshaped (e.g. `Math.mulDiv`)?",
+    "Are all balance, share, reserve, and debt subtractions checked?",
+    "Can an attacker drive any counter to overflow so legitimate operations revert (checked-mode DoS)?",
+    "Does `unchecked` scope leak into called functions, and is that intended?",
+    "Are there fuzz tests covering boundary values rather than only realistic magnitudes?",
+    "Do exponentiation operations occur with attacker-controlled exponents?"
+  ],
+  "related_patterns": ["reentrancy-guard", "smart-contract-pattern", "erc4626-vault", "erc20-votes", "pull-over-push"],
+  "design_principles": [
+    "Make the safe behaviour the default and the unsafe behaviour an explicit, greppable exception.",
+    "Every `unchecked` block is a claim about an invariant — if the invariant cannot be stated, it is not safe.",
+    "Prefer reshaping an expression so it cannot overflow over paying for a check you do not need.",
+    "Overflow is a liveness bug as well as a safety bug: a check that an attacker can trip is an availability defect."
+  ],
+  "best_practices": [
+    "Use Solidity ≥ 0.8 and delete SafeMath imports; `x + y` already reverts on overflow.",
+    "Use OpenZeppelin's `Math.mulDiv(x, y, denominator)` for full-precision mul-then-div where the intermediate product exceeds 256 bits.",
+    "Put only the single justified operation inside an `unchecked` block; never wrap a whole function body.",
+    "Document the invariant in a comment above each `unchecked` block — it becomes part of the audit surface.",
+    "Order operations to avoid intermediate overflow: divide before multiplying whenever the result stays exact.",
+    "Add boundary-value fuzzing (0, 1, max) to CI, not just to the test suite you run once.",
+    "When upgrading a pre-0.8 contract, treat the migration as a security change: wrapping that was previously silent will now revert."
+  ],
+  "ecosystem": [
+    "Solidity 0.8 checked arithmetic and the `Panic(0x11)` error code as the protocol-level default",
+    "OpenZeppelin SafeMath (removed in Contracts 5.0) and `contracts/utils/math/Math.sol` for mulDiv/fixed-point",
+    "The `unchecked { ... }` block as the sanctioned opt-out, with documented scope rules",
+    "Solidity static analysis and Slither detectors for unchecked-block and overflow patterns",
+    "Solidity optimizer, which reduces the gas cost of checked arithmetic without changing its semantics"
+  ],
+  "references": [
+    "Solidity Team, Solidity 0.8.0 Release Announcement, 2020 — https://www.soliditylang.org/blog/2020/12/16/solidity-v0.8.0-release-announcement/",
+    "Solidity Documentation, Solidity 0.8.x Breaking Changes, 2024 — https://docs.solidity.org/en/latest/080-breaking-changes.html",
+    "Solidity Documentation, Types (checked vs unchecked arithmetic), 2024 — https://docs.soliditylang.org/en/v0.8.24/types.html",
+    "Solidity Documentation, Solidity v0.8.0 Breaking Changes (v0.8.18 docs), 2023 — https://docs.soliditylang.org/en/v0.8.18/080-breaking-changes.html"
+  ],
+  "version": "1.0.0"
+}

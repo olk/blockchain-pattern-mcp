@@ -1,0 +1,112 @@
+{
+  "name": "stable-swap-curve",
+  "aliases": ["stableswap", "curve-invariant", "amplified-cfmm", "hybrid-curve"],
+  "category": "defi-trading",
+  "layer": "defi-trading",
+  "context": "StableSwap answers a specific problem: x*y=k is the wrong curve for assets that should trade near 1:1. The whitepaper's framing is precise — it looks for an invariant that is relatively flat near balance (low slippage) but shifts toward constant-product as the portfolio becomes imbalanced (so prices can still go anywhere and liquidity does not run out). The construction is elegant: constant-sum is 'infinite leverage', constant-product is 'zero leverage', so multiply the constant-sum invariant by D^(n-1) to make the leverage term dimensionless and add the constant-product one. To stop the invariant supporting absurd prices the leverage is made dynamic, falling to 0 as the portfolio becomes imbalanced: `χ = A·Πxi/(D/n)^n`, which equals A at perfect balance and falls toward 0 as balances skew. The result is the StableSwap invariant. In production the amplification coefficient is the knob that decides whether a pool is a tight peg market or a loose one, and the fee behaviour off-peg is what stops arbitrageurs from draining the pool when assets genuinely depeg.",
+  "mechanism": "The invariant is `A·n^n·Σxi + D = A·D·n^n + D^(n+1)/(n^n·Π xi)`, where A is the amplification coefficient, n the number of coins, and D the invariant (total virtual balance at parity). Curve's paper recommends A = 85 with a 0.06% per-trade fee as optimal, and notes the practical slippage calculation uses A = 100 (roughly comparable to 100x leverage). A swap is not solved analytically: `get_y` reduces to a quadratic in the unknown balance (`y² + (b−D)·y − c = 0`) and is solved by Newton-style iteration — `y = (y² + c)/(2y + b − D)` — with convergence declared when the iterate moves by ≤ 1, and a `raise` on non-convergence after 255 iterations. `get_D` iterates `f(D) = D^(n+1)/(n^n Π xi) − D(1 − A n^n) − A n^n Σ xi` toward zero the same way, and the Math contract notes convergence typically occurs in 4 rounds or less. The reason for the sum/product formulation and the D form at all is gas: the pools are implemented in Vyper as a pure `Math` library with `A_PRECISION = 100`. Two refinements matter in practice. First, the off-peg fee multiplier: the dynamic fee is computed from the *average balance before and after the swap*, so a swap that rebalances the pool is cheaper than one that deepens the imbalance, and as the pool moves far from peg the fee rises by up to the configured multiplier. Second, the shape of A: high A (500–10,000) concentrates liquidity tightly around the peg for very deep near-par trading but the curve drops off sharply once an asset leaves the peg; low A (10–100) spreads liquidity evenly and degrades more gracefully.",
+  "invariants": [
+    "The invariant must hold (to within the convergence tolerance) at every state change: no swap may move the pool off the invariant curve.",
+    "D must track the balances exactly at every state change — it rises on deposits and fee accrual and falls on withdrawals — and LP shares must be minted/burned pro rata against D per share, otherwise the invariant and the LP share value diverge.",
+    "Newton iteration must terminate with a bounded error; a `raise` on non-convergence is correct behaviour, silently returning the last iterate is not.",
+    "The off-peg fee must be computed from balances *before and after* the swap, so rebalancing swaps are always cheaper than unbalancing ones.",
+    "A deposit must not allow a share-inflation (donation) attack: the invariant is recomputed from the true balances, and the LP minting formula must use the same D.",
+    "When any balance reaches zero the pool must not permit a swap that leaves the invariant undefined — Curve's comment on division-by-zero is explicit that only withdrawal remains safe.",
+    "Admin fee on withdrawals must be applied on top of, and consistently with, the invariant-derived pro-rata share."
+  ],
+  "participants": [
+    {"role": "Liquidity provider", "responsibility": "Deposits a balanced basket (or a single-sided deposit that is normalised) and holds LP shares against the invariant."},
+    {"role": "Swapper", "responsibility": "Trades within or off the peg, paying the (possibly dynamic) fee; rebalancing swaps are cheaper."},
+    {"role": "Pool contract", "responsibility": "Holds balances, maintains D, enforces the invariant, applies the off-peg fee multiplier and admin fees."},
+    {"role": "Math library (Vyper) / hooks", "responsibility": "Pure implementations of get_D, get_y, get_y_D; the correctness-critical, gas-critical surface of the pool."},
+    {"role": "Admin / gauge (external)", "responsibility": "Sets A, fees, the off-peg multiplier, and admin fee; in Curve's ecosystem, gauge allocation and CRV emissions are external to the invariant."}
+  ],
+  "use_cases": [
+    "Stablecoin-to-stablecoin pools (USDC/USDT/DAI) where both assets should trade near 1:1 and slippage must be tiny.",
+    "Correlated-asset pairs (stETH/ETH, wstETH/WETH, and similar) where a constant-product curve would impose enormous slippage near parity.",
+    "Metapools that pair a new asset with the LP token of a base pool (e.g. 3pool), inheriting its liquidity, plus lending-asset pools holding yield-bearing tokens.",
+    "Protocol-internal pools where a pegged asset's deep liquidity is the bottleneck."
+  ],
+  "benefits": [
+    "Near-zero slippage for trades between assets at or near parity — the reason Curve became the venue for stablecoin and correlated-asset swaps.",
+    "Deep liquidity concentrated at the peg, so large stablecoin trades execute with minimal price impact.",
+    "Graceful degradation off-peg: the curve bends toward constant-product, so there is still arbitrage incentive and no liquidity cliff at exactly the wrong moment.",
+    "The off-peg fee multiplier makes arbitrage of a genuinely depegged pool costly, protecting LPs from being drained by one-way flow.",
+    "The invariant supports multiple coins (StableSwap-NG allows up to 8 per pool), enabling multi-asset balanced pools and metapools.",
+    "A is a single, interpretable parameter that directly expresses how tightly the pool defends parity — a tunable risk/liquidity dial."
+  ],
+  "tradeoffs": [
+    "High A concentrates liquidity tightly around the peg but the curve drops off sharply once an asset leaves the peg — exactly when you need depth — so high-A pools are excellent near parity and poor far from it.",
+    "Newton iteration is not free: get_D and get_y are iterative, gas-heavy, and — for pure-Curve deployments — historically written in Vyper, limiting the surrounding tooling compared to Solidity.",
+    "If the invariant fails to converge (or the pool is configured with an absurd A) the pool is borked and only remove_liquidity works; Curve's Math contract explicitly raises on non-convergence after 255 iterations and notes LP withdrawal is the escape.",
+    "A donation/swap that skews balances can briefly push the pool off its intended parity behaviour, and the invariant must be recomputed from true balances to resist share inflation.",
+    "Single-sided liquidity provision into a multi-asset pool is normalised, so the LP's exposure is a basket, not the asset they intended — an easy source of user error.",
+    "Admin-set A and fee parameters are governance powers; a malicious or incompetent change to A can make the pool untradeable or extract value."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 6,
+    "scalability": 6,
+    "decentralization": 7,
+    "composability": 8,
+    "liquidity": 9,
+    "simplicity": 4,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Share inflation / donation attack: an attacker donates to the pool to skew balances, then a victim deposit mints fewer shares than deserved because the invariant D moved. Mitigated by recomputing D from balances and virtual-balance accounting, but a naive implementation is exploitable.",
+    "Oracle manipulation attack on oraclized StableSwap-NG pools: an oracle update shifts the pool's internal exchange rate instantly, so an attacker can sandwich the update (buy before, sell after) for a guaranteed profit whenever the price shift exceeds the swap cost. Curve's docs warn that dynamic fees do not protect against this (oracle updates change balance *value*, not token *amounts*, so the pool can look balanced to the fee logic) and state the 2x-fee rule: the oracle price must never move by more than twice the pool fee in a single block, with smoothing/rate limits on updates.",
+    "Off-peg drain: without the dynamic off-peg fee, arbitrageurs can cheaply drain the pool when a real depeg begins, leaving LPs worse off. The off-peg fee multiplier exists specifically to price this.",
+    "Newton non-convergence / precision DoS: with a pathological A or an extreme imbalance, the iteration can fail to converge within tolerance; the pool must revert (or be withdrawable-only) rather than return a garbage y.",
+    "First-depositor imbalance: the first depositor sets the initial imbalance; with high A the invariant is extremely sensitive near parity, so a small initial skew has an outsized effect on share value.",
+    "Rebasing/fee-on-transfer asset in a pool that is not configured for it breaks the balance assumption the invariant is computed from (the pool's recorded balance differs from reality); StableSwap-NG supports rebasing, oracle, and ERC-4626 asset types natively, but only when the pool is explicitly configured for them."
+  ],
+  "mitigations": [
+    "Recompute D from actual balances on every state change and mint/burn shares using the invariant-derived amount, never from a stale or cached D.",
+    "Use the off-peg fee multiplier (dynamic fee from pre- and post-swap balances) so rebalancing is cheap and unbalancing is expensive.",
+    "Declare Newton convergence at a tight tolerance (≤ 1) and `raise` on non-convergence; make remove_liquidity always available as the escape.",
+    "Guard against division-by-zero when any balance reaches zero (Curve's Math contract notes only withdrawal remains valid in that state).",
+    "Do not use the pool's instantaneous exchange rate as a time-sensitive oracle; smooth it or use a TWAP for downstream consumption, and for oraclized pools enforce Curve's 2x-fee rule (oracle price moves at most twice the pool fee per block) with rate smoothing/limits.",
+    "Seed or cap the first deposit / use virtual shares or an initial-liquidity lock to blunt first-depositor imbalance and share-inflation attacks.",
+    "Treat A as a governance-critical parameter; bound its range and audit any change against the off-peg liquidity cliff.",
+    "Reject or specially handle rebase/fee-on-transfer tokens unless the pool is explicitly configured for that asset type (StableSwap-NG supports rebasing, oracle, and ERC-4626 assets natively), since the invariant assumes exact balances."
+  ],
+  "audit_checklist": [
+    "Is D recomputed from actual balances on every mint/burn/swap, and are LP shares minted via the invariant amount?",
+    "Does the Newton iteration converge with tolerance ≤ 1 and raise on non-convergence, rather than returning the last iterate?",
+    "Is the off-peg/dynamic fee computed from the pre- and post-swap average balance (cheaper to rebalance, dearer to unbalance)?",
+    "Is division-by-zero guarded when any balance is zero, and is remove_liquidity always functional?",
+    "Is A governance-bounded, and what is the liquidity cliff if an asset leaves the peg at the current A?",
+    "Can a donation to the pool inflate the share price and harm a subsequent depositor (share-inflation)?",
+    "Is the pool's exchange rate used as an oracle anywhere in the integrating protocol without smoothing/TWAP, and — for oraclized pools — does the oracle obey the 2x-fee rule with smoothing/rate limits?",
+    "Are rebase/fee-on-transfer assets excluded unless the pool is explicitly configured for that asset type, or is the invariant robust to balances differing from recorded amounts?"
+  ],
+  "related_patterns": ["constant-product-amm", "concentrated-liquidity", "bonding-curve-pattern", "hybrid-stablecoin-frax", "cdp-maker"],
+  "design_principles": [
+    "Interpolate between the two known invariants: constant-sum for zero slippage at parity, constant-product for unbounded price range — parameterised by one amplification coefficient A.",
+    "Make the leverage dynamic (χ falls to 0 as the portfolio imbalances) so the invariant supports any price rather than only near-parity prices.",
+    "Solve swaps iteratively against the invariant (Newton), since there is no closed-form in the general n-coin case.",
+    "Make arbitrage of a genuine depeg expensive via an off-peg fee that rises with imbalance.",
+    "Treat the invariant as the source of truth for LP value; never mint or burn shares from a cached or approximated D."
+  ],
+  "best_practices": [
+    "Use the canonical Curve Math (get_D, get_y, get_y_D) or a formally-verified equivalent; the Newton iterations are the correctness-critical surface.",
+    "Set A and the off-peg multiplier explicitly for the pool's purpose (tight peg market vs balanced basket) and document the liquidity cliff.",
+    "Always recompute D from balances and declare Newton convergence at tolerance ≤ 1 with a raise on failure.",
+    "Apply the dynamic off-peg fee based on pre/post balances so the pool self-protects against one-way arbitrage.",
+    "Do not consume the exchange rate as an instantaneous oracle; smooth or TWAP it for downstream use."
+  ],
+  "ecosystem": [
+    "Curve Finance StableSwap (original whitepaper, A=85 / fee 0.06% recommendation, the StableSwap invariant) and StableSwap-NG (Vyper Math contract, up to 8 coins per pool)",
+    "Curve pools: 3pool (USDC/USDT/DAI), FRAX3CRV (used by the Frax Curve AMO), stETH/ETH correlated-asset pool; crvUSD itself is built on the separate LLAMMA engine (curvefi/curve-stablecoin: 'Stablecoin powered by LLAMMAs'), not StableSwap",
+    "Basepools and metapools (e.g. 3pool basepool + metapools holding 3CRV LP tokens) that combine base liquidity with additional assets"
+  ],
+  "references": [
+    "Curve Finance, StableSwap — efficient mechanism for Stablecoin liquidity (invariant, amplification coefficient A=85, 0.06% fee, χ dynamic leverage derivation), 2019 — https://docs.curve.finance/pdf/whitepapers/whitepaper_stableswap.pdf",
+    "Curve Finance, Understanding Stableswap (A parameter, high-A vs low-A, off-peg fee multiplier), 2024 — https://docs.curve.finance/protocol/pool/understanding-stableswap",
+    "Curve Finance, Mathematical Derivations (invariant, Newton iteration for get_D and get_y), 2024 — https://docs.curve.finance/developer/resources/derivations",
+    "Curve Finance, Math Contract (StableSwap-NG get_D/get_y/get_y_D in Vyper, A_PRECISION, non-convergence raise), 2024 — https://docs.curve.finance/developer/amm/stableswap-ng/utility-contracts/math",
+    "Atul Agarwal, Understanding the Curve AMM: StableSwap Invariant (Newton's method derivation of D and the quadratic for x_j), 2021 — https://atulagarwal.dev/posts/curveamm/stableswap/"
+  ],
+  "version": "1.0.0"
+}

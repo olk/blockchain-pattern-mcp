@@ -1,0 +1,135 @@
+{
+  "name": "green-blockchain-patterns",
+  "aliases": ["sustainable-chain-design", "low-energy-consensus", "carbon-aware-protocol", "energy-efficient-chain", "green-consensus", "esg-blockchain"],
+  "category": "lifecycle",
+  "layer": "consensus",
+  "context": "A public blockchain's environmental footprint is almost entirely a property of *how blocks are agreed*, not of how many transactions they carry, and that is the uncomfortable fact the pattern has to be built around. Under proof of work, security is bought continuously with burnt electricity, so the footprint is a function of hashrate and price rather than of usage — Ethereum's network annualised near 94 TWh in August 2022, more than the Philippines, while the number of transactions barely moved. Proof of stake breaks that link by buying security with capital at risk rather than with energy: the Ethereum Foundation's pre-Merge estimate was that a beacon node plus ~5.4 validator clients plus an execution client draws about 15 W (measured by a Rocket Pool developer running ten validator clients, a Nimbus beacon node and a Geth full node off a 10 Ah USB power bank for ten hours, averaging 5 W), and with ~87k home validators at an assumed 100 W per ~5.4-validator setup the whole network came to roughly 2.62 MW — a small town, about 2,100 American homes, explicitly not on the scale of cities. The measured figure that eventually landed is comparable: ~0.0026 TWh/year and 870 tonnes CO2e, a reduction CCRI put at more than 99.988% in electricity and ~99.992% in carbon. The rest of the pattern is the set of secondary levers that only matter once the consensus term is solved: fee burn as a net-issuance reducer, execution offloaded to rollups so the base layer's fixed per-block cost is amortised over far more transactions, carbon accounting and retirement of offsets so a chain's footprint is claimable rather than asserted, and validator siting and hardware choices. It is also where measurement discipline matters most, because the popular per-transaction energy figure is an artefact: the energy to propose and validate a block is independent of how many transactions the block contains, so the denominator can be gamed by redefining throughput.",
+  "mechanism": "The dominant lever is consensus, and the mechanism is a substitution rather than a reduction: under PoS an attacker's cost is the value of slashed stake, which scales with the price of the asset, not with an electricity bill, and a validator's marginal cost is hardware and bandwidth. That substitution has a consequence the early estimates called out explicitly — as the price of ETH rises, the value at stake rises with it and network security rises, but the energy requirements do not change. Two structural facts follow and both cut in the protocol's favour. First, the footprint is per-block, not per-transaction, so moving execution to rollups does not reduce base-layer energy but multiplies the transactions over which it is amortised; ethereum.org makes the same point about per-transaction estimates being gamed by redefining throughput. Second, the residual is small enough to be measured rather than modelled, which is what made post-Merge auditing possible: the carbon number comes from bottom-up measurement of nodes with different hardware and client configurations, then regional carbon-intensity factors, not from a hash-rate extrapolation. The secondary levers: EIP-1559's base-fee burn destroys part of the fee that miners or validators would otherwise receive as revenue, offsetting new issuance and reducing net issuance without a consensus change; Layer-2 sequencer energy is described as small relative to the transaction volume it serves, so it barely moves the total; and carbon accounting adds a verifiable artefact — measured emissions, a retirement registry — so the remaining footprint can be offset against a registry rather than asserted away. Consensus-adjacent funding designs such as a founder's fee, and low-footprint consensus variants such as PoA, trade security or neutrality for footprint, and belong in the trade-off ledger rather than the win column.",
+  "invariants": [
+    "Security cost must scale with something an attacker cannot cheaply buy — capital at risk, not electricity purchased at market price",
+    "Energy consumption must be reported per block (or per epoch), never per transaction, because the block cost is independent of the transaction count",
+    "Carbon figures must state their carbon-intensity assumption; the same electricity at two regional grid factors is two different emissions numbers",
+    "A footprint claim is only meaningful if the measurement method and its boundary (which nodes, which clients) are stated; bottom-up node measurement and top-down hash-rate extrapolation are not interchangeable",
+    "Any offset or retirement scheme must be verifiable on-chain and independent of the entity claiming it, or it is a press release",
+    "Validator energy must not be relocated silently — aggregate consumption can fall while local consumption concentrates in specific grids, which changes the emissions even when the electricity does not"
+  ],
+  "participants": [
+    {"role": "Validators", "responsibility": "Secure the chain by staking capital; their hardware, client redundancy and siting determine the residual footprint."},
+    {"role": "Protocol developers", "responsibility": "Choose the consensus mechanism and the fee-burn structure; the single largest input to total consumption."},
+    {"role": "Rollup sequencers", "responsibility": "Absorb transaction execution so the base layer's fixed cost serves many more transactions."},
+    {"role": "Measurement body (CCRI, Cambridge, Digiconomist)", "responsibility": "Produce the bottom-up node measurements or the top-down estimates that claims rest on — and they disagree."},
+    {"role": "Carbon registry / verifier", "responsibility": "Independently attest retirements so an on-chain offset claim is falsifiable rather than self-asserted."},
+    {"role": "Grid / regional mix", "responsibility": "Determines carbon intensity; identical electricity consumed in different regions produces different emissions."}
+  ],
+  "use_cases": [
+    "A PoS chain's footprint disclosure, where the number that matters is network-wide MW, not transactions per joule",
+    "Consensus selection for a new chain, where the dominant environmental decision is made once and is effectively irreversible",
+    "Layer-2 architectures whose economic justification is amortising a fixed base-layer cost across far more transactions",
+    "EIP-1559-style burn as a net-issuance reducer that lowers the protocol's monetary footprint without touching consensus",
+    "On-chain carbon accounting and retirement so a protocol's residual emissions can be offset against a verifiable registry",
+    "Validator siting and client-efficiency work where the residual is small enough that measurement discipline is worth the effort"
+  ],
+  "avoid_when": [
+    "Security must be purchased continuously and cheaply by anonymous participants — that is the condition PoW satisfies and PoS deliberately does not",
+    "The chain's token has no market price, so 'capital at risk' has no denominated value and the security argument collapses",
+    "You need per-transaction energy as a comparable metric; it is not a property of the system and comparing on it is comparing on a definition",
+    "Carbon offsetting is the plan rather than the residual; offsets do not substitute for a low-footprint consensus mechanism",
+    "Regulators or customers will demand an independently audited footprint and no such measurement body is available"
+  ],
+  "anti_patterns": [
+    "Quoting per-transaction energy figures, which are denominator artefacts and can be made to look arbitrarily good by redefining throughput",
+    "Treating the ~99.95% reduction as a permanent property of 'the chain' rather than the result of a one-time consensus migration",
+    "Claiming carbon neutrality from PoS alone, ignoring that residual node energy still sits on a real grid with a real intensity",
+    "Ignoring client redundancy: custodial operators running many validator clients per operator consume proportionally more than the per-validator estimate suggests",
+    "Offsetting first and reducing later, which makes the footprint a permanent liability wrapped in a registry entry",
+    "Presenting a top-down hash-rate extrapolation and a bottom-up node measurement as the same kind of number when they disagree",
+    "Treating validators as costless, hiding siting and hardware in an 'operational detail' bucket"
+  ],
+  "known_attacks": [
+    "Narrative capture: presenting an order-of-magnitude reduction as absolute elimination, so later measurement of a non-zero residual reads as a regression",
+    "Grid-concentration risk: validators cluster in cheap-power regions, so network energy falls while local emissions intensity can worsen",
+    "Greenwashing via offset registries: a protocol retires credits it also issues, or retirements that are not independently verifiable",
+    "Methodology shopping: choosing between conflicting estimates (top-down extrapolation vs bottom-up measurement) based on which is more favourable",
+    "Security-by-extrapolation: assuming low energy means high security, when the actual security argument is the cost of slashed stake"
+  ],
+  "mitigations": [
+    "Report consumption per block or per epoch and state the block's transaction count alongside it",
+    "Publish the measurement boundary: which node types, which client software, which redundancy assumptions",
+    "State the carbon-intensity factor and the region it applies to for every emissions figure",
+    "Report both a bottom-up node measurement and any top-down estimate when they exist, and explain the divergence",
+    "Keep validator siting and hardware efficiency as tracked operational metrics, not assumed",
+    "Make any offset or retirement verifiable by an independent registry with an on-chain artefact"
+  ],
+  "audit_checklist": [
+    "Is every energy figure expressed per block, with the transaction count stated alongside?",
+    "Does the security argument rest on capital at risk rather than on electricity purchased at market price?",
+    "Is the carbon-intensity assumption stated and the region named?",
+    "Is the measurement bottom-up (node-level) or top-down (hash-rate extrapolation), and is that stated?",
+    "Are validator client redundancy and custodial operating models counted rather than assumed away?",
+    "Is any offset claim backed by an independent, verifiable retirement artefact?",
+    "Is the base-layer cost amortised across rollup volume, and is that volume counted in throughput claims?",
+    "Has the residual footprint been measured since the last consensus or client change, rather than inherited from a pre-change estimate?"
+  ],
+  "related_patterns": ["staking-rewards", "validium", "zk-rollup", "optimistic-rollup", "carbon-credit-tokenization", "data-timestamping"],
+  "design_principles": [
+    "Buy security with capital at risk, not with energy burnt per block",
+    "Report footprint per block, never per transaction — the denominator is a choice, not a measurement",
+    "Make the residual measurable; small numbers invite and survive scrutiny, large ones invite denial",
+    "Disclose the measurement boundary and the carbon-intensity assumption with every figure",
+    "Amortise fixed base-layer cost over throughput rather than trying to reduce it further",
+    "Treat offsets as the residual after reduction, never as the strategy"
+  ],
+  "best_practices": [
+    "State energy, carbon and the assumption behind both in the same sentence",
+    "Cite the measuring body and its methodology, and prefer bottom-up node measurement to top-down extrapolation",
+    "Publish validator count, client mix and redundancy assumptions alongside any footprint number",
+    "Use fee burn to reduce net issuance, and say so separately from any consensus claim",
+    "Count rollup transaction volume in throughput disclosures so amortisation is visible",
+    "Track validator siting and hardware efficiency as operational metrics from day one",
+    "Re-measure after every consensus, client or hardware change; the number is not a constant"
+  ],
+  "ecosystem": [
+    "Ethereum PoS consensus (post-Merge, September 2022)",
+    "EIP-1559 fee burn",
+    "Layer-2 rollups as base-layer cost amortisation",
+    "CCRI bottom-up node measurement",
+    "On-chain carbon registry / retirement"
+  ],
+  "benefits": [
+    "Roughly three orders of magnitude lower energy for the same security objective, and the substitution is structural rather than a tuning improvement",
+    "Security becomes a function of the value at stake, so it rises with asset price without any increase in physical footprint",
+    "The residual is small enough to measure directly, which is what makes the claim auditable at all",
+    "Execution can move to rollups without changing the base layer's energy cost, decoupling throughput growth from footprint",
+    "Fee burn reduces net issuance, lowering the protocol's monetary footprint independently of consensus",
+    "Attributable emissions make genuine offsets possible and falsifiable rather than rhetorical"
+  ],
+  "tradeoffs": [
+    "Security becomes economic: it is worth exactly what the staked asset is worth, so a price collapse reduces security with no mechanical offset",
+    "Centralisation risk migrates rather than disappears — capital pools, and a small operator set dominates a hardware requirement that looks trivially cheap",
+    "Footprint reporting is contested: top-down extrapolation and bottom-up node measurement disagree, so figures vary by orders of magnitude depending on source",
+    "Per-transaction framing is irreducibly ambiguous, so most published comparisons are not actually comparable",
+    "Residual node energy still lands on real grids, and validator concentration in low-cost-power regions can worsen local emissions",
+    "A consensus migration is a hard, coordinated, effectively irreversible change, unlike any other protocol upgrade",
+    "Offsets add a verification surface and an externality of their own, and are only credible after reduction"
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 9,
+    "scalability": 7,
+    "decentralization": 6,
+    "composability": 5,
+    "liquidity": 4,
+    "simplicity": 5,
+    "privacy": 5
+  },
+  "references": [
+    "Carl Beekhuizen, Ethereum Foundation, 'Ethereum's energy usage will soon decrease by ~99.95%', 18 May 2021 — the ~15 W beacon-node-plus-validator-clients estimate, the 10 Ah USB power bank measurement, 87k validators at ~100 W, ~2.62 MW total, ~2000x, and the explicit note that as ETH's price rises, security rises with it while energy requirements do not change, https://blog.ethereum.org/en/2021/05/18/country-power-no-more",
+    "ethereum.org, Energy Consumption — ~0.0026 TWh/yr from a CCRI bottom-up node-measurement study, 2,601 MWh and 870 tonnes CO2e using regional carbon-intensity factors, >99.988% electricity and ~99.992% carbon reduction (11,016,000 → 870 tonnes), and the explicit warning that per-transaction energy estimates are misleading because proposing and validating a block is independent of the number of transactions it contains, https://ethereum.org/energy-consumption/",
+    "ethereum.org, The Merge — the 15 September 2022 execution of the PoS transition and the ~99.95% reduction, https://ethereum.org/roadmap/merge/",
+    "An Event Study of the Ethereum Transition to Proof of Stake, arXiv:2210.13655 — a 99.98% measured reduction (Digiconomist data), the 93.975 TWh/yr annualised pre-Merge peak of 13 August 2022, and the observed effects on competing chains' fees and throughput, https://arxiv.org/pdf/2210.13655",
+    "Kandwal et al., Ethereum's Merge: A Comprehensive Analysis of Per-Block Energy Consumption, Greenhouse Gas Emissions and Block Size, IEEE 2025 — a per-block analysis using Cambridge Bitcoin Electricity Consumption Index figures, illustrating that published estimates diverge by method, https://ieeexplore.ieee.org/document/10932395",
+    "Ars Technica, 'Ethereum completes the \"Merge,\" which ends mining and cuts energy use by 99.95%', 15 September 2022, https://arstechnica.com/tech-policy/2022/09/ethereum-completes-the-merge-which-ends-mining-and-cuts-energy-use-by-99-95",
+    "Reuters, 'Ethereum blockchain slashes energy use with \"Merge\" software upgrade', 15 September 2022, https://www.reuters.com/technology/ethereum-blockchain-has-completed-major-software-upgrade-co-founder-says-2022-09-15"
+  ],
+  "version": "1.0.0"
+}

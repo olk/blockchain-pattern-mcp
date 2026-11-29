@@ -1,0 +1,107 @@
+{
+  "name": "mev-share-pattern",
+  "aliases": ["orderflow-auction", "mev-share", "backrun-auction", "searcher-matchmaker", "kickback-mev"],
+  "category": "mev",
+  "layer": "mev",
+  "context": "Flashbots Protect protects a user's transaction from frontrunning by routing it privately, but the searcher who backruns it captures the whole resulting arbitrage and the user sees none of it — the user paid gas for a privacy service and the surplus went to someone else. MEV-Share restructures that as an auction: the user sends order flow to a MEV-Share Node with a chosen privacy hint and a refund configuration, searchers bid to backrun it without ever seeing the full transaction, the node simulates each bid and forwards the winner to builders conditioned on paying a minimum percentage back to the user. It is an orderflow auction — a mechanism, not just a mempool — and the same bundle format extends Flashbots' post-merge relay stack rather than replacing it.",
+  "mechanism": "A user submits via `mev_sendBundle` to a MEV-Share Node (formerly the Matchmaker). The bundle body is an array where each item is one of: `{hash}` — a bundle or transaction hash observed on the event stream, with no signature and no payload; `{tx, canRevert}` — a signed transaction the searcher supplies; or `{bundle: MevSendBundleParams}` — a nested bundle, which lets searchers compose backruns while keeping the nesting atomic. One required and two optional parameter groups govern it. `inclusion {block, maxBlock}` (required) is a cheap pre-inclusion predicate the builder evaluates before placing the bundle. `validity {refund, refundConfig}` is a post-inclusion requirement: `refund.bodyIdx` names a body position and `refund.percent` the minimum share of the searcher's profit that must be redistributed for the bundle to be included; `refundConfig` (set by the original sender) fixes which addresses receive which percentage of that refund, summing to 100. `privacy {hints, builders}` controls disclosure: hints are additive (`calldata`, `contract_address`, `logs`, `function_selector`, `hash`, `tx_hash`, plus `full` for all fields except signature), so no hints means nothing is shared, and `builders` restricts which builders may receive the bundle. Bundles containing `{hash}` items are 'unmatched' and cannot carry a `privacy` block — full privacy is preserved in exchange for no refund configuration, and they cannot be simulated through `mev_simBundle`.",
+  "invariants": [
+    "A bundle is only forwarded to builders when the builder agrees to satisfy the refund predicate; the minimum refund share is set by the MEV-Share Node, and the distribution by the original sender.",
+    "Refund configuration is chosen by the party that supplied the order flow, not by the searcher, so a searcher cannot redirect the user's share.",
+    "No hints means no data is shared; sharing more hints increases the chance of a profitable backrun and correspondingly reduces the user's privacy.",
+    "A bundle containing `{hash}` items preserves full payload privacy and therefore cannot specify `privacy` or be simulated.",
+    "Bundles are atomic and ordered: they execute as a unit, with `canRevert` per item controlling whether a failing item may be dropped.",
+    "Builder restriction is an intersection across the bundle's items' builders plus the bundle's own `builders` field, not a union."
+  ],
+  "participants": [
+    {"role": "Order flow source (wallet / dapp / Protect)", "responsibility": "Submits the bundle, chooses hints and refund configuration, and defines `inclusion`."},
+    {"role": "MEV-Share Node", "responsibility": "Gathers matched order flow, receives searcher bundles, simulates them, allocates bids, and enforces the refund fields before forwarding to builders."},
+    {"role": "Searcher", "responsibility": "Listens to the event stream, submits backrun bundles with a minimum refund percentage, and executes atomically."},
+    {"role": "Builder", "responsibility": "Evaluates inclusion predicates, places the bundle, and honours the refund condition as a post-inclusion predicate."},
+    {"role": "User's refund recipients", "responsibility": "Receive the `refundConfig` percentages — the user, validators, or a third party."}
+  ],
+  "use_cases": [
+    "Backrun auctions for large swaps and liquidations (a classic: send with the `tx_hash` hint so searchers can backrun the price impact)",
+    "Wallets that want MEV protection without giving up the resulting surplus (Flashbots Protect integrated with a MEV-Share node)",
+    "Dapps that want to route their own order flow and capture a share of the MEV they create",
+    "Searchers who want to bid for order flow without full payload disclosure",
+    "Validators/builders that want a priced, guaranteed-inclusion channel for bundles"
+  ],
+  "benefits": [
+    "Users internalise the MEV their own transactions create instead of donating it — the auction pays a minimum share back to the order flow source.",
+    "Searchers compete for backruns without seeing the full transaction, so privacy is preserved while the surplus is still extracted and shared.",
+    "The refund is a post-inclusion predicate the builder must satisfy, so the payment is guaranteed by inclusion rules rather than by trust in the searcher.",
+    "Nested bundles give searchers composability (backrun a bundle with a bundle) while preserving atomicity.",
+    "Additive privacy hints let a wallet offer graduated disclosure: a hash alone for maximum privacy, calldata and logs for a richer bidding market."
+  ],
+  "tradeoffs": [
+    "Most of the value accrues to backruns: at the time of writing, MEV-Share Nodes accept only backruns, so strategies like liquidations-by-sandwich are out of scope.",
+    "There is a real tension between privacy and competition — sharing only a transaction hash makes the searcher's job mostly guesswork, which reduces the MEV extracted and thus the refund.",
+    "The user chooses the refund configuration without knowing the achievable MEV, so the split is a guess; bundles containing `{hash}` items are 'unmatched' and cannot be simulated — only matched bundles of signed transactions can use `mev_simBundle`.",
+    "Bundle spam is unfiltered: searchers can flood the node with impossible bids, forcing simulation cost on every submission.",
+    "The refund mechanism is only as good as builder enforcement — a builder that ignores post-inclusion predicates is not detectable at the user level.",
+    "Relay dependency: MEV-Share nodes and builders are a small set, reintroducing the order-flow centralisation PBS was meant to reduce."
+  ],
+  "quality_attributes": {
+    "security": 5,
+    "cost_efficiency": 6,
+    "scalability": 7,
+    "decentralization": 4,
+    "composability": 8,
+    "liquidity": 7,
+    "simplicity": 5,
+    "privacy": 7
+  },
+  "known_attacks": [
+    "Phantom refund: a builder includes the order-flow bundle without honouring the refund predicate; the user sees protection but no payment, and on-chain there is no proof of the shortfall.",
+    "Malicious searcher bundle flood: submitting bundles with refund requirements that can never be met, to inflate simulation cost and delay valid bids (gas-griefing DoS).",
+    "Builder cartel: a small builder set collectively ignores refund predicates, hollowing out the auction while still claiming inclusion.",
+    "Nested-bundle substitution: a searcher nesting a bundle whose `refundConfig` differs from what the user signed, diverting the user's share — mitigated only by the node's validation.",
+    "Ordering manipulation within a bundle: `canRevert: true` on a first-party item lets the backrun execute against a world state that a user's transaction then modifies, if the builder is careless.",
+    "Censorship at the node: the node selects which order flow to share and which searcher bids to forward, giving it discretion over both sides."
+  ],
+  "mitigations": [
+    "Use `refundConfig` to fix the user's recipient share at signing time, so the user is not at the searcher's or node's discretion.",
+    "Require at least the `tx_hash` hint when you want a guaranteed refund path, and accept that unmatched bundles are private but uncompensated.",
+    "Use `mev_simBundle` (matched bundles only) to verify a bundle is profitable and correctly ordered before submitting it.",
+    "Set `maxBlock` for tolerance and always inspect whether the first tx in the body can revert.",
+    "Diversify across multiple builders in `privacy.builders` to reduce exposure to a single builder ignoring refund predicates.",
+    "Wallets should display the refund configuration to the user before signing, since it determines who gets paid."
+  ],
+  "audit_checklist": [
+    "Does the wallet show the refund configuration and privacy hints before the user signs?",
+    "Is `refundConfig` set by the order flow sender, with percentages summing to 100?",
+    "Does the bundle avoid mixing `{hash}` items with a `privacy` block (which the API rejects)?",
+    "Is `canRevert` set deliberately per item, and does the strategy tolerate a reverting first-party tx?",
+    "Is `mev_simBundle` used to validate profitability and ordering before submission?",
+    "Are multiple builders specified, and is the node's relay uptime acceptable for the flow?"
+  ],
+  "related_patterns": ["mev-boost-pattern", "flashbots-protect", "nonce-management", "on-chain-aggregation"],
+  "design_principles": [
+    "Share value, not just privacy: protection should pay the user, not just shield them.",
+    "Additive disclosure — every hint the user releases narrows privacy but widens the bid market, and it is the user's choice.",
+    "Post-inclusion predicates make the refund a condition of landing the bundle, not a promise from the searcher.",
+    "Composability via nesting: a backrun of a bundle should be as composable as a backrun of a transaction."
+  ],
+  "best_practices": [
+    "Start with `tx_hash` only: it is enough for searchers to backrun without exposing calldata, and it is the most common hint in practice.",
+    "Set a realistic minimum refund percentage; too high and the bundle is never included, too low and the user is shortchanged.",
+    "Use the client library (`@flashbots/mev-share-client`) rather than hand-constructing the JSON-RPC body.",
+    "Route through Flashbots Protect or an equivalent node rather than a raw relay, since the node handles matching and refund allocation.",
+    "Monitor whether your bundle is actually being backrun — a refund that is never paid is invisible unless you measure it."
+  ],
+  "ecosystem": [
+    "Flashbots MEV-Share protocol (specs for bundles v0.1 and the event streaming API; MEV-Share Node)",
+    "`mev_sendBundle` and `mev_simBundle` JSON-RPC methods, sent to `https://rpc.flashbots.net` (matched bundles only for simulation)",
+    "Flashbots Protect (user-facing endpoint backed by a MEV-Share node)",
+    "Clients: `@flashbots/mev-share-client` (formerly matchmaker-ts)",
+    "Builders: Flashbots (default recipient even if only other builders are specified), Beaverbuild, rsync, Titan"
+  ],
+  "references": [
+    "Flashbots, mev-share spec: bundles v0.1 (`mev_sendBundle`, inclusion / body / validity / privacy, bundle composition), 2023 — https://github.com/flashbots/mev-share/blob/main/specs/bundles/v0.1.md",
+    "Flashbots, Introduction: MEV-Share (orderflow auction, 90% default refund, backruns only), 2026 — https://docs.flashbots.net/flashbots-mev-share/introduction",
+    "Flashbots, Understanding Bundles (hints table, unmatched bundles, builder intersection), 2026 — https://docs.flashbots.net/flashbots-mev-share/searchers/understanding-bundles",
+    "Flashbots, Sending Bundles (client usage, `mev_simBundle`, nesting bundles), 2026 — https://docs.flashbots.net/flashbots-mev-share/searchers/sending-bundles"
+  ],
+  "version": "1.0.0"
+}

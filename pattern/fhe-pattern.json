@@ -1,0 +1,107 @@
+{
+  "name": "fhe-pattern",
+  "aliases": ["fhe-on-chain", "confidential-compute", "encrypted-state-machine", "fhevm-pattern", "private-smart-contract"],
+  "category": "privacy",
+  "layer": "privacy",
+  "context": "A contract that computes on secret inputs has no good options on a transparent EVM: store the value encrypted and you cannot branch on it; store it in the clear and every node sees it; move it off-chain and you must trust the relayer or add a ZK proof for every statement. Fully homomorphic encryption changes the shape of the problem: the chain holds ciphertexts and evaluates the program's operations directly on them, so a contract can compute an encrypted balance, run an encrypted election, or match encrypted orders without ever seeing a plaintext. Zama's FHEVM makes this a Solidity-level pattern — encrypted types (`euint64`, `ebool`, `eaddress`) as user-defined value types over `bytes32` handles, an `FHE` library for arithmetic and comparison, an ACL contract governing who may decrypt, and coprocessors doing the actual FHE work off-chain.",
+  "mechanism": "A transaction supplies an `externalEuint64` handle — an index into a packed ciphertext — alongside an `inputProof` carrying the ciphertext bytes plus a zero-knowledge proof of knowledge that the sender encrypted it and that it is bound to this contract and sender — and `FHE.fromExternal(handle, inputProof)` verifies the proof and returns a usable handle. Operations are then symbolic on-chain: `FHE.add`, `FHE.mul`, `FHE.lt`, `FHE.select` and friends produce new handles and emit events that coprocessors consume to perform the real FHE evaluation, returning updated ciphertexts. Control flow is where the pattern genuinely differs from Solidity: `if`/`require` cannot branch on an encrypted boolean, so conditional logic is expressed as `FHE.select(condition, a, b)`, which is a data multiplexer rather than a jump. Decryption is also explicit and policy-driven: `FHE.allow(handle, account)` grants persistent access, `FHE.allowTransient` grants access for the current transaction only (cheaper, stored in transient storage), and `FHE.allowThis` is required so the contract can operate on its own value. Public results go through a two-phase reveal — `makePubliclyDecryptable`, then an off-chain `publicDecrypt` that returns cleartexts plus a KMS signature, which the contract checks with `FHE.checkSignatures(handles, cleartexts, proof)` before trusting them.",
+  "invariants": [
+    "Plaintext of an encrypted value is never available to the EVM, the block proposer or any other contract; only handles and commitments live in state.",
+    "Every ciphertext entering a contract is bound to that contract and to its encryptor by a zero-knowledge proof; `fromExternal` rejects anything else.",
+    "Decryption requires explicit ACL permission; a handle is not publicly readable because it is encrypted.",
+    "Arithmetic on encrypted types can overflow silently — no automatic revert — so the invariant must be established explicitly, typically with `FHE.lt` on the result plus `FHE.select` to undo.",
+    "Public decryption is irreversible: once a handle is marked publicly decryptable, that value is revealed to everyone forever.",
+    "A revealed cleartext is only trusted after `FHE.checkSignatures` verifies the KMS proof against the exact handle list and the submitted values."
+  ],
+  "participants": [
+    {"role": "User / client (SDK)", "responsibility": "Encrypts inputs locally with the Zama SDK and produces the input proof; decrypts results it has ACL permission for."},
+    {"role": "Smart contract", "responsibility": "Holds handles, orchestrates FHE operations symbolically, and controls who may decrypt via the ACL."},
+    {"role": "FHE coprocessor", "responsibility": "Consumes operation events, performs the actual FHE computation (TFHE-rs) off-chain, and returns updated ciphertexts; trust assumption is at least 1/2 honest, publicly verifiable and slashable."},
+    {"role": "ACL contract", "responsibility": "Stores persistent per-handle permissions; separate from transient per-transaction grants."},
+    {"role": "KMS / Gateway", "responsibility": "Runs the threshold decryption protocol and produces the decryption proof that the contract verifies on-chain."}
+  ],
+  "use_cases": [
+    "Confidential transfers and balances where the amount must be hidden but the total provable",
+    "Private voting / elections where the tally is revealed but individual choices are not",
+    "Encrypted order books and matching where both sides' limit prices stay secret",
+    "Sealed-bid auctions and confidential credit scoring",
+    "Access-controlled decryption of per-user attributes (loyalty tiers, health records, identity claims)"
+  ],
+  "benefits": [
+    "Confidentiality with on-chain enforcement: the contract's state transition depends on values it never sees, so no validator, indexer or MEV searcher can front-run based on them.",
+    "MEV resistance follows structurally — an encrypted transaction's contents are not in the public mempool in plaintext.",
+    "No per-computation relayer trust: relayer/oracle messages are signed and verifiable on-chain rather than trusted, though the stack still assumes at least 1/2 honest coprocessors (publicly verifiable, slashable) and at least 2/3 honest KMS parties.",
+    "Composability: encrypted outputs are handles, so one contract can feed another without either revealing the intermediate value.",
+    "Familiar authoring model: contracts are still written in Solidity with typed encrypted values."
+  ],
+  "tradeoffs": [
+    "Cost and latency: every FHE operation is orders of magnitude more expensive than its plaintext counterpart, with coprocessor round trips, so designs must minimise operation counts.",
+    "Control flow is not control flow: `if`/`require` on encrypted booleans is impossible, which forces multiplexer-style code and makes ordinary Solidity idioms wrong.",
+    "No implicit type safety: FHE arithmetic wraps on overflow without reverting, so every arithmetic invariant must be re-established in-contract.",
+    "Bootstrapping and decryption policy are explicit: partial decryption needs per-handle ACL grants, and public decryption is a one-way door.",
+    "Infrastructure is young and vendor-specific: a specific vendor's coprocessor, ACL and KMS, with corresponding trust and availability assumptions.",
+    "Input proofs are the new attack surface — an unverified or mis-bound external ciphertext can inject attacker-chosen values."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 2,
+    "scalability": 3,
+    "decentralization": 6,
+    "composability": 7,
+    "liquidity": 4,
+    "simplicity": 3,
+    "privacy": 10
+  },
+  "known_attacks": [
+    "Ciphertext reuse / malleability: submitting a ciphertext produced for another contract or another sender if the input proof is not verified, letting an attacker inject a value of their choosing.",
+    "Overflow-by-wraparound: because encrypted arithmetic does not revert, a mint or balance update can wrap to a small number and silently corrupt state.",
+    "Public-decryption front-running: a handle marked publicly decryptable can be decrypted by anyone first, and in a naive design the cleartext is submitted by whoever got there first.",
+    "ACL misconfiguration: forgetting `FHE.allowThis` leaves the contract unable to use its own state; granting `allowTransient` too broadly leaks within the same transaction.",
+    "Metadata leakage through gas and event patterns: even with encrypted values, differing operation graphs across users can leak information by side channel."
+  ],
+  "mitigations": [
+    "Always convert external inputs with `FHE.fromExternal(handle, inputProof)`; never accept raw ciphertext bytes.",
+    "After every arithmetic update, detect overflow with `FHE.lt(newValue, oldValue)` and cancel with `FHE.select` rather than assuming checked math.",
+    "Use `FHE.allowTransient` for intra-transaction needs and `FHE.allow` only for genuine persistent access; call `FHE.allowThis` on every contract-owned handle.",
+    "Verify every revealed cleartext with `FHE.checkSignatures` against the exact handle list in the same order used to generate the proof.",
+    "Prefer scalar-operand operator overloads (`FHE.add(uint256, euint32)`) which are significantly cheaper than the all-ciphertext form.",
+    "Choose the smallest encrypted width that fits the value (`euint8` over `euint256`) — this is the single biggest gas lever."
+  ],
+  "audit_checklist": [
+    "Is every external encrypted input passed through `FHE.fromExternal` with its proof?",
+    "Are all FHE arithmetic results checked for overflow, and cancelled with `FHE.select` where needed?",
+    "Is every contract-owned handle granted `allowThis`, and is every user-facing handle granted the intended ACL permission?",
+    "Are decryption permissions transient rather than persistent where persistence is not required?",
+    "Does every `reveal` path validate the KMS proof with `checkSignatures` against the exact handle ordering?",
+    "Can a handle be made publicly decryptable more than once, or by an unauthorised party?",
+    "Are the smallest encrypted types used consistently, and are scalar-operand overloads preferred?"
+  ],
+  "related_patterns": ["erc4337", "meta-transactions-erc2771", "zk-rollup", "stealth-address-pattern", "on-chain-governance"],
+  "design_principles": [
+    "The contract decides, the network never learns: privacy is a property of the state, not of the UI.",
+    "Conditional logic becomes data: `select` replaces branching so control flow itself cannot leak.",
+    "Decryption is a policy decision, granted explicitly per handle, and public decryption is irreversible.",
+    "Cryptography carries the trust: an input proof and a KMS signature replace a trusted relayer with a checkable artefact."
+  ],
+  "best_practices": [
+    "Prototype the operation count first — FHE cost is dominated by how many homomorphic ops the business logic needs, so redesign the algorithm, not the constants.",
+    "Inherit the chain's config contract (e.g. `ZamaEthereumConfig`) so ACL/coprocessor/KMS addresses are set per network.",
+    "Keep decryption requests and reveals as two separate transactions so the reveal carries a verifiable proof rather than an assertion.",
+    "Document explicitly which operations are confidential and which are not — inputs can be encrypted while outputs (e.g. a transfer amount) still leak.",
+    "Test overflow, underflow and the `select`-based undo path; these never revert in testing the way they would in plain Solidity."
+  ],
+  "ecosystem": [
+    "Zama FHEVM / FHE Solidity library (FHE.sol, euintX / ebool / eaddress / externalEuintX, CoprocessorConfig)",
+    "ACL contract for persistent grants, transient storage for per-transaction grants",
+    "Zama Gateway and KMS producing threshold decryption proofs checked by `FHE.checkSignatures`",
+    "Common FHE schemes in the stack: TFHE (fast bootstrapped boolean/integer arithmetic, via TFHE-rs on the coprocessors) with a threshold-MPC KMS for key management and decryption",
+    "Related private-compute stacks: zk-based encrypted execution, TEE-based confidential computing"
+  ],
+  "references": [
+    "Zama, FHEVM library overview (encrypted types, FHE operations, ACL, external inputs), 2026 — https://docs.zama.org/protocol/protocol/overview/library",
+    "Zama, Operations on encrypted types (arithmetic, bitwise, comparison, select, overflow best practice), 2026 — https://docs.zama.org/protocol/solidity-guides/smart-contract/operations",
+    "Zama, Transform a smart contract with FHEVM (two-phase public decryption with checkSignatures), 2026 — https://docs.zama.org/protocol/solidity-guides/development-guide/transform_smart_contract_with_fhevm",
+    "Zama, Quick start tutorial: turn it into FHEVM, 2026 — https://docs.zama.org/protocol/solidity-guides/getting-started/quick-start-tutorial/turn_it_into_fhevm"
+  ],
+  "version": "1.0.0"
+}

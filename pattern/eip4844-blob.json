@@ -1,0 +1,105 @@
+{
+  "name": "eip4844-blob",
+  "aliases": ["eip-4844", "proto-danksharding", "blob-transaction", "blob-carrier-transaction", "data-blob"],
+  "category": "l2-scaling",
+  "layer": "data-availability",
+  "context": "Rollups work by posting their transaction data to Ethereum so that anyone can re-execute the batch and, in an optimistic rollup, submit a fraud proof. Until Cancun that data went into CALLDATA, which is executed by every node, costs 16 gas per non-zero byte forever, and permanently bloats history — a rollup that only needs the data for as long as the fraud-proof window was paying for permanent storage. EIP-4844 introduces a separate transaction type carrying 128 KB blobs per block (six max at launch in Dencun; 21 max as of the BPO2 parameter fork, January 2026) whose contents are invisible to the EVM and are pruned after roughly 18 days, while the execution layer only sees a 32-byte versioned hash. The trade is explicit: rollups get an order of magnitude cheaper data availability, and Ethereum accepts transient availability in exchange for much higher throughput.",
+  "mechanism": "A blob transaction is an EIP-2718 typed transaction with `TransactionType = 0x03`, adding `max_fee_per_blob_gas` and `blob_versioned_hashes` to the standard payload; `to` must be a 20-byte address, so blobs cannot be used for contract creation. Each blob is 4,096 field elements of 32 bytes = 128 KB. The execution layer never sees the bytes: it sees `kzg_to_versioned_hash(commitment) = 0x01 || sha256(commitment)[1:]`, and contracts read them with the new `BLOBHASH` opcode (gas cost 3), which returns a zeroed bytes32 for out-of-range indices. Verification of the actual data happens off the execution path: the new point-evaluation precompile at 0x0A costs 50,000 gas and verifies a KZG proof that a polynomial committed in the blob evaluates to a claimed value at a point, returning the field element count and the BLS modulus so contracts can interpret proofs for future commitment versions. Pricing has its own fee market: blob gas is `2**17` per blob against a per-block target/max that started at 3/6 (393,216/786,432 gas) in Dencun, rose to 6/9 in Pectra (EIP-7691), and reached 14/21 via the Fusaka Blob-Parameter-Only forks, with `excess_blob_gas` in the header driving a fake-exponential base fee that self-corrects exactly like EIP-1559. Networking deliberately differs: blob transactions are announced by hash via `NewPooledTransactionHashes` and requested on demand, and nodes must not auto-broadcast them, so mempool bandwidth is bounded.",
+  "invariants": [
+    "Blob data is not readable from the execution layer at all — only the versioned hash commitment is — so contracts can never depend on blob contents directly.",
+    "Every blob versioned hash starts with `VERSIONED_HASH_VERSION_KZG` (0x01) and equals `kzg_to_versioned_hash(commitment)`; the point-evaluation precompile re-derives and rejects mismatches.",
+    "A blob transaction must contain at least one blob, and total blob gas per block must equal `blob_gas_used` and not exceed `MAX_BLOB_GAS_PER_BLOCK`.",
+    "The sender's balance must cover `gas * max_fee_per_gas` plus `blob_gas * max_fee_per_blob_gas`; the blob fee is burned and is never refunded even if execution reverts.",
+    "Blobs must be retained for at least `MIN_EPOCHS_FOR_BLOB_SIDECARS_REQUESTS` (4096 epochs, ~18 days) — that window is the entire security guarantee for optimistic fraud proofs.",
+    "Non-canonical field elements (≥ BLS modulus) must be rejected by the point-evaluation precompile."
+  ],
+  "participants": [
+    {"role": "Rollup sequencer", "responsibility": "Encodes the batch into one or more blobs, produces the KZG commitment and the versioned hashes, and pays the blob fee."},
+    {"role": "Blob submitter (transaction sender)", "responsibility": "Publishes the PooledTransactions form containing payload, blobs, commitments and proofs; pays blob gas."},
+    {"role": "Consensus nodes (beacon chain)", "responsibility": "Gossip blob sidecars, attest to their availability, and hold the data for the retention window before pruning."},
+    {"role": "Prover / fraud prover", "responsibility": "Reads the blob during the challenge window and uses the point-evaluation precompile to check claims on the data."},
+    {"role": "Smart contract (rollup verifier, ZK prover)", "responsibility": "Uses BLOBHASH and the point-evaluation precompile to bind a claim to a specific blob."}
+  ],
+  "use_cases": [
+    "Optimistic rollups posting compressed batch calldata (OP Stack, Base)",
+    "ZK rollups posting transaction and state-delta commitments with a separate proof of equivalence",
+    "Data-availability sampling designs that predate full Danksharding by fixing the commitment and verification format",
+    "Large transient payloads that must be provably available for weeks but not forever"
+  ],
+  "benefits": [
+    "Rollup data costs drop by roughly an order of magnitude versus CALLDATA because blob gas has its own fee market, and the savings pass through to end users.",
+    "Blobs are pruned after ~18 days, so Ethereum does not permanently absorb rollup data — the long-run state growth problem is bounded.",
+    "Versioned hashes and a single point-evaluation precompile give a forward-compatible verification interface: moving to Merkle/STARK commitments later only changes the version byte, not contract code.",
+    "Execution-layer clients stay cheap because they process the transaction payload only; the 128 KB bytes travel as separate sidecars.",
+    "Mempool DoS is bounded by announcing blob transactions by hash rather than broadcasting them."
+  ],
+  "tradeoffs": [
+    "Data is unavailable after ~18 days, so anything that needs long-term retrievability must archive it elsewhere; rollups become the data's durable steward.",
+    "Two fee markets (execution gas and blob gas) with independent base fees complicate fee estimation and wallet UX.",
+    "KZG commitments depend on a trusted setup — the ceremony's secret — and are not post-quantum safe; the version byte exists precisely because that may change.",
+    "Per-block blob capacity is small by design (6 blobs ≈ 0.75 MB at Dencun launch; 21 max ≈ 2.6 MB as of BPO2), so many rollups compete for it and the blob base fee spikes under demand.",
+    "Blob transactions cannot create contracts (`to` must be non-nil), so the type is deliberately unusable for general deployment.",
+    "Infrastructure cost: builders, relays and indexers must handle the sidecar type, and most tooling ecosystems took a release cycle to catch up."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 10,
+    "scalability": 10,
+    "decentralization": 8,
+    "composability": 7,
+    "liquidity": 6,
+    "simplicity": 5,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Data-withholding by sequencer: publishing a valid commitment but withholding the blob data, so challengers cannot construct a fraud proof. Mitigated only by the retention window and the fact all consensus nodes gossip sidecars.",
+    "Trusted-setup risk: a party that learns the KZG ceremony secret ('toxic waste') can forge KZG proofs for false evaluations, undermining the point-evaluation precompile's guarantees.",
+    "Mempool bandwidth exhaustion: naive auto-broadcast of blob transactions floods peers, which is why nodes must announce by hash.",
+    "Commitment-scheme substitution: if a future version byte were accepted without a modulus the contract can read, proofs could be interpreted under the wrong field."
+  ],
+  "mitigations": [
+    "Keep the version byte as the first byte of every versioned hash and have contracts dispatch on it rather than assuming KZG semantics.",
+    "Rely on consensus-layer attestation of sidecar availability for the whole retention window; treat 'committed' as equivalent to 'available for ~18 days, then gone'.",
+    "Archive blob data off-chain during the challenge window if longer-term availability is needed.",
+    "Include a blob base-fee buffer (EIP-4844 recommends ≥1.1x for mempool replacement) and treat blob fee as non-refundable in failure modelling.",
+    "Verify blob contents off-chain against the commitment before submitting, so an invalid blob never wastes blob gas."
+  ],
+  "audit_checklist": [
+    "Does the rollup's on-chain verifier bind claims to specific versioned hashes rather than assuming 'the data' is available?",
+    "Are blob proofs produced and checked for the correct version byte?",
+    "Does the code tolerate an out-of-range `BLOBHASH` index (must read as zeroed bytes32) rather than reverting?",
+    "Is blob fee correctly excluded from any refund/withdrawal accounting on failure?",
+    "Is the data archived independently if it must outlive the challenge window?",
+    "Are per-block blob limits and the excess-blob-gas base fee accounted for in capacity planning?"
+  ],
+  "related_patterns": ["validium", "zk-rollup", "optimistic-rollup", "data-timestamping", "layerzero-omnichain"],
+  "design_principles": [
+    "Separate data availability from execution: the execution layer commits, the consensus layer attests, and no contract ever needs the bytes.",
+    "Use the transaction format sharding will use, before sharding exists — so rollups upgrade once instead of twice.",
+    "Version the commitment scheme, not the contract interface, so cryptographic migrations need no contract redeploy.",
+    "Bound transient data by economic and protocol rules, not by hope: retention windows and separate fee markets make deletion an explicit, priced decision."
+  ],
+  "best_practices": [
+    "Treat blobs as ephemeral: archive anything you need beyond the challenge window, immediately.",
+    "Version your blob submission tooling against the execution-spec-tests for 4844 before mainnet.",
+    "Quote blob fees separately from execution fees in any user-facing cost estimate.",
+    "Use BLOBHASH defensively — always range-check the index, since out-of-range returns zero.",
+    "Assume the KZG trusted setup may be replaced; design your verifier to branch on the version byte."
+  ],
+  "ecosystem": [
+    "EIP-4844: Shard Blob Transactions (Ethereum Improvement Proposals no. 4844, Final; live in the Cancun-Deneb 'Dencun' upgrade, March 2024)",
+    "ethereum.org roadmap: Proto-Danksharding and the KZG ceremony (140,000+ contributions)",
+    "Blob transaction type 0x03, BLOBHASH opcode (0x49), point evaluation precompile at address 0x0A",
+    "OP Stack, Base and other rollups posting batch data as blobs",
+    "EIP-7691 in Pectra (May 2025): blob target/max raised from 3/6 to 6/9",
+    "Fusaka (Dec 2025): PeerDAS sampling (EIP-7594) plus Blob-Parameter-Only forks BPO1 (10/15, Dec 9 2025) and BPO2 (14/21, Jan 7 2026)",
+    "ethereum/execution-spec-tests `eip4844_blobs` suite for client conformance"
+  ],
+  "references": [
+    "Vitalik Buterin, Dankrad Feist, Diederik Loerakker, George Kadianakis, Matt Garnett, Mofi Taiwo, Ansgar Dietrichs, EIP-4844: Shard Blob Transactions, 2022 — https://eips.ethereum.org/EIPS/eip-4844",
+    "ethereum.org, Danksharding (Proto-Danksharding, blobs, KZG, retention window), 2026 — https://ethereum.org/en/roadmap/danksharding/",
+    "EIP-7691: Blob throughput increase (Pectra: target 6, max 9) — https://eips.ethereum.org/EIPS/eip-7691",
+    "Ethereum Foundation, Fusaka Mainnet Announcement (PeerDAS, BPO1 10/15, BPO2 14/21), Nov 2025 — https://blog.ethereum.org/2025/11/06/fusaka-mainnet-announcement"
+  ],
+  "version": "1.0.0"
+}

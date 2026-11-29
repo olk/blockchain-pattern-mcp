@@ -1,0 +1,107 @@
+{
+  "name": "multi-chain-deployment",
+  "aliases": ["multi-chain-deploy", "same-address-deployment", "cross-chain-parity", "omnichain-rollout", "deterministic-rollout"],
+  "category": "developer-tooling",
+  "layer": "tooling",
+  "context": "A protocol that serves twenty chains cannot ship twenty different addresses: every SDK, front-end, bridge UI, block-explorer link and partner integration has to be updated per chain, and any mismatch becomes a phishing vector. Multi-chain deployment is the operational pattern of pushing one artifact to many chains while keeping its address, its storage layout and its behaviour identical, and recording enough provenance that a third party can verify each deployment rather than trust a block-explorer label. The hard part is not the broadcast — it is the bootstrap: a deterministic address requires a deterministic deployer, and the deployer itself must exist at the same address on every chain.",
+  "mechanism": "Address parity comes from CREATE2: `address = keccak256(0xff ++ factory ++ salt ++ keccak256(init_code))[12:]`. Because the deployer is part of the preimage, the same factory address on every chain yields the same child address. Two bootstrap families are in production, with two further proposals on the standards track. Nick Johnson's keyless method deploys the factory at `0x4e59b44847b379578588920cA78FbF26c0B4956C` with a pre-signed transaction that has no private key, so nobody can front-run or refuse; the EIP notes it has been used ~25,000 times on Ethereum mainnet, deployed to hundreds of chains, and is included by default in several L2s. Guarded-key factories (Safe Singleton Factory at `0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7`, CreateX at `0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed`) keep a known key and sign a chain-specific creation transaction, working around chains that reject replay-protection-free transactions. ERC-7955 (Draft) proposes a permissionless bootstrap using an EIP-7702 delegation from a publicly-known-key deployer account — a chain-agnostic keyless authorization is impossible, which the ERC identifies as the chicken-and-egg problem this design works around; EIP-7997 (Last Call) formalises the requirement that the canonical factory be present on every EVM chain. Rollouts then broadcast through Multicall3-style aggregators (`aggregate3`, `aggregate3Value`) so a deploy + initialize + role wiring happens in one transaction per chain, with per-call `allowFailure` so one reverting call does not abort the batch. Non-deterministic components — oracles, fee receivers, `block.timestamp`-dependent constructor logic — must be kept out of the constructor and set in a post-deploy initialisation call, because they would otherwise fork the address.",
+  "invariants": [
+    "Every supported chain has the factory at the same address with the same runtime code, or the parity claim is false.",
+    "Constructor arguments must be identical on every chain, or the addresses diverge; anything chain-specific belongs in an initialisation call, not in the constructor.",
+    "The deployed code hash must match the audited artifact on every chain; address parity without code parity is worse than no parity.",
+    "Deployments are idempotent: re-running the rollout for an already-deployed address must be a no-op that the tooling detects, not a reverting transaction.",
+    "The init code used for address computation is exactly the init code submitted on chain — including compiler version and optimiser settings.",
+    "The rollout records chain, address, code hash, deployer and transaction hash so a third party can verify each deployment independently."
+  ],
+  "participants": [
+    {"role": "Deploy script / CI pipeline", "responsibility": "Computes addresses, checks they are undeployed, broadcasts per chain, records receipts."},
+    {"role": "Deterministic factory (bootstrap)", "responsibility": "Lives at a fixed address on every chain and performs the actual CREATE2."},
+    {"role": "Deployer account (EOA or multisig)", "responsibility": "Authorises the deployment and owns the resulting contracts; a multisig is the norm for production."},
+    {"role": "Multicall aggregator", "responsibility": "Batches deploy + initialise + role wiring into one transaction per chain."},
+    {"role": "Verifier", "responsibility": "Re-derives addresses from published init code and compares against on-chain code hashes."}
+  ],
+  "use_cases": [
+    "Publishing the same protocol contract at one address on mainnet and every L2",
+    "Omnichain tokens and shared infrastructure (Permit2, routers, adapters) that must have one canonical address",
+    "Contract releases where a single audit must cover every deployment",
+    "Protocols with chain-specific configuration that must not leak into the constructor",
+    "Account-abstraction deployments where the factory address is itself part of the account model"
+  ],
+  "benefits": [
+    "One address for the whole protocol: front-ends, SDKs, documentation and partner integrations stop being per-chain.",
+    "A single verified source and audit cover every deployment, and address parity makes 'is this the real contract?' a checkable question.",
+    "Rollouts are reproducible: anyone can recompute the address and confirm the code hash matches the audited artifact.",
+    "Pre-computation enables pre-funding, counterfactual interactions and address-based access control lists.",
+    "Cheap verification — a code-hash comparison is one RPC call per chain rather than a full source audit."
+  ],
+  "tradeoffs": [
+    "The bootstrap is the hard part: keyless factories are gas-parameter sensitive, have been impossible to deploy on some chains, and their non-EIP-155 transactions are rejected outright by chains such as Celo and Avalanche; guarded-key factories work around that but concentrate trust in a known key and are permissioned per chain.",
+    "Constructor args must be frozen, which pushes chain-specific values (oracle addresses, fee recipients) into a second initialisation transaction and a second failure mode.",
+    "Parity is brittle: one chain missing the factory, or a chain with different EVM semantics (gas schedule, precompiles, EIP-6780 differences), silently breaks the guarantee.",
+    "Pre-computation lets an attacker deploy your artifact at your address first, and if your constructor reads environment values, with attacker-chosen parameters.",
+    "Operational overhead: N chains means N deployments to verify, N sets of gas parameters, N block times, and partial-failure states when some chains succeed and others do not.",
+    "Address reputation: a token at the same address on every chain is a strong signal to users, which also makes it a strong phishing target for a look-alike chain."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 8,
+    "scalability": 9,
+    "decentralization": 8,
+    "composability": 9,
+    "liquidity": 4,
+    "simplicity": 5,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Address squatting via pre-computation: an attacker sees a public salt and deploys the same init code at the predicted address before the project does, with the project unable to redeploy.",
+    "Constructor front-running: because the salt and init code are public before deployment, an attacker can deploy the same published init code first, so a constructor that reads `ORIGIN`/`msg.sender`/environment executes with attacker-influenced parameters (different init code would yield a different address, so this only affects environment-reading constructors).",
+    "Factory mismatch: deploying via a different factory on one chain (or one where the factory lives at a different address) yields a different address, and the mismatch is only discovered when funds are sent to a non-existent address.",
+    "Partial rollout: some chains succeed and others fail, leaving a protocol live on a subset with different behaviour (e.g. missing oracle configuration) — the most common operational failure.",
+    "Code-hash drift: rebuilding the artifact with a different compiler version or optimiser settings produces different bytecode and therefore a different address, silently forking the rollout; likewise a chain with different EVM semantics (gas schedule, precompiles) can make identical bytecode behave differently."
+  ],
+  "mitigations": [
+    "Use the canonical deterministic factory and verify its presence (`eth_getCode`) on each chain before deploying anything.",
+    "Compute the expected address from the exact init code and assert it is undeployed immediately before broadcasting; abort the chain on mismatch.",
+    "Deploy fully deterministic contracts only (no environment reads in the constructor) and set chain-specific values in a separate, access-controlled initialiser.",
+    "Make the deployer a multisig, and verify every receipt's code hash against the audited artifact in CI before announcing the release.",
+    "Use a Multicall3-style aggregator with `allowFailure` per call so a single reverting step is visible rather than aborting the whole batch.",
+    "Publish the salt convention, the init-code hash and the per-chain code hashes, so third parties can reproduce and verify the rollout."
+  ],
+  "audit_checklist": [
+    "Does the constructor read any environment value (ORIGIN, NUMBER, block.timestamp, msg.sender) that could differ per chain or be front-run?",
+    "Is the factory present at the same address on every supported chain, with matching runtime code?",
+    "Are constructor arguments identical across chains, and is everything chain-specific deferred to an initialiser?",
+    "Is the predicted address recomputed from the exact init code at deploy time, and checked for existing code/nonce?",
+    "Does the deploy script abort per chain on failure rather than continuing with partial state?",
+    "Are code hashes recorded and compared to the audited artifact for every deployment?",
+    "Is the deployer a multisig, and is ownership transferred atomically with initialisation?"
+  ],
+  "related_patterns": ["create2-deterministic", "clone-factory-eip1167", "layerzero-omnichain", "erc6551-tba", "nonce-management"],
+  "design_principles": [
+    "One artifact, one address — parity is what makes a multi-chain release auditable.",
+    "Determinism must extend to the deployer: an address is only portable if the factory is portable.",
+    "Keep environment dependence out of the constructor; constructor arguments are part of the address.",
+    "Verify, don't announce: a rollout is complete when code hashes match, not when transactions were sent."
+  ],
+  "best_practices": [
+    "Adopt a salt convention like `keccak256(\"protocol:name:version\")` and publish it.",
+    "Batch deploy + initialise + role wiring in one Multicall transaction per chain to shrink the unconfigured window.",
+    "Run the deployment from a multisig and verify receipts in CI, failing the release if any code hash mismatches.",
+    "Keep an explicit per-chain status table (address, code hash, tx, config state) as part of the release artefact.",
+    "Check factory availability across the chain list ahead of time and drop or add chains accordingly rather than failing mid-rollout."
+  ],
+  "ecosystem": [
+    "Nick Johnson deterministic deployment proxy / CREATE2 deployer at 0x4e59b44847b379578588920cA78FbF26c0B4956C (keyless, ~25k uses on mainnet, preinstalled on several L2s)",
+    "Safe Singleton Factory 0x914d7Fec6aaC8cd542e72Bca78B30650d45643d7 and CreateX 0xba5Ed099633D3B313e4D5F7bdc1305d3c28ba5Ed (guarded-key bootstraps)",
+    "EIP-7997 (Deterministic Factory Contract requirement) and ERC-7955 (EIP-7702-based permissionless bootstrap)",
+    "Multicall3 `aggregate3` / `aggregate3Value` batching with per-call allowFailure",
+    "Canonical CREATE2 factories preinstalled by L2s (e.g. Cosmos EVM preinstalls at the standard address)"
+  ],
+  "references": [
+    "Francisco Giordano, Toni Wahrstätter, Nick Johnson, Jochem Brouwer, EIP-7997: Deterministic Factory Contract, 2025 — https://eips.ethereum.org/EIPS/eip-7997",
+    "Nicholas Rodrigues Lordello, Richard Meissner, Valentin Seehausen, ERC-7955: Permissionless CREATE2 Factory, 2025 — https://eips.ethereum.org/EIPS/eip-7955",
+    "Safe, safe-singleton-factory (guarded-key CREATE2 factory for identical addresses across chains), 2024 — https://github.com/safe-fndn/safe-singleton-factory",
+    "Cosmos EVM SDK, Create2 Factory (preinstalled deterministic factory at 0x4e59b448…, cross-chain address consistency), 2024 — https://docs.cosmos.network/evm/v0.5.0/documentation/smart-contracts/predeployed-contracts/create2"
+  ],
+  "version": "1.0.0"
+}

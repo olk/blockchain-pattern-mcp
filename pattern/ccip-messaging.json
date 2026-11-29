@@ -1,0 +1,127 @@
+{
+  "name": "ccip-messaging",
+  "aliases": ["cross-chain-interoperability-protocol", "lane-based-messaging", "ccip", "attested-cross-chain-messaging"],
+  "category": "bridge",
+  "layer": "bridge",
+  "context": "Chainlink CCIP is a message-passing layer built for sending data and tokens between chains without building bespoke infrastructure per pair. Its architectural bet is *additive verification*: a decentralised Committee Verifier (16 independent node operators, requiring at least 9 attestations) is the baseline verifier on every lane, and additional Cross-Chain Verifiers (CCVs) layer on where an asset, chain, or policy needs extra assurance. A message is proven on the source chain and delivered on the destination chain with no single trusted party, and crucially the destination side *re-derives* the required verifier set itself rather than trusting the submitter's list — so a submitter cannot smuggle a message past verification by asserting it only needs a weak verifier. The design also separates the send path (a permissioned OnRamp that locks/burns and commits) from the execution path (a permissionless OffRamp anyone can call once attestations exist), which is what lets CCIP offer both automated execution and manual/No-Exec delivery.",
+  "mechanism": "Four phases. (1) **Send** on the source chain: the application calls `Router.ccipSend(destChainSelector, message)`; the OnRamp validates the lane is supported and not cursed, recomputes the fee via the Fee Quoter, builds the final CCV list (sender preferences + lane defaults + lane-mandated + pool-required, merged with lane defaults where a layer does not specify), instructs the token pool to lock or burn (which also enforces the pool's rate limit), assigns the per-lane message number, computes `messageId`, and emits `CCIPMessageSent`. (2) **Verify** off-chain: each CCV monitors the source chain, filters events by its own on-chain resolver address, confirms `messageId == keccak256(encodedMessage)`, waits for the requested finality (full finality by default), checks curse status, reads `verifierBlobs`, and signs. The Committee Verifier signs `keccak256(versionTag ‖ messageId)`. (3) **Index**: the Indexer collects attestations from the Aggregator into one store keyed by message ID, so executors do not need to know which CCVs a message used. (4) **Execute** on the destination chain: anyone calls `OffRamp.execute(encodedMessage, ccvs, verifierResults, gasLimitOverride)`. The OffRamp does not trust the submitted verifier list — it calls its own view `getCCVsForMessage(encodedMessage)` to re-derive the required and optional CCVs from the receiver, token pool, and lane config, requires every required CCV resolver to be present (`RequiredCCVMissing`) and the optional quorum to be met (`OptionalCCVQuorumNotReached`), then calls each CCV's `verifyMessage` before releasing or minting tokens. A successful execution cannot be repeated; a failed one (state FAILURE) is retryable within a configured window (8h). Security is layered with the RMN curse mechanism as an on-chain emergency halt for a compromised lane.",
+  "invariants": [
+    "A send to a cursed source or destination must revert — curse status is checked at both the Router and the OnRamp.",
+    "`messageId` must equal `keccak256(encodedMessage)`; the attestation signs the message ID, so the proof cannot authorise a different or partial message.",
+    "The OffRamp must re-derive the required CCV set from (receiver, token pool, lane config) and reject any submission that omits a required verifier — the submitter's list is never trusted.",
+    "A successful execution must be irreversible: state SUCCESS for a message ID must never be re-executed.",
+    "Token pools must enforce rate limits in both directions (lock/burn on send, release/mint on receive) so a lane's exposure is bounded even if the messaging layer is abused.",
+    "Each token has at most one pool per chain, and pools must validate the caller against the Router's registered ramp addresses so ramp upgrades do not break them.",
+    "Cross-chain decimal differences may leave the recipient with slightly less than was sent (rounding on conversion) — the message must document this rather than promise exact parity.",
+    "Security-critical upgrades must go through a timelock with a review period, and node operators must be able to veto."
+  ],
+  "participants": [
+    {"role": "Application / sender", "responsibility": "Calls `Router.ccipSend` with payload, tokens, fee token, and extraArgs; approves fees and tokens; can opt out of the default executor."},
+    {"role": "Router", "responsibility": "The minimal, immutable user-facing entry point on both chains: wraps the send and routes the receive."},
+    {"role": "OnRamp", "responsibility": "Source-chain gatekeeper: validates, checks curse, assembles verifier/executor set, distributes fees, locks/burns via token pools, registers with CCVs, emits the message event."},
+    {"role": "OffRamp", "responsibility": "Destination-chain permissionless execution endpoint: re-derives the verifier set, verifies attestations on-chain, releases/mints tokens, and tracks per-message execution state."},
+    {"role": "Cross-Chain Verifier (CCV)", "responsibility": "Independently attests a message after the requested finality; the Committee Verifier (16 operators, 9-of quorum) is the baseline, others layer on per lane/pool/receiver."},
+    {"role": "Aggregator + Indexer", "responsibility": "Packs quorum signatures and stores attestations keyed by message ID so executors can find readiness in one place."},
+    {"role": "Executor", "responsibility": "An on-chain contract that automates destination delivery: watches the Indexer, checks readiness, and submits `execute`. Can be set to No Exec."},
+    {"role": "Token pool / Token Admin", "responsibility": "Per-token lock/burn (send) and release/mint (receive), rate limiting, and per-chain uniqueness."},
+    {"role": "RMN / curse mechanism", "responsibility": "On-chain emergency safeguard that halts a cursed lane."}
+  ],
+  "use_cases": [
+    "Cross-chain token transfers (lock/mint and burn/release via token pools).",
+    "Programmable token transfer — tokens plus an instruction, e.g. 'bridge USDC to Base and deposit into Aave'.",
+    "Arbitrary messaging: trigger an action on a remote chain (rebalance, mint, orchestrate a multi-step workflow).",
+    "Heterogeneous chains (EVM and non-EVM destinations), with per-destination receiver address validation and token-receiver fields for non-EVM chains."
+  ],
+  "benefits": [
+    "Additive verification: a decentralised baseline (16-operator committee, 9-of quorum) on every lane, with optional extra CCVs where an asset or chain needs it.",
+    "Permissionless execution: once attestations exist, anyone can deliver — the default executor is a convenience, not a requirement.",
+    "Rate limiting in both directions bounds the damage from any single exploit on a lane.",
+    "Faster-than-finality (FTF) is an explicit opt-in per token with its own rate-limit bucket, letting low-risk transfers skip full finality.",
+    "No trusted single party: the destination re-derives and re-verifies the attestation set on-chain, so the submitter cannot shortcut verification.",
+    "Timelocked, vetoable upgrades and built-in compliance (ACE) integration without breaking composability.",
+    "Message IDs commit to the full encoded payload (receiver, tokens, data, finality), so an attestation cannot be reused for a partial edit."
+  ],
+  "tradeoffs": [
+    "Off-chain attestation and a committee are trust assumptions at the committee level — decentralised, but not trustless; the security floor is the operator set (9-of-16).",
+    "Latency: waiting for the requested finality (full finality by default) before attestation is the dominant delay; FTF trades security for speed.",
+    "Throughput and cost depend on lane configuration and token pool rate limits; a saturated lane queues or rejects transfers.",
+    "Rounding on cross-chain decimal conversion means the recipient may get slightly less than sent — a small but real correctness caveat for integrators.",
+    "The verifier set is protocol-defined, so a poorly configured receiver or pool can demand verifiers the default executor will never satisfy, permanently stalling automated delivery (manual execution remains possible).",
+    "Curse status halts lanes entirely; a false positive on the RMN freezes a lane.",
+    "CCIP leaves verifier selection to integrators: additional CCVs are permissionless and issuer/institution/third-party operated, so developers must choose and configure them to meet their own security requirements."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 6,
+    "scalability": 7,
+    "decentralization": 7,
+    "composability": 9,
+    "liquidity": 6,
+    "simplicity": 5,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Verifier-list smuggling: a submitter asserts a message only needs a weak/no CCV and supplies a trivial 'attestation'. Mitigated because the OffRamp re-derives the required set via `getCCVsForMessage` and reverts with `RequiredCCVMissing` / `OptionalCCVQuorumNotReached`.",
+    "Message-ID / partial-edit replay: an attestation for one message being applied to a different or truncated message. Mitigated because the proof commits to the full encoded message via `messageId == keccak256(encodedMessage)` and to a verifier version tag (cross-CCV replay).",
+    "Forked-chain replay: an attestation replayed on a forked network. Mitigated by the Committee Verifier rejecting when the deployment chain ID differs from the current chain ID (`ForkedChain`).",
+    "Signer-allowlist bypass / vote duplication: an unauthorised or duplicate signer contributing to the quorum. Mitigated by allowlist checks (`UnauthorizedSigner`) and strictly-increasing signer addresses (`NonOrderedOrNonUniqueSignatures`).",
+    "Rate-limit drain: an attacker exploits a lane to move a bounded but large volume before rate limits bite. Mitigated by two-way rate limits and separate FTF buckets.",
+    "Stalled automated delivery: a receiver requires a CCV policy that the default executor cannot satisfy, so the message never auto-executes (manual execution remains).",
+    "Cursed-lane freeze: a compromised lane is cursed, halting sends and receives; a false positive is a denial of service on that lane.",
+    "Callback-gas griefing: `gasLimitOverride` below `ccipReceiveGasLimit` reverts (deliberate), but a receiver that consumes too much gas fails the whole `executeSingleMessage` — no tokens released, state FAILURE."
+  ],
+  "mitigations": [
+    "Have the OffRamp re-derive the verifier set from (receiver, pool, lane) and ignore the submitter's list; revert on any missing required CCV.",
+    "Bind the attestation to `messageId == keccak256(encodedMessage)` and to a verifier version tag to prevent cross-message and cross-version replay.",
+    "Reject committee signatures whose deployment chain ID differs from the current chain ID, defeating forked-chain replay.",
+    "Enforce the signer allowlist and require strictly increasing, unique signer addresses up to the quorum threshold.",
+    "Apply two-way token pool rate limits (capacity + refill) with a separate FTF bucket, so a lane's exposure is bounded.",
+    "Check curse status at both Router and OnRamp on send, and in the OffRamp before any execution.",
+    "Make successful execution irreversible (SUCCESS state) and failed execution retryable within a window, to prevent double-delivery.",
+    "Route all security-critical upgrades through a timelock with node-operator veto, and document that choosing and configuring additional CCVs is each integrator's responsibility."
+  ],
+  "audit_checklist": [
+    "Does the OffRamp re-derive the required/optional CCV set from the receiver, token pool, and lane config (not the submitter's list), and revert on a missing required CCV or unmet optional quorum?",
+    "Is `messageId == keccak256(encodedMessage)` enforced, and does the attestation bind to the verifier version tag (no cross-version replay)?",
+    "Does the committee verifier reject signatures when the deployment chain ID differs from the current chain ID (forked-chain defence)?",
+    "Are signer signatures checked against an allowlist, with strictly increasing/unique signer addresses up to the quorum?",
+    "Are token pool rate limits enforced in both directions, with a separate FTF bucket, and is the pool caller checked against Router-registered ramp addresses?",
+    "Is curse status checked at Router, OnRamp, and OffRamp before sending and before executing?",
+    "Is a successful (SUCCESS) message never re-executed, and is FAILURE retryable only within the configured window?",
+    "For a receiver with a callback: is the gas limit (ccipReceiveGasLimit) sufficient, and does a failed callback correctly leave state FAILURE with no tokens released?",
+    "Is the receiver required to authenticate the CCIP Router as the sender of `ccipReceive`?",
+    "Are security-critical upgrades timelocked and vetoable, and is the risk of over-specified CCV policy (stalling auto-delivery) documented?"
+  ],
+  "related_patterns": ["intent-solver-pattern", "uniswapx-pattern", "layerzero-omnichain", "wormhole-messaging", "flash-loan", "ownable"],
+  "design_principles": [
+    "Additive verification: a decentralised baseline verifier on every lane, with optional extra verifiers layered on per asset/chain/policy.",
+    "The destination re-derives and re-verifies; it never trusts the submitter's assertion of what verification is needed.",
+    "Send is permissioned (OnRamp commits and locks), execute is permissionless (OffRamp delivers once attestations exist).",
+    "Bound lane exposure with two-way rate limits so a messaging-layer abuse cannot drain a pool.",
+    "An emergency curse mechanism halts a compromised lane; false positives are accepted as the cost of a kill switch.",
+    "Message IDs commit to the full encoded payload, so an attestation cannot authorise a partial or different message.",
+    "Security-critical upgrades are timelocked and vetoable; choosing and configuring additional CCVs to meet an application's own security requirements is explicitly each integrator's responsibility."
+  ],
+  "best_practices": [
+    "Treat the OffRamp as the enforcement point: it must re-derive verifier requirements and ignore the submitter's list.",
+    "Default to full finality; only opt into faster-than-finality for low-risk, high-volume transfers, using the dedicated rate-limit bucket.",
+    "Authenticate the CCIP Router as the `ccipReceive` sender in every receiver, and size `ccipReceiveGasLimit` for the callback.",
+    "Configure rate limits per token in both directions and monitor lane utilisation.",
+    "Keep security-critical config changes behind the timelock, and verify node-operator veto is functional.",
+    "Document FTF decimal-conversion rounding so integrators do not assume exact amount parity across chains.",
+    "If automated delivery is not required, set the executor to No Exec and execute manually to reduce dependency on the executor service."
+  ],
+  "ecosystem": [
+    "Chainlink CCIP 2.0 (Router, OnRamp, OffRamp, Committee Verifier with 16 operators / 9-of quorum, CCVs, Aggregator, Indexer, Executor, RMN curse, token pools, Fee Quoter) as the reference implementation",
+    "CCTP (Cross-Chain Transfer Protocol) verifiers (e.g. Circle) as an additive CCV over token transfers",
+    "Token-pool model (lock/mint and burn/release) with per-chain uniqueness and two-way rate limits",
+    "ERC-7683 / Across for the intent-settlement layer that rides on cross-chain messaging"
+  ],
+  "references": [
+    "Chainlink Labs, CCIP Message Lifecycle (Send/Verify/Index/Execute phases, CCV set derivation, OffRamp re-derivation, RequiredCCVMissing/OptionalCCVQuorumNotReached, retry window, gasLimitOverride), 2025 — https://docs.chain.link/ccip/concepts/message-lifecycle",
+    "Chainlink Labs, CCIP Architecture Overview (lanes, OnRamp/OffRamp, additive verification, Committee Verifier 16 operators / 9 attestations, RMN curse, rate limits, timelocked upgrades), 2025 — https://docs.chain.link/ccip/concepts/architecture/overview",
+    "Chainlink Labs, CCIP v2.0.0 CommitteeVerifier API Reference (signature-quorum model, forwardToVerifier/verifyMessage, per-source-chain signer set + threshold, immutable versionTag as signature domain separator, RMN and finality config), 2025 — https://docs.chain.link/ccip/evm/api-reference/v2.0.0/committee-verifier",
+    "Chainlink Labs, What is Chainlink CCIP? (additive security, faster-than-finality, permissionless execution/No Exec, compliance ACE, rate limiting, timelocked vetoable upgrades), 2025 — https://docs.chain.link/ccip/overview"
+  ],
+  "version": "1.0.0"
+}

@@ -1,0 +1,111 @@
+{
+  "name": "zk-rollup",
+  "aliases": ["zero-knowledge-rollup", "validity-rollup", "zkevm-rollup"],
+  "category": "l2-scaling",
+  "layer": "scaling-l2",
+  "context": "An optimistic rollup trusts the operator until someone disputes, which means a seven-day withdrawal delay and a permanent liveness dependence on challengers. A ZK-rollup replaces that economic promise with a cryptographic one: the operator must submit a succinct proof that the batch of transactions was executed correctly according to the rollup's state transition function. The L1 verifier contract checks the proof before accepting the new state root, so invalid transitions are impossible rather than merely punishable. The cost moves from 'everyone might need to dispute' to 'one prover must run expensive hardware'.",
+  "mechanism": "Transactions execute on an off-chain VM — either a custom instruction set or an EVM-compatible interpreter. For each batch the operator computes a new state root and feeds a set of witnesses to the proving circuit: a Merkle root over the batch, Merkle proofs of each transaction's inclusion, Merkle proofs that each sender/receiver account is part of the state tree, and intermediate state roots after each state update. The circuit replays every transaction, performing the same checks the operator performed, and emits a proof that the final state root follows from the previous one. That proof — a STARK or a SNARK — is submitted to the L1 verifier contract along with the public inputs. If the proof verifies and the pre-state root matches the one on chain, the post-state root becomes the rollup's canonical state. A zkEVM closes the compatibility gap by proving execution of the actual EVM rather than a custom VM; it is graded type 1 (fully Ethereum-equivalent) through type 4 (increasingly modified semantics), and the type is a security claim a user must check rather than a marketing detail.",
+  "invariants": [
+    "A state root MUST NOT be accepted unless a valid proof is presented for the transition from the currently stored root.",
+    "The proof's public inputs MUST include both the pre-state and post-state roots, binding the proof to this specific transition.",
+    "The execution semantics proven MUST match the semantics users experience — a type-3 zkEVM that changes behaviour in edge cases is a consensus-visible deviation.",
+    "Batch data sufficient to reconstruct the state MUST be published, or users cannot prove balances independently.",
+    "Prover unavailability MUST NOT roll back already-finalised state; it may only stall forward progress."
+  ],
+  "participants": [
+    {"role": "Sequencer / operator", "responsibility": "Orders and executes transactions and proposes the next state root."},
+    {"role": "Prover", "responsibility": "Runs the proving circuit and produces the validity proof. Needs specialised, expensive hardware."},
+    {"role": "L1 verifier contract", "responsibility": "Checks the proof against the current state root and accepts or rejects the state update."},
+    {"role": "Batcher / data submitter", "responsibility": "Publishes transaction data and proof calldata to L1 (blobs or calldata)."},
+    {"role": "Users", "responsibility": "Submit transactions and withdraw on the strength of the verified state, without waiting for a challenge window."}
+  ],
+  "use_cases": [
+    "General-purpose EVM L2s where both compatibility and fast finality are required",
+    "High-frequency DeFi where a seven-day withdrawal window is unusable",
+    "Applications that want cryptographic rather than economic finality for their state",
+    "Chains where a single trusted sequencer is acceptable because invalid states are impossible, not just punishable",
+    "L1 block verification via zkEVM, turning block validation into a 1-of-N proof check"
+  ],
+  "benefits": [
+    "No challenge period: withdrawals settle once the proof is verified, in minutes rather than seven days.",
+    "Invalid state transitions are cryptographically impossible, so the security model does not rest on the existence of an honest challenger.",
+    "Fraud proofs are unnecessary, which removes the dispute-game complexity and the stake economics.",
+    "Fast finality makes ZK rollups composable with L1 DeFi in a way optimistic rollups cannot match.",
+    "Proving costs amortise over the batch, and recursive aggregation can compress many blocks into one proof."
+  ],
+  "tradeoffs": [
+    "Proving is expensive and hardware-intensive, which centralises proving and creates a liveness dependency on a small set of operators.",
+    "zkEVM equivalence is hard: the higher the type number, the more semantic deviations users inherit.",
+    "Proof verification costs on-chain gas — around 500,000 gas per SNARK, higher for STARKs — so the per-batch overhead is substantial.",
+    "Proving latency can delay finality beyond the sequencer's soft confirmation, creating user-visible 'safe but not final' states.",
+    "Custom VMs such as Starknet's Cairo sacrifice Solidity compatibility (zkSync Era compiles Solidity via zksolc); type-3/4 zkEVMs sacrifice some equivalence for faster proving.",
+    "The circuit is a large, complex artefact whose correctness is not covered by the application contract's audit."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 6,
+    "scalability": 8,
+    "decentralization": 6,
+    "composability": 9,
+    "liquidity": 8,
+    "simplicity": 4,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Prover cartel or prover unavailability stalling the chain — a ZK chain cannot advance without a valid proof.",
+    "Circuit-vs-execution-engine discrepancy: the VM behaves one way to users and another way inside the circuit, allowing invalid states that verify.",
+    "Centralised proving infrastructure compromise producing invalid proofs if the proving software is not independently verified.",
+    "Pre-state-root substitution where a proof for one transition is replayed against a different current root.",
+    "Censorship by the sequencer, since no dispute mechanism exists to force inclusion — forced inclusion must be implemented separately.",
+    "Trusted-setup compromise for Groth16-based systems, where leaked ceremony entropy enables forged proofs."
+  ],
+  "mitigations": [
+    "Run multiple independent provers so no single operator's failure or compromise halts the chain.",
+    "Publish and verify the zkEVM equivalence type explicitly; do not let users assume type 1 semantics on a type 3 chain.",
+    "Bind the proof to both the pre-state and post-state roots in the verifier's public input check.",
+    "Use STARKs or a well-run multi-party ceremony to remove the trusted-setup assumption where possible.",
+    "Implement forced inclusion so users can bypass a censored sequencer.",
+    "Publish transaction data on L1 (blobs or calldata) so users can independently reconstruct state and exit.",
+    "Audit the circuit and the proving pipeline separately from the application contracts."
+  ],
+  "audit_checklist": [
+    "Does the verifier reject any state update without a valid proof bound to the current pre-state root?",
+    "Is the zkEVM type documented, and are known semantic deviations disclosed to integrators?",
+    "Are there at least two independent provers, and what is the behaviour if all go offline?",
+    "Is transaction data published to L1 so the state can be reconstructed independently?",
+    "Is forced inclusion implemented and bounded?",
+    "If Groth16 is used, was the trusted setup run as a multi-party ceremony with a documented transcript?",
+    "Has the proving circuit been independently reviewed, and is the prover software version-pinned?",
+    "Are recursion and aggregation parameters bounded so proof size does not grow unboundedly with chain history?"
+  ],
+  "related_patterns": ["validium", "optimistic-rollup", "zksnark-groth16", "zkstark-pattern", "rollup-as-a-service", "plasma"],
+  "design_principles": [
+    "Prove correctness once per batch instead of policing it — replace economic enforcement with cryptography.",
+    "The proof must bind both the prior and the resulting state, or it proves nothing about this transition.",
+    "Execution semantics proven must equal execution semantics experienced; equivalence is a protocol-level property.",
+    "Publishing the data preserves the rollup's right to exit independently, which is what makes it an L2 rather than a validium."
+  ],
+  "best_practices": [
+    "State the zkEVM type prominently; integrators must know whether edge cases match Ethereum.",
+    "Operate at least two provers with independent software stacks where feasible.",
+    "Publish data to L1 via blobs to keep costs down while preserving independent verification.",
+    "Expose 'sequencer confirmed' and 'final' as distinct states to applications, as OP Stack chains do.",
+    "Prefer STARK-based systems where avoiding a trusted setup matters; use Groth16 where proof size and verification gas dominate.",
+    "Audit the circuits, not just the contracts — the circuit is where the rollup's correctness actually lives."
+  ],
+  "ecosystem": [
+    "zkSync Era (Boojum/EraVM), Scroll (OpenVM), Linea, and Taiko (type 1) as deployed ZK rollups; Polygon zkEVM Mainnet Beta was sunset in July 2026",
+    "Starknet as a validity rollup with a Cairo-based custom VM",
+    "Arbitrum Orbit and OP Stack as the optimistic counterparts, useful for comparing finality models",
+    "Recursive proof aggregation and proof-of-proofs as the route to compressing many blocks per L1 verification",
+    "Ethereum roadmap zkEVM work for L1 block verification"
+  ],
+  "references": [
+    "Ethereum Community, Zero-knowledge rollups, 2025 — https://ethereum.org/developers/docs/scaling/zk-rollups/",
+    "Ethereum Community, Zero-knowledge proofs, 2025 — https://ethereum.org/zero-knowledge-proofs/",
+    "Vitalik Buterin, The different types of ZK-EVMs, 2022 — https://vitalik.eth.limo/general/2022/08/04/zkevm.html",
+    "Scroll, Intro to zkEVM, 2025 — https://docs.scroll.io/en/technology/zkevm/intro-to-zkevm/",
+    "Ethereum Community, zkEVM for L1 block verification, 2025 — https://ethereum.org/roadmap/zkevm/"
+  ],
+  "version": "1.0.0"
+}

@@ -1,0 +1,115 @@
+{
+  "name": "ownable",
+  "aliases": ["ownership-access-control", "onlyowner", "ownable2step", "admin-key"],
+  "category": "security",
+  "layer": "security",
+  "context": "Ownable is the smallest possible privilege model for a smart contract: exactly one address may call a set of administrative functions, and that address can be replaced. Almost every upgradeable or parameterised contract has one — a factory that can set fees, a vault that can set caps, a bridge that can pause. Its simplicity is also its hazard. The failure mode is not a clever attack on the modifier; it is operational: `transferOwnership` takes effect immediately and silently, so a typo, a mis-encoded address, or a transfer to a contract that cannot call back permanently bricks every `onlyOwner` function. OpenZeppelin documents this directly and provides `Ownable2Step` — the new owner must call `acceptOwnership` — plus `AccessControlDefaultAdminRules`, which additionally enforces a delay between the two steps. The pattern is a design decision about where risk lives: a single key is a single point of failure, and the entire value of the pattern is that the key is transferrable rather than burned at construction.",
+  "mechanism": "One storage variable `_owner` and one modifier. The constructor takes `initialOwner` and reverts if it is the zero address. `onlyOwner` calls `_checkOwner()`, which reverts with `OwnableUnauthorizedAccount(msg.sender)` unless `owner() == _msgSender()`. `transferOwnership(newOwner)` reverts on the zero address and immediately writes `_transferOwnership`, emitting `OwnershipTransferred(oldOwner, newOwner)`. `renounceOwnership()` sets the owner to the zero address — the documented, intentional pattern for 'centralised admin phase is over' — after which every `onlyOwner` function is permanently uncallable. `Ownable2Step` overrides `transferOwnership` to instead write `_pendingOwner` and emit `OwnershipTransferStarted`; `acceptOwnership()` can then only be called by the pending owner and calls `_transferOwnership`, which clears the pending slot. Setting `newOwner` to zero in the 2-step variant is explicitly allowed, because it cancels a pending transfer rather than renouncing. Note the migration path and its sharp edge: transferring ownership to an `AccessManager` works, but `msg.sender` seen inside `onlyOwner` functions then becomes the manager itself, not the original caller — a behavioural change that breaks naive integrations and frontends.",
+  "invariants": [
+    "Exactly one address is the owner at all times, except after `renounceOwnership()` where there is none — never two, never zero-by-constructor.",
+    "The constructor must reject `address(0)` as the initial owner.",
+    "`transferOwnership(address(0))` must revert in `Ownable` — zeroing the owner is only reachable via the explicit `renounceOwnership` path.",
+    "Every ownership change must emit an event carrying both the old and new owner; without it, monitoring and forensics of key movement are impossible.",
+    "`_transferOwnership` must be the single write path to `_owner`, so no code path can change the owner without emitting the event.",
+    "In `Ownable2Step`, `_pendingOwner` must be cleared on acceptance, so a completed transfer cannot be replayed.",
+    "The owner address must be able to actually call the contract — transferring to a contract with no logic, or to an address with no private key, is unrecoverable by design."
+  ],
+  "participants": [
+    {"role": "Owner", "responsibility": "Holds exclusive authority over `onlyOwner` functions; may transfer that authority or renounce it irreversibly."},
+    {"role": "Pending owner (Ownable2Step)", "responsibility": "The nominated next owner, who must actively call `acceptOwnership()` to take the role."},
+    {"role": "Users / integrators", "responsibility": "Depend on the owner being a live, responsive address; read `OwnershipTransferred` events to track key movement."},
+    {"role": "AccessManager / AccessControl (migration target)", "responsibility": "Can be granted ownership to add delays and scheduled execution; changes the effective `msg.sender` seen by restricted functions."}
+  ],
+  "use_cases": [
+    "Upgradeable proxies and implementation contracts, where the owner authorises upgrades.",
+    "Fee, parameter, pause, and cap administration on vaults, pools, and factories.",
+    "Emergency controls: an owner can pause, but should not be able to steal user funds — the two are often wrongly conflated.",
+    "Post-launch renouncement ('decentralization event') once initial configuration is complete."
+  ],
+  "benefits": [
+    "Minimal and auditable: one variable, one modifier, one event — no role hierarchy to get wrong.",
+    "Transferable rather than immutable: the admin role can move to a multisig, a timelock, or an AccessManager as the protocol matures, without redeploying.",
+    "Two-step transfer removes the single most common real-world failure (transferring to a wrong or dead address).",
+    "Renounceable: an explicit, documented path to permanently remove centralisation.",
+    "Universal: every EVM developer already knows the pattern, so audits, tooling, and integrations transfer across protocols."
+  ],
+  "tradeoffs": [
+    "One key, one point of failure: a compromised owner key controls every `onlyOwner` function simultaneously, with no separation of duties.",
+    "Single-step transfer is irreversible on error: transferring to a wrong, dead, or non-calling address permanently bricks every privileged function. This is why `Ownable2Step` exists.",
+    "No delay and no transparency requirement: the owner can change critical parameters (fees, caps, oracles) and act in the same transaction, leaving users no window to exit.",
+    "Renouncing is permanent and unrecoverable: once the owner is the zero address, no administrative function is callable again — including ones needed for incident response.",
+    "Ownership is not enough for real governance: a single owner can front-run users (e.g. raising a fee), so the owner is a trusted party even in a 'decentralised' protocol.",
+    "Migrating to `AccessManager` changes the `msg.sender` observed inside `onlyOwner` functions (it becomes the manager), which silently breaks integrations that assumed the owner is the direct caller.",
+    "`Ownable` conflates 'can pause' (a safety tool) with 'can change anything' (a power tool); protocols needing the former without the latter over-grant when using Ownable."
+  ],
+  "quality_attributes": {
+    "security": 4,
+    "cost_efficiency": 9,
+    "scalability": 9,
+    "decentralization": 3,
+    "composability": 8,
+    "liquidity": 1,
+    "simplicity": 10,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Ownership transfer to a dead address: `transferOwnership` to a typo'd address or a contract with no receive logic permanently disables all `onlyOwner` functions — no recovery path exists without upgradeability.",
+    "Private key compromise: one compromised owner key grants every privileged function at once (pause, drain-if-written-that-way, upgrade, param change), with no delay or multi-party threshold.",
+    "Malicious param change: the owner raises fees, changes collateral/oracle addresses, or re-points a reward recipient within one transaction, front-running users who cannot react.",
+    "Renounce-then-brick: a protocol renounces ownership while still depending on an `onlyOwner` maintenance function (e.g. to fix a config bug), permanently stranding that path.",
+    "AccessManager `msg.sender` confusion: after migrating ownership to an AccessManager, `onlyOwner` functions see the manager as sender, so frontends and integrations that assumed the owner is the end user break or misbehave.",
+    "Unnecessary power: an `onlyOwner` function that can move user funds (not merely pause) turns a safety key into a custody key — the most common Ownable misuse."
+  ],
+  "mitigations": [
+    "Use `Ownable2Step` (pending owner + `acceptOwnership`) for every contract where a transfer mistake would be unrecoverable.",
+    "Prefer `Ownable2Step` + a timelock, or hand ownership to an `AccessManager` / `AccessControlDefaultAdminRules` with a delay, for any protocol that holds user funds.",
+    "Keep `onlyOwner` scope minimal — separate safety powers (pause) from custodial powers (move funds), and never grant the latter via Ownable alone.",
+    "Always emit and monitor `OwnershipTransferred` (and `OwnershipTransferStarted`); treat unexpected transfers as an incident.",
+    "Renounce only after every administrative need is gone, and document which functions become permanently uncallable.",
+    "Multisig the owner (Safe, etc.) from day one, not after an incident; a single EOA key is a single point of failure regardless of intent.",
+    "If migrating to `AccessManager`/`AccessControl`, audit every integration for the changed effective `msg.sender`.",
+    "Two-step transfer must clear the pending owner on acceptance, so a completed transfer cannot be replayed."
+  ],
+  "audit_checklist": [
+    "Is the initial owner validated (non-zero) in the constructor, and is the contract Ownable (or Ownable2Step) rather than a bespoke owner check?",
+    "Is `transferOwnership` two-step (pending + accept), or is a single-step transfer in use where a mistake would be unrecoverable?",
+    "Does `_transferOwnership` clear `_pendingOwner` in the 2-step variant (so a completed transfer cannot be replayed)?",
+    "Does `transferOwnership(address(0))` revert in the base Ownable (zeroing is only via explicit renounce)?",
+    "Is every ownership change evented with old and new owner, for monitoring?",
+    "Are `onlyOwner` functions limited to safety/config, with no `onlyOwner` function that can move or steal user funds?",
+    "If the contract holds user funds or is upgradeable, is the owner a multisig or timelock rather than an EOA, and is there a delay on critical params?",
+    "If ownership was migrated to an AccessManager/AccessControl, do integrations account for the changed effective `msg.sender`?",
+    "Is there a documented decision on whether the contract should ever renounce, and which functions that would permanently disable?",
+    "Are `pause`/`unpause` separated from `renounceOwnership` so an incident response is not coupled to a single irreversible action?"
+  ],
+  "related_patterns": ["timelock", "multisig", "on-chain-governance", "reentrancy-guard", "checks-effects-interactions"],
+  "design_principles": [
+    "One owner, one modifier, one event — the whole point is auditability, so resist adding roles to the Ownable layer itself.",
+    "Administrative authority must be transferable, so a protocol can mature from EOA → multisig → timelock → AccessManager without redeployment.",
+    "Ownership transfer should require the recipient's consent, because sending authority to an address that cannot exercise it is unrecoverable.",
+    "Separate safety powers (pause, circuit-break) from custodial powers (move funds); granting both through one key is the central Ownable hazard.",
+    "Renouncing is a one-way door; treat it as a terminal state, not a cleanup step."
+  ],
+  "best_practices": [
+    "Default to `Ownable2Step`, not `Ownable`, for any non-trivial contract.",
+    "Multisig the owner immediately at deployment, and add a timelock/AccessManager before the protocol holds real value.",
+    "Emit and alert on `OwnershipTransferred`; treat a transfer to a new EOA as a first-class security event.",
+    "Keep `onlyOwner` to pause + config; put anything that touches user principal behind a timelock or remove it entirely.",
+    "Document which functions become uncallable on renounce, and renounce only once none of them are needed.",
+    "When migrating to `AccessManager`/`AccessControl`, re-audit integrations for the changed effective `msg.sender`.",
+    "Never write a bespoke `owner` check — inherit OpenZeppelin's, so the two-step and zero-address handling are correct by construction."
+  ],
+  "ecosystem": [
+    "OpenZeppelin Contracts Ownable, Ownable2Step, AccessManager, AccessControl, and AccessControlDefaultAdminRules as the reference implementations",
+    "ERC-173 (Contract Ownership Standard) as the historical precedent for the owner()/transferOwnership interface",
+    "Gnosis Safe multisigs and timelock controllers as the standard owner for production protocols",
+    "Universally used by OpenZeppelin upgradeable proxies, Uniswap-style factories, and virtually every parameterised DeFi contract"
+  ],
+  "references": [
+    "OpenZeppelin, Ownable.sol source (constructor zero-address check, onlyOwner, renounceOwnership, transferOwnership, _checkOwner, OwnershipTransferred), 2024 — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/access/Ownable.sol",
+    "OpenZeppelin, Ownable2Step.sol source (pendingOwner, OwnershipTransferStarted, acceptOwnership, zero-address cancels pending transfer), 2024 — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/access/Ownable2Step.sol",
+    "OpenZeppelin, Access Control documentation (Ownable vs Ownable2Step vs AccessControl, AccessManager migration and msg.sender caveat, AccessControlDefaultAdminRules), v5.x — https://docs.openzeppelin.com/contracts/5.x/access-control",
+    "OpenZeppelin, Access API reference (Ownable, Ownable2Step, renounceOwnership, transferOwnership, acceptOwnership semantics), v5.x — https://docs.openzeppelin.com/contracts/5.x/api/access"
+  ],
+  "version": "1.0.0"
+}

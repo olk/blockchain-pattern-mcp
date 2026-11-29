@@ -1,0 +1,117 @@
+{
+  "name": "perpetual-futures",
+  "aliases": ["perp", "perps", "funding-rate-derivative", "mark-price-margin"],
+  "category": "defi-trading",
+  "layer": "defi-trading",
+  "context": "A perpetual future has no expiry, so it has no settlement to force it to converge on spot — and without convergence a perpetual is free to drift arbitrarily far from the asset it tracks. The mechanism that replaces settlement is a periodic funding payment exchanged directly between longs and shorts. When the perp trades rich, longs pay shorts; when it trades cheap, shorts pay longs. Because the payment is proportional to position notional and recurs every interval, a persistent basis becomes a recurring carry cost for the rich side, and cash-and-carry arbitrageurs (long the spot, short the perp) collect that carry until the basis closes. The intellectual origin is Shiller's perpetual claim — a never-expiring derivative tethered to an index by a stream of rent-like cash settlements — with the exogenous income flow replaced by a market-driven funding rate keyed to the perp's own premium. The second half of the mechanism, and the half that decides outcomes, is margin and liquidation: positions are marked against a manipulation-resistant mark price, and closed by the venue once equity falls below maintenance margin.",
+  "mechanism": "dYdX v4 is the cleanest worked example and its parameters are the mechanism. Funding's main component is a premium sampled every minute — each block proposer submits a `FundingPremiumVote` from its local order-book view and the median per 1-minute `funding-sample` epoch is the sample: `Premium = (Max(0, ImpactBid − Index) − Max(0, Index − ImpactAsk)) / Index`. The impact prices are *not* top-of-book — they are the average execution price for a market order of a defined notional, `500 USDC / initialMarginFraction` (so 10% initial margin gives a $5,000 probe). That choice is deliberate: it measures where the book can actually fill rather than where the tightest quote sits, making the premium much harder to move with one small order. Sixty one-minute premiums are averaged (a TWAP) into a one-hour premium, and `Funding Rate = (Premium / 8) + InterestRateComponent` (0 for cross markets; 0.125 bps/hour for isolated after governance vote 220), with the 8-hour rate capped at `600% × (initialMargin − maintenanceMargin)`. Position state is side, size, entry price, collateral, maintenance margin ratio: `unrealisedPnL(mark) = side × size × (mark − entry)`, `equity(mark) = collateral + pnl`, liquidated when `equity(mark) ≤ m × notional(mark)`. Solving that boundary gives the closed-form liquidation price — for a long `p* = (size·entry − collateral)/(size·(1−m))`, symmetric for a short. dYdX's published example: $1,000 of equity shorting 3 ETH at $3,000 with 5% maintenance margin liquidates at $3,174.60, a move under 6%. The single most useful design check is the separation of **index price** (an external reference assembled by validators from sidecars pulling named exchanges, submitted via vote extensions) from **mark price** (what the venue values positions against). dYdX marks against the oracle, and only the order book feeds the funding premium — so the depth of one book is never the liquidation trigger for every position on it.",
+  "invariants": [
+    "Funding transfers value only between longs and shorts — never to or from the venue — otherwise the venue is trading rather than facilitating.",
+    "The funding payment must be proportional to position notional, not to margin, so it scales with exposure rather than with collateralisation.",
+    "Liquidation must be judged against the mark/index price, never against the venue's own last-traded price, which is cheap to manipulate in a thin book.",
+    "Equity at the mark price must satisfy `equity ≥ maintenanceMargin × notional` for every open position at all times.",
+    "Funding must be a time-weighted average over the interval, not a single instantaneous premium, or one wick sets the rate.",
+    "The funding rate must be capped, and the cap must scale with the margin gap, so a volatile market cannot produce unbounded funding.",
+    "The impact notional used for the premium must be large enough that a single order cannot move the funding signal.",
+    "The index price must be assembled from independent external sources with a documented quorum, not from the venue's own book."
+  ],
+  "participants": [
+    {"role": "Long trader", "responsibility": "Holds a leveraged long; pays funding when the perp trades rich; loses when the mark falls toward liquidation."},
+    {"role": "Short trader", "responsibility": "Holds a leveraged short; receives funding when rich; faces theoretically unbounded loss as the mark rises."},
+    {"role": "Liquidation engine / keeper", "responsibility": "Closes positions whose equity falls below maintenance margin, posting a liquidation order at a calculated fillable price against resting liquidity."},
+    {"role": "Oracle / validator set", "responsibility": "Assembles the index price from external venues and determines collateralisation, liquidations, and trigger orders."},
+    {"role": "Insurance fund", "responsibility": "Absorbs PnL from liquidations instead of it landing on an individual counterparty."},
+    {"role": "Insurance/fee module", "responsibility": "Caps the liquidation penalty (dYdX default 1.5% of the account) and manages the default insurance fund."}
+  ],
+  "use_cases": [
+    "Leveraged directional exposure with no expiry and no roll, on illiquid or long-tail assets.",
+    "Basis/cash-and-carry trading: long spot, short perp, collecting funding until the basis closes.",
+    "Hedging delta exposure from spot holdings without selling the underlying.",
+    "Cross-margined derivatives venues where positions across markets share collateral."
+  ],
+  "benefits": [
+    "No expiry, no roll, no settlement — continuous exposure with no contract-cycle management.",
+    "Funding aligns the perp to the index without any exchange manipulating its own price; the convergence mechanism is the carry itself.",
+    "The mark/index separation means a single venue's own book can never be the liquidation trigger, removing the classic thin-book liquidation grief.",
+    "Funding is a genuine, recurring, self-funding return for hedged/cash-and-carry positions.",
+    "Margin-based liquidation is automatic and permissionless, so no counterparty has to agree to be closed."
+  ],
+  "tradeoffs": [
+    "Short positions have unbounded loss; the venue's insurance fund is the backstop, and its adequacy is the real solvency question.",
+    "Funding is a recurring cost for whoever is on the crowded side: a persistent bull market charges longs continuously for the privilege of leverage.",
+    "Leverage amplifies liquidation proximity — a 5.8% adverse move against $1,000 of equity on $9,000 notional ends the position.",
+    "Mark-price dependence on an external oracle reintroduces oracle risk into a market that would otherwise be self-referential; a bad index liquidates everyone wrongly.",
+    "A time-weighted premium lags genuine price dislocations; during a fast move the perp can trade far from the index before funding responds.",
+    "The liquidation engine still dumps into the same book the position was taken from — a thin book produces poor fillable prices even with a good mark price.",
+    "Cross-margin couples positions: one position's loss can force liquidation of an unrelated profitable one."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 8,
+    "scalability": 8,
+    "decentralization": 6,
+    "composability": 7,
+    "liquidity": 7,
+    "simplicity": 5,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Index/oracle manipulation: an attacker moves the external index (or the sources feeding it), forcing liquidations at a false mark. This is why dYdX uses validator-assembled oracle prices rather than the venue's book.",
+    "Mark-price liquidation grief: if a venue marks positions against its own last-traded price, a single large wick in a thin book liquidates every position resting on it — conflating index and mark is the single most common design error.",
+    "Impact-price gaming of funding: an attacker places orders to move the impact bid/ask used in the premium formula; this is mitigated by sizing the impact notional at 500/initialMargin so a single order cannot dominate.",
+    "Cascade liquidations: a sharp move triggers mass liquidations; each posts a sell order into the same book, deepening the move and triggering the next wave against the insurance fund.",
+    "Funding-vote gaming within the sampling epoch: each 1-minute sample is the median of per-block `FundingPremiumVote`s, so moving the TWAP requires shifting a majority of proposers' local book views across many blocks — a single wick or single-block manipulation does not set the rate.",
+    "Insurance-fund drain via repeated small liquidations: many small liquidations whose losses exceed the capped penalty accumulate against the fund faster than it replenishes.",
+    "Self-liquidation / self-trade of liquidations: the liquidation engine posting an order that matches an account's own resting order, realising a worse fill than intended."
+  ],
+  "mitigations": [
+    "Mark positions against an externally-assembled index (validator/oracle quorum over named venues), never against the venue's own book.",
+    "Use a large impact notional (500/initialMargin) for the funding premium so a single order cannot move the signal.",
+    "Average funding over the interval (TWAP over ~60 one-minute samples) rather than sampling once, so one wick does not set the rate.",
+    "Cap the funding rate at a multiple of the initial-minus-maintenance margin gap (600%) so volatility cannot produce unbounded funding.",
+    "Route liquidations to a calculated fillable price against resting book liquidity and cap the liquidation penalty (1.5%) so forced exits are not punitive.",
+    "Fund an insurance/insurance module to absorb liquidation PnL instead of routing it to individual counterparties.",
+    "Separate cross-margin and isolated-margin so one position's loss cannot force liquidation of an unrelated profitable position."
+  ],
+  "audit_checklist": [
+    "Are positions marked against an external index, or against the venue's own last-traded/book price?",
+    "Is the funding premium computed from impact prices at a sufficiently large notional (not top-of-book)?",
+    "Is funding averaged (TWAP) over the interval, and is the interval length published?",
+    "Is there a funding cap, and does it scale with the initial-minus-maintenance margin gap?",
+    "Does the index price come from an independent quorum of external venues, with sequencer/uptime and staleness checks?",
+    "Is equity checked against maintenance margin at the mark price on every relevant state change, and is the liquidation price the published closed form?",
+    "Are liquidations posted at a fillable price with a capped penalty, and are they routed to an insurance fund rather than an individual counterparty?",
+    "Can cross-margin force liquidation of an unrelated position, and is isolated margin available?",
+    "Is the funding payment strictly long↔short with no venue take (other than a published fee)?"
+  ],
+  "related_patterns": ["over-collateralized-lending", "options-vault-ribbon", "uniswapx-pattern", "cdp-maker", "flash-loan"],
+  "design_principles": [
+    "No expiry means no settlement, so convergence must be manufactured by a recurring, sign-corrected carry between the two sides.",
+    "Funding scales with notional, not margin, so it prices exposure rather than collateralisation.",
+    "Mark to an external index, never to your own book — the venue must never be the source of the price that liquidates its traders.",
+    "Liquidate against resting book liquidity at a fillable price, and cap the penalty.",
+    "Absorb forced-close PnL in an insurance fund so a bad print does not become a counterparty default."
+  ],
+  "best_practices": [
+    "Separate index price (external, quorum) from mark price (used for margin) from order-book price (used only for the funding premium).",
+    "Compute the funding premium from impact prices at 500/initialMargin and TWAP it over the interval.",
+    "Cap the funding rate at ~600% of the margin gap and publish the cap.",
+    "Use an insurance fund to absorb liquidation PnL and monitor its solvency against the historical worst liquidation.",
+    "Offer isolated margin alongside cross-margin to prevent unrelated liquidations.",
+    "Test the closed-form liquidation price against the equity inequality as a property test, not just a unit test."
+  ],
+  "ecosystem": [
+    "dYdX v4 (Cosmos SDK chain, on-chain order book + matching engine, validator-assembled oracle prices via vote extensions, premium/8 + interest funding with 600% cap, insurance fund) as the canonical reference",
+    "GMX (on-chain perps; V1/GLP phased out July 2025 — current liquidity via V2 GM pools and GLV vaults), Synthetix Exchange (decentralized perps on Ethereum mainnet; Perps v2/v3 on L2s deprecated)",
+    "Uniswap v4 hooks implementing perps over concentrated liquidity via custom accounting",
+    "BitMEX XBTUSD (launched May 2016; exchange ceased trading Sep 2026) as the origin of the modern crypto perpetual funding convention"
+  ],
+  "references": [
+    "dYdX, Funding (premium formula, impact notional 500/initialMargin, 1-min sampling averaged hourly, premium/8 + interest, 600% rate cap, epochs), 2024 — https://docs.dydx.xyz/concepts/trading/funding",
+    "dYdX, Default funding rates on dYdX (who pays whom, premium formula, per-block votes with 1-min median, hourly TWAP, 600% cap, P&L impact), 2024 — https://help.dydx.trade/en/articles/166992-default-funding-rates-on-dydx",
+    "dYdX, Liquidations and Oracle Prices (maintenance margin trigger, liquidation price formula, fillable price, insurance fund, 1.5% penalty cap, validator oracle assembly), 2024 — https://docs.dydx.xyz/concepts/trading/liquidations",
+    "Uniswap Labs, Uniswap v4 Core (hooks, singleton, flash accounting, custom accounting for building perps/AMMs in a hook), 2024 — https://app.uniswap.org/whitepaper-v4.pdf",
+    "Tokenomics.net, Perpetual Futures: Funding, Mark Price, Liquidation (mechanism decomposition of dYdX parameters), 2026 — https://www.tokenomics.net/glossary/perpetual-futures/"
+  ],
+  "version": "1.0.0"
+}

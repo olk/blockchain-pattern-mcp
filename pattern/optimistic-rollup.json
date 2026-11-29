@@ -1,0 +1,109 @@
+{
+  "name": "optimistic-rollup",
+  "aliases": ["optimistic-l2", "fraud-proof-rollup"],
+  "category": "l2-scaling",
+  "layer": "scaling-l2",
+  "context": "Ethereum executes every transaction on every full node, so cost per transaction rises with congestion and rollups cannot post large batches of calldata cheaply. An optimistic rollup moves execution off the base layer, compresses many L2 transactions into a single L1 batch, and posts only data commitments — not proofs of validity — to the settlement chain. The base layer does not re-execute anything in the happy path. Instead it opens a challenge window during which any watcher can bet a bond that a posted state root is wrong and prove it. The cost model is therefore inverted: normal operation is cheap because nothing is proved, and the expensive L1 path (bisection, one-step proof, slashing) is an exception that only fires when someone cheats.",
+  "mechanism": "A sequencer executes L2 transactions offchain, computes the post-state root, and submits the compressed transaction batch plus a commitment to the post-state (e.g. an output root) to the L1 rollup contract. The contract records the commitment but does not verify it. Because an arbitrary state root cannot be re-executed cheaply on L1, disputes are resolved by narrowing the disputed computation: the asserter bisects its execution trace in half, the challenger picks the half containing the divergence, and this repeats log2(N) times until a single VM instruction is left. That one instruction is replayed on L1 by a one-step proof contract (Arbitrum Nitro/BOLD, executing a single WASM step) or by the onchain MIPS contract in Cannon (OP Stack). Whoever is proven wrong loses their bond; if nobody challenges within the window, the assertion becomes final. Modern designs are multi-round interactive: single-round schemes must re-execute the whole disputed transaction on L1, which costs significant gas and forces per-transaction state commitments onchain.",
+  "invariants": [
+    "At least one honest watcher must be watching. The 1-of-N honest assumption is the entire soundness basis — if nobody challenges, a malicious sequencer's false state root becomes final after the challenge period.",
+    "The execution VM used by watchers and the dispute-resolution VM must agree on every edge case, or two honest watchers could compute different state roots and the protocol becomes unfalsifiable.",
+    "Transaction data must be posted to L1 (calldata or blobs) so any party can reconstruct the state and construct a fraud proof; otherwise the operator can withhold data and freeze withdrawals.",
+    "A challenge must be able to complete within the challenge window; deadline expiry forfeits the defaulting party's bond and is the liveness mechanism of the dispute game.",
+    "State commitments are cumulative: a later batch is only secure once all earlier batches have passed their challenge window, since a later root can be invalidated by an earlier fraudulent step.",
+    "Users must be able to force inclusion and withdraw via L1 without the sequencer's cooperation (force inclusion / escape hatch)."
+  ],
+  "participants": [
+    {"role": "Sequencer / operator", "responsibility": "Orders and executes L2 transactions, batches them, and posts state commitments to L1; posts a bond to be slashed on a failed challenge."},
+    {"role": "L1 rollup contract", "responsibility": "Stores commitments, escrows bonds, adjudicates dispute games, and anchors the canonical state root once final."},
+    {"role": "Challenger / watcher", "responsibility": "Independently re-executes posted batches and submits a fraud proof (bisection moves or one-step proof) when the claimed state root is wrong."},
+    {"role": "Batch submitter / proposer", "responsibility": "Feeds compressed transaction data to L1, keeping the data-availability side of the protocol funded."},
+    {"role": "L1 DA layer", "responsibility": "Ethereum calldata/blobs or an external DA (Celestia) that guarantees the batch data remains retrievable for the whole challenge window."}
+  ],
+  "use_cases": [
+    "General-purpose EVM L2s where contract compatibility matters (Optimism, Base, Arbitrum)",
+    "DeFi protocols that need full EVM semantics but cannot afford L1 gas",
+    "Rollups settling to a chain other than Ethereum (Arbitrum Orbit chains settle to Arbitrum One)",
+    "High-volume consumer applications where withdrawal latency is acceptable"
+  ],
+  "benefits": [
+    "Full EVM compatibility — existing Solidity contracts deploy unmodified, which ZK-rollups historically could not offer.",
+    "No proving hardware or proof generation cost in the happy path, so the protocol works on commodity hardware.",
+    "Fast perceived finality: L2 applications see a transaction as confirmed in seconds once the sequencer includes it.",
+    "Security reduces to L1 consensus plus one honest watcher, a much lighter assumption than a validator majority.",
+    "Data is posted to L1, so the protocol remains a genuine L2 rather than a sidechain — no validator-set trust assumption."
+  ],
+  "tradeoffs": [
+    "Seven-day (configurable) challenge period before an L1 withdrawal is final, which is unusable for most DeFi composability that requires instant L1 liquidity.",
+    "Sequencer centralisation for latency: a censored or down sequencer degrades UX until forced inclusion is used, and soft-confirmations are not L1-final.",
+    "Bisection-based dispute resolution has a long interaction tail and is expensive to run at scale; a well-resourced malicious asserter can force repeated disputes, delaying finality and imposing L1 gas costs on honest challengers.",
+    "Only one honest watcher is needed in theory but watching is a public good — in practice monitoring infrastructure is a business, not a protocol guarantee.",
+    "L1 calldata/blob cost still bounds throughput; the rollup inherits the base layer's data bandwidth limit.",
+    "Proof system correctness is harder to audit than re-execution: any divergence between the execution engine and the dispute engine is a critical vulnerability."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 8,
+    "scalability": 8,
+    "decentralization": 6,
+    "composability": 9,
+    "liquidity": 5,
+    "simplicity": 5,
+    "privacy": 3
+  },
+  "known_attacks": [
+    "Permissioned-censorship / prolonged unavailability: a malicious sequencer that omits transactions can freeze user interaction for up to the forced-inclusion delay.",
+    "Censorship-resistant withdrawal failure: the operator withholding state data needed to build a withdrawal Merkle proof.",
+    "Permissionless delay attacks by spurious challenges — malicious validators deliberately losing disputes (sacrificing their own bonds) to delay correct batch confirmation.",
+    "Dispute-engine/sequencer-engine discrepancy (the 'differences between the execution engine and the fraud proof engine' problem), which breaks the ability to challenge.",
+    "Forced-inclusion griefing that pushes the sequencer to include low-value spam and consumes the forced-inclusion allowance."
+  ],
+  "mitigations": [
+    "Run permissionless watchers and third-party monitoring services (Challenge Providers, fault-proof oracle) that submit challenges automatically.",
+    "Post batch data to a real DA layer with a retention guarantee spanning the entire challenge window.",
+    "Implement a functional L1 forced-inclusion path so users can escape a hostile sequencer without operator cooperation.",
+    "Adopt multi-round interactive proofs (Arbitrum BOLD, OP Stack Cannon FPVM) over single-round schemes, which reduce L1 cost per dispute and bound dispute resolution time.",
+    "Bond and stake dispute-game participants so frivolous challenges and frivolous defences are both economically irrational.",
+    "Derive the dispute VM from the same specification as the execution engine and continuously differential-test them."
+  ],
+  "audit_checklist": [
+    "Does the dispute resolution contract decide the same outcome as the execution engine on every opcode and precompile, including edge cases like precompiles and storage refunds?",
+    "Is the challenge window long enough for a challenger to download L1 data, re-execute, and win in an auction against a rich asserter?",
+    "Can a user withdraw without the sequencer posting their transaction, and does the forced-inclusion path have a bounded delay?",
+    "Are bonds sized so that mounting a delay attack (repeatedly losing disputes) costs the attacker more than the delay is worth, while honest challengers can still afford to participate?",
+    "Are per-round deadlines such that a stalled game resolves within the challenge window rather than hanging forever?",
+    "Does the protocol pin a specific challenge-period length and fail safe if the L1 system contract is upgraded?"
+  ],
+  "related_patterns": ["zk-rollup", "validium", "plasma", "state-channel", "rollup-as-a-service", "sidechain-validator", "optimistic-bridge"],
+  "design_principles": [
+    "Optimistic: assume correctness, punish deviation economically rather than proving correctness up front.",
+    "The expensive path is the exception, not the default — L1 does work only when a dispute actually occurs.",
+    "Make challenges permissionless and cheap to attempt; correctness is guaranteed by at least one honest participant, not by an appointed validator set.",
+    "Publish the data so anyone can verify independently — this is what separates a rollup from a sidechain."
+  ],
+  "best_practices": [
+    "Keep the challenge window fixed and long (7 days on Ethereum) rather than tuning it down for UX; shorten it only when withdrawal latency is genuinely acceptable.",
+    "Fund forced inclusion as a first-class path, not an afterthought.",
+    "Differential-test the execution engine against the dispute engine on every release.",
+    "Publish bond sizes and dispute economics; challengers need to know the reward exceeds their cost.",
+    "Use multi-round interactive proofs for anything beyond a toy chain.",
+    "Document L1 settlement semantics clearly in the app: 'safe' and 'finalized' are different states on every rollup."
+  ],
+  "ecosystem": [
+    "OP Stack / Optimism and the Superchain interop layer",
+    "Arbitrum Nitro, BOLD dispute protocol, and Orbit app-chains",
+    "Base and Mantle as deployed OP Stack chains",
+    "EIP-4844 blob-carrying transactions as the data-availability layer that lifted rollup economics",
+    "Fault-proof monitoring tooling such as op-challenger / op-dispute-mon, Sigma Prime's monitoring, and Chainlink L2 sequencer uptime feeds"
+  ],
+  "references": [
+    "Ethereum Community, Optimistic rollups, 2025 — https://ethereum.org/developers/docs/scaling/optimistic-rollups/",
+    "Ethereum Community, Plasma chains, 2025 — https://ethereum.org/developers/docs/scaling/plasma/",
+    "Optimism, Fault proofs explainer — https://docs.optimism.io/op-stack/fault-proofs/explainer",
+    "Arbitrum, Overview of BoLD — https://docs.arbitrum.io/how-arbitrum-works/bold/gentle-introduction",
+    "Quantstamp, L2 Security Framework, 2023 — https://github.com/quantstamp/l2-security-framework",
+    "Adrià Torralba-Agell and Cristina Pérez-Solà, Security Assumptions in Permissionless Blockchains and Layer 2 Scalability Solutions: A Comprehensive Taxonomy, 2023 — https://www.0xadriatorralba.me/assets/pdf/AdriaTorralba-Agell_SecurityAssumptionsL1L2.pdf",
+    "StarkWare, Rollup, Validium, Volition — Where is Your Data Stored?, 2022 — https://starkware.co/blog/rollup-validium-volition-where-is-your-data-stored/"
+  ],
+  "version": "1.0.0"
+}

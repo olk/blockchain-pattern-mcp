@@ -1,0 +1,119 @@
+{
+  "name": "intent-solver-pattern",
+  "aliases": ["intent-based-architecture", "solver-network", "filler-competition", "erc7683"],
+  "category": "defi-trading",
+  "layer": "defi-trading",
+  "context": "The intent/solver pattern inverts who solves the routing problem. Traditional bridges and routers make the *user* specify an execution path — lock here, mint there, wait for finality, choose this hop sequence — and the user bears every routing failure. An intent-based system replaces the path with a declared *outcome* ('I want 100 USDC on Base by T') and lets a competitive network of independent **solvers** (also called fillers) figure out how to make it happen and get paid for it. ERC-7683 (Cross Chain Intents) is the canonical standard, and its central design insight is that protocols need to standardise how orders are *consumed by solvers*, not how they are created. In the current draft a protocol exposes orders as opaque payloads plus a deployed **resolver** contract (`IResolver.resolve(payload)`), which translates the payload into a common `ResolvedOrder` — steps (calls to execute), variables (solver-decided values), payments, and named assumptions — that any solver can evaluate off-chain via `eth_call` without knowing the protocol's internals. That is what turns a fragmented set of per-protocol integrations into a shared solver network. An earlier draft of ERC-7683 (still live at erc7683.org/spec and in production contracts such as AcrossOriginSettler) instead standardised origin/destination settler contracts (`IOriginSettler.open/openFor/resolve`, `IDestinationSettler.fill`) and a `ResolvedCrossChainOrder` (maxSpent/minReceived/fillInstructions); the present design moved the standardisation boundary to the solver-facing resolution interface to support fill-first (resource-lock) protocols and avoid per-order gas overhead.",
+  "mechanism": "An order lifecycle: user declares an intent → an application encodes it for a specific protocol → the protocol publishes the order (on an order feed, or purely off-chain for fill-first protocols) → a solver calls the resolver off-chain (`eth_call`), evaluates safety/profitability/execution/payment from the resolved order, and fulfils it → settlement pays the solver. The current ERC-7683 draft centres on the **resolver** (the trust anchor — a deployed contract whose off-chain instructions a solver vets and then trusts wholesale): a resolver MUST guarantee that an order may only abort as explicitly specified in revert policies, so a solver that begins execution can fulfil all requirements and receive all payments. The earlier settler-based draft instead separated **origin settler** (custodies user funds, `IOriginSettler.open`/`openFor`/`resolve`) and **destination settler** (permissionless `IDestinationSettler.fill(orderId, originData, fillerData)`) roles; those interfaces remain in production use. Crucially, neither draft mandates a common escrow, settlement contract, or fill function — because how funds are authorised (escrow-first vs fill-first resource locks), how price is resolved (Dutch auction, oracle), and whether the fill happens before or after `open` all vary legitimately. The safety contract is: *a resolver surfaces as explicit assumptions anything it cannot itself verify*, and a solver that follows the resolved instructions must never be led into an insecure position — it must not be made to spend assets, grant permissions, or incur obligations beyond what the resolved order discloses, and a payment path must not be invalidated after the solver has paid its costs. Across (the protocol) shows the mechanics concretely: a Permit2 signature authorises the pull, a relayer bond is posted in the same currency, and the SpokePool is called with the relayer as *exclusive relayer*, so if the fill fails the depositor is refunded and receives the relayer's bond as compensation.",
+  "invariants": [
+    "A solver must never be required to spend its own assets, grant a permission, or take on an obligation that is not explicitly disclosed in the resolved order.",
+    "A payment path must remain valid after the solver has incurred execution costs — a fill must not be able to fail after the solver has paid the gas and taken the risk.",
+    "The resolver is the trust anchor: a solver whitelists resolver addresses, and once vetted, trusts the instructions they produce. A compromised resolver is a compromised solver.",
+    "Order authorisation must be bound to (chain, verifying contract, nonce) so a signature cannot be replayed on another chain or against a different settlement contract.",
+    "A fill must be idempotent — a second `fill` for the same `orderId` must not double-release tokens.",
+    "Solver safety must not depend on the protocol being honest: assumptions the resolver cannot verify on-chain must be surfaced, not silently assumed."
+  ],
+  "participants": [
+    {"role": "User / swapper", "responsibility": "Declares the desired outcome and authorises the spend (e.g. a Permit2 signature); does not choose the route, does not pay gas on failure."},
+    {"role": "Application / frontend", "responsibility": "Encodes the intent into a protocol-specific order payload and sources order flow (order feeds, RFQ, parameterisation services)."},
+    {"role": "Origin settler", "responsibility": "Custodies or locks the user's funds, records the order, and defines the resolver that describes it."},
+    {"role": "Destination settler", "responsibility": "Permissionless execution: verifies the fill, releases/mints tokens, and delivers any embedded message to the recipient."},
+    {"role": "Resolver", "responsibility": "Translates an opaque order payload into a common `ResolvedOrder` (steps, variables, payments, assumptions; `ResolvedCrossChainOrder` in the earlier settler-based draft); published on-chain, read off-chain via `eth_call`; the solver's trust anchor."},
+    {"role": "Solver / filler / relayer", "responsibility": "Evaluates resolved orders, executes the fill (often front-running its own liquidity or using an AMM), and is paid on settlement; competes with other solvers."},
+    {"role": "Order feed / dissemination", "responsibility": "Distributes orders to solvers (on-chain event subscription or an off-chain API), reducing integration cost and improving competition."}
+  ],
+  "use_cases": [
+    "Cross-chain swaps and transfers where the user should not choose the route (Across, deBridge DLN, UniswapX cross-chain).",
+    "Gasless UX: the user signs an intent, the solver pays gas and embeds it in the price.",
+    "Arbitrage and price-improvement where multiple solvers compete for the same order flow.",
+    "Bridging with an embedded destination action ('bridge USDC to Base and deposit it into Aave'), enabled by the ERC-7683 `Message` sub-type.",
+    "Chain abstraction: the user names an outcome, the solver decides whether to bridge, swap, or both."
+  ],
+  "benefits": [
+    "The user specifies an outcome, not a route — routing complexity, MEV, and bridge-liquidity failure modes move to the solver, who is paid to absorb them.",
+    "Competition among solvers (a shared, protocol-agnostic solver network) improves price and liveness versus a single bridge operator.",
+    "ERC-7683's resolver boundary lets one programmable solver support many intent protocols by vetting resolvers instead of writing protocol-specific execution logic.",
+    "Resolution happens off-chain via `eth_call`, so semantically rich orders and complex validation are not constrained by on-chain gas.",
+    "No cost for failed swaps: the user signs but does not submit, so a failed order costs nothing on-chain.",
+    "Fill-first (resource-lock) designs remove the need to escrow per-order on the origin, reducing latency and cost."
+  ],
+  "tradeoffs": [
+    "Solver liquidity is the liveness bottleneck — orders go unfilled if no solver has the inventory or appetite, so the user experience depends on solver network depth.",
+    "The resolver is a single point of trust for solvers (ERC-7683 makes this explicit: the resolver is the trust anchor, vetted by audits/bounties/lindiness, not verified per-fill).",
+    "The standard explicitly does *not* standardise or guarantee the security of the settlement contract — evaluating that is delegated to the filler and the application, so integrators inherit the settlement system's risk.",
+    "Solver competition can be gamed: exclusive/exclusivity windows create a small number of privileged actors and a fading/priority-gaming dynamic.",
+    "The `Message` sub-type executes as the destination settler (`msg.sender` = the settler), so contracts authenticating on `msg.sender` limit its usefulness; it composes best with ERC-4337/7702 smart wallets.",
+    "Off-chain resolution and off-chain order feeds reduce the on-chain verifiability of 'was this order the best available?' — fairness is a social/monitoring property, not a contract invariant.",
+    "Settlement-layer trust (e.g. optimistic-oracle repayment bundles) can introduce a dispute window and its own counterparty risk."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 8,
+    "scalability": 8,
+    "decentralization": 6,
+    "composability": 9,
+    "liquidity": 8,
+    "simplicity": 4,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Solver griefing / fading: a solver wins exclusivity or front-runs an order's quote then declines to fill, degrading the user's outcome — mitigated by exclusivity windows, soft-exclusivity override, and circuit breakers that penalise frequent fading.",
+    "Signature replay across chains/settlers: if the order's signed domain does not bind chain id + verifying contract + nonce, a signature can be replayed on another chain or against a different settler.",
+    "Payment-path invalidation after cost: a fill where the solver has already paid gas but the payout can still be invalidated or clawed back — the exact failure ERC-7683 forbids.",
+    "Resolver compromise / malicious resolver: because solvers trust a vetted resolver's instructions wholesale, a malicious resolver can encode a step that spends solver assets or creates obligations — the reason resolver-vetting is the security boundary.",
+    "Fill race / double-fill: two solvers submitting `fill` for the same `orderId` — must be idempotent and guarded by the settlement contract's execution state.",
+    "Sandwiching the settlement / reordering within a block: a solver's front-fill can be sandwiched if the settlement does not commit to the clearing price before execution.",
+    "Toxic/malformed resolved orders: a resolver emitting steps a naive solver trusts can lead it into reentrancy, approvals to attacker-controlled addresses, or unbounded value transfers — the 'solver must be able to detect this' requirement."
+  ],
+  "mitigations": [
+    "Bind every order signature to (chainId, verifyingContract, nonce) so it cannot be replayed across chains or settlers.",
+    "Make `fill` idempotent and guard it with an execution state (success cannot repeat; failure can retry) so a double-fill cannot double-release.",
+    "Surface un-verifiable conditions as explicit named assumptions in the resolved order, so a solver can decline or price the risk (ERC-7683's core guidance).",
+    "Audit the resolver against the ERC-7683 safety bar: verify that following the instructions can never spend solver assets or create undisclosed obligations.",
+    "Use soft-exclusivity override (extra output to the user) rather than hard exclusivity, so the user is never worse off when exclusivity is overridden.",
+    "Circuit-break quoters who win exclusivity but fail to fill (fade), removing them from order flow for a period.",
+    "For embedded messages, use smart-contract wallets (ERC-4337/7702) so cross-chain delegated execution is not bottlenecked on `msg.sender`."
+  ],
+  "audit_checklist": [
+    "Is the order signature bound to chain id, verifying contract, and nonce (no cross-chain replay)?",
+    "Is `fill` idempotent (second fill for the same orderId reverts / is a no-op)?",
+    "Does the resolver surface every non-onchain-verifiable condition as a named assumption a solver can check?",
+    "Can a resolved order ever require the solver to grant a token approval or send value to an address not disclosed in the order?",
+    "If there is an exclusivity window, is there a soft-exclusivity override that compensates the user, and is there a fade circuit-breaker?",
+    "Is the settlement's security explicitly delegated to the filler (ERC-7683 does not standardise it), and is that risk documented for integrators?",
+    "For embedded messages, is `msg.sender` == destination settler acceptable, or does the target contract authenticate on msg.sender (limiting the Message sub-type)?",
+    "Can the payment to the solver be clawed back or invalidated after the solver has executed and paid gas?",
+    "If repayment is optimistically bundled/verified, what is the dispute window and who bears the risk during it?"
+  ],
+  "related_patterns": ["uniswapx-pattern", "cow-protocol-pattern", "ccip-messaging", "flash-loan", "mev-share-pattern"],
+  "design_principles": [
+    "Standardise how orders are *consumed by solvers* (the resolver boundary), not how they are created — creation and settlement are where protocols legitimately differ.",
+    "The user declares an outcome; the solver owns the routing and is paid to absorb failure.",
+    "Resolution off-chain, execution on-chain: rich validation should not pay on-chain gas.",
+    "A solver must be able to evaluate an order without trusting the protocol's internals — the resolver is the single, auditable trust anchor.",
+    "Anything a resolver cannot verify on-chain must be surfaced as an explicit assumption, not silently assumed."
+  ],
+  "best_practices": [
+    "Implement a resolver conforming to ERC-7683 so your protocol plugs into the shared solver network instead of bespoke integrations.",
+    "Treat the resolver as a security-critical, audited component — solvers trust its instructions wholesale.",
+    "Prefer fill-first (resource-lock) designs where latency matters; they remove per-order origin escrow.",
+    "Provide an order feed (on-chain or API) so multiple solvers can compete — liveness is a function of solver count.",
+    "Use soft-exclusivity (user compensated on override) over hard exclusivity, and circuit-break fillers who fade."
+  ],
+  "ecosystem": [
+    "ERC-7683 (Cross Chain Intents) as the canonical solver-facing standard: current draft (`IResolver`, `ResolvedOrder` with steps/variables/payments/assumptions); earlier settler-based draft (`IOriginSettler`, `IDestinationSettler`, `ResolvedCrossChainOrder`, `FillInstruction`, `Message` sub-type) still live at erc7683.org/spec",
+    "Across (AcrossOriginSettler, SpokePool, optimistic repayment bundles via UMA; V4 adds Succinct SP1 ZK settlement) as a production implementation",
+    "CoW Protocol (intents + batch auction + solvers, delegated execution via vault relayer), UniswapX (intents + Dutch auction + fillers), deBridge DLN, 1inch Fusion, MEV-Share — all instances of the solver pattern",
+    "Across docs' crosschain-intents guide (three-phase evolution: transfer → transfer+execution → swap+execution)"
+  ],
+  "references": [
+    "Francisco Giordano, Mark Toda, Matt Rice, Nick Pai, Alexander Lindgren, Mark Gretzke, Chris Cashwell, ERC-7683: Cross Chain Intents [DRAFT], 2024 — https://eips.ethereum.org/EIPS/eip-7683",
+    "Uniswap Labs / Across, ERC-7683 Spec (settler-based draft: IOriginSettler, IDestinationSettler, Message sub-type) — https://www.erc7683.org/spec",
+    "Across Protocol, What are Crosschain Intents? (outcome-based model, three-phase evolution), 2024 — https://docs.across.to/guides/concepts/crosschain-intents",
+    "Across Protocol, ERC-7683 in Production (AcrossOriginSettler.open, order encoding), 2024 — https://docs.across.to/guides/concepts/erc-7683",
+    "Across Protocol, Settle Crosschain Intents (Across Settlement architecture, optimistic repayment via UMA, Permit2 + bond + exclusive relayer), 2024 — https://legacy-docs.across.to/concepts/settle-crosschain-intents",
+    "Across Protocol, What is Across V4? (Succinct SP1 ZK settlement, UniversalSpokePool) — https://docs.across.to/guides/concepts/across-v4",
+    "Uniswap, UniswapX Fillers Overview (quoter/filler roles, exclusivity, soft-exclusivity override, fade circuit breaker) — https://developers.uniswap.org/docs/liquidity/uniswapx/filling/overview"
+  ],
+  "version": "1.0.0"
+}

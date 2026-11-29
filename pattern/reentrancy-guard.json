@@ -1,0 +1,107 @@
+{
+  "name": "reentrancy-guard",
+  "aliases": ["nonreentrant", "reentrancy-lock", "mutex"],
+  "category": "security",
+  "layer": "security",
+  "context": "The EVM gives the callee of an external call full control of the remaining gas, and `msg.sender` changes with every hop. A contract that performs an external call before updating its own state therefore hands an attacker a window in which the attacker's contract can call back in and observe or exploit the stale state. This produced the 2016 DAO drain, the Uniswap v1 exploit via ERC-777 hooks, and a long tail of vault and lending incidents. The reentrancy guard is the structural fix: a storage flag set on entry and cleared on exit makes any re-entrant call to a guarded function revert, while checks-effects-interactions is the softer discipline that removes the window entirely by ordering state writes before external calls.",
+  "mechanism": "`ReentrancyGuard` stores a `NOT_ENTERED`/`ENTERED` sentinel in a dedicated storage slot. The `nonReentrant` modifier reverts with `ReentrancyGuardReentrantCall()` if the slot is already `ENTERED`, otherwise sets it to `ENTERED`, runs the function body, then writes `NOT_ENTERED` back. Because the final write restores the original value, the SSTORE triggers the EIP-2200 gas refund. OpenZeppelin v5 has moved to ERC-7201 namespaced storage slots, and ships `ReentrancyGuardTransient` which uses EIP-1153 transient storage (TSTORE/TLOAD) when the chain supports Cancun — cheaper and impossible to persist across transactions. As of OpenZeppelin Contracts v5.5 the storage-based guard is deprecated and slated for removal in v6.0 in favour of `ReentrancyGuardTransient`. Critically there is a single guard per contract: two functions both marked `nonReentrant` cannot call each other. The standard workaround is to make one `external nonReentrant` entry point that calls a `private` implementation, and to have other functions route through it. A `nonReentrantView` variant blocks reads of inconsistent state without writing, protecting view functions from observing mid-transaction state.",
+  "invariants": [
+    "The guard must be set before any external call and cleared only after all state updates are complete.",
+    "Every function that touches a guarded invariant must be guarded — guarding only the obvious withdraw function leaves cross-function reentrancy open.",
+    "Guarded functions must not call each other; internal logic belongs in private functions that the guarded entry points invoke.",
+    "The guard must be re-entrant across the whole call tree, not just the direct entry, so a callback through another contract still hits the flag.",
+    "Read paths that can be invoked mid-callback must also be blocked (read-only reentrancy), either by a guard or by not exposing them."
+  ],
+  "participants": [
+    {"role": "Guarded contract", "responsibility": "Owns the guard slot and applies nonReentrant to every state-changing entry point."},
+    {"role": "Calling contract / token", "responsibility": "Performs the external call whose callback is the reentrancy vector."},
+    {"role": "Callback receiver", "responsibility": "The untrusted contract that runs arbitrary code during the call and attempts to re-enter."}
+  ],
+  "use_cases": [
+    "Vault and pool withdrawals where a token or receiver can call back",
+    "Lending pools with flash-loan callbacks and share-price accounting",
+    "Marketplace and escrow payouts where the buyer is adversarial",
+    "Any function that transfers value before updating its own accounting"
+  ],
+  "benefits": [
+    "Cheap and general: one storage write per guarded call, refunded on exit by EIP-2200.",
+    "Fail-safe — a missed ordering bug becomes a revert rather than a loss.",
+    "Applicable to any call-graph shape, including cross-contract callbacks through ERC-777, ERC-721/1155 receiver hooks, and ERC-4626 hooks.",
+    "Transient-storage variant removes the SSTORE entirely on Cancun, cutting gas and removing persistent guard state."
+  ],
+  "tradeoffs": [
+    "Composability cost: guarded functions cannot call each other, which forces awkward private-implementation plumbing.",
+    "Legitimate reentrant patterns (callback-based hooks, onERC721Received flows) are blocked by accident, forcing workarounds.",
+    "Guard and ordering can disagree: a correct CEI function plus a guard is redundant; a guard alone does not make read-only reentrancy safe.",
+    "Cross-contract reentrancy needs the guard in *every* contract in the path, not just the one being exploited.",
+    "A storage-based guard leaves a persisted slot that a proxy-upgrade or a diamond facet change can accidentally relocate.",
+    "Does not help with read-only reentrancy unless view functions are also protected."
+  ],
+  "quality_attributes": {
+    "security": 9,
+    "cost_efficiency": 8,
+    "scalability": 6,
+    "decentralization": 5,
+    "composability": 5,
+    "liquidity": 4,
+    "simplicity": 8,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Classic single-function reentrancy: withdraw-before-balance-update drains the contract (the DAO, 2016).",
+    "Cross-function reentrancy: a guarded `withdraw` is re-entered through an unguarded `deposit` or a governance function.",
+    "Cross-contract reentrancy: a vault's strategy calls a pool, whose callback re-enters the vault's unguarded accounting.",
+    "Read-only reentrancy: a view function or oracle reads state mid-callback and prices assets against an inconsistent balance.",
+    "Callback/hook reentrancy via ERC-777 `tokensReceived`, ERC-721/1155 `onERC*Received`, ERC-4626 deposit/withdraw hooks, and flash-loan receivers.",
+    "Governance reentrancy: a proposal is executed twice because the proposal was not deleted before the external call (found in UMA governance during an OpenZeppelin audit)."
+  ],
+  "mitigations": [
+    "Order every function as checks → effects → interactions, and only then add a guard as belt-and-braces.",
+    "Apply `nonReentrant` to every state-changing entry point, not a subset; keep internal logic in private functions.",
+    "Delete governance proposals before executing their transactions so a callback cannot re-execute them.",
+    "Use OpenZeppelin's `ReentrancyGuardTransient` on chains with EIP-1153 for cheaper, non-persistent guarding.",
+    "Guard or otherwise protect view functions that can be called during a callback, or accept that integrations must not call them mid-transaction.",
+    "Fuzz re-entrant call sequences in tests, not just happy paths, and include adversarial ERC-20/ERC-777 receivers.",
+    "Do not use `transfer`/`send` with a gas stipend as a mitigation; the practice is discouraged since Istanbul."
+  ],
+  "audit_checklist": [
+    "Is `nonReentrant` applied to every externally reachable function that mutates a guarded invariant?",
+    "Do any two `nonReentrant` functions call each other (directly or indirectly)?",
+    "Are all state writes completed before the first external call in every function?",
+    "Are governance proposal records deleted before their transactions are executed?",
+    "Are view/oracle functions protected against read-only reentrancy during callbacks?",
+    "Does the system consider cross-contract reentrancy — is every contract in the call path guarded, not just the entry point?",
+    "Are adversarial token and receiver contracts (ERC-777, ERC-1155 receiver, flash-loan callback) included in the test suite?",
+    "If the contract is upgradeable or uses a proxy/diamond, does storage layout preserve the guard slot?"
+  ],
+  "related_patterns": ["pull-over-push", "smart-contract-pattern", "unchecked-math", "erc4626-vault", "timelock", "checks-effects-interactions"],
+  "design_principles": [
+    "Never leave your contract in an inconsistent state when you hand over control.",
+    "Make the unsafe state unreachable rather than merely unlikely — guards fail closed, they revert.",
+    "Guard at the boundary of every path that mutates a shared invariant, not at the convenience site.",
+    "Ordering is the primary defence; the guard is the enforcement mechanism for the cases ordering cannot express."
+  ],
+  "best_practices": [
+    "Import OpenZeppelin's ReentrancyGuard rather than hand-rolling the sentinel — the storage-slot and refund details matter.",
+    "Prefer `ReentrancyGuardTransient` on Cancun chains for the gas saving and the removal of persistent state.",
+    "Structure guarded contracts as `external nonReentrant` → `private _implementation` so functions stay composable.",
+    "Combine the guard with CEI everywhere; neither alone is sufficient for cross-contract paths.",
+    "Use pull payments instead of push where possible — that removes the interaction entirely instead of guarding it.",
+    "Include reentrancy-specific fuzzing and adversarial receiver contracts in CI."
+  ],
+  "ecosystem": [
+    "OpenZeppelin Contracts `ReentrancyGuard`, `ReentrancyGuardTransient`, and `nonReentrantView`",
+    "The `Reentrancy After Istanbul` write-up that set current best practice",
+    "OWASP Smart Contract Security Top 10 entry SC08 on reentrancy attacks",
+    "Uniswap v1 / ERC-777 incident as the canonical cross-hook exploit",
+    "UMA Optimistic Oracle V3 using `nonReentrant` on assert/dispute/settle"
+  ],
+  "references": [
+    "OpenZeppelin, ReentrancyGuard source (contracts/utils/ReentrancyGuard.sol), 2025 — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/utils/ReentrancyGuard.sol",
+    "Francisco Giordano, Reentrancy After Istanbul, 2019 — https://blog.openzeppelin.com/reentrancy-after-istanbul/",
+    "OWASP Smart Contract Security, SC08:2026 Reentrancy Attacks, 2026 — https://scs.owasp.org/sctop10/SC08-ReentrancyAttacks/",
+    "Cosimo, Implement reentrancy protections (Ethereum Security), 2020 — https://cosimo.gitbook.io/ethereum-security/development/implement-reentrancy-protections",
+    "OpenZeppelin, Security documentation — ReentrancyGuard and PullPayment, 2024 — https://docs.openzeppelin.com/contracts/4.x/api/security"
+  ],
+  "version": "1.0.0"
+}

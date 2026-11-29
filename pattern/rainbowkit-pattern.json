@@ -1,0 +1,109 @@
+{
+  "name": "rainbowkit-pattern",
+  "aliases": ["wallet-connection-ui", "connect-button-pattern", "wallet-modal"],
+  "category": "developer-tooling",
+  "layer": "wallet",
+  "context": "Raw wallet connection is one of the highest-friction steps in a dApp. The app needs to discover which wallets the user has installed, present them, negotiate a connection, handle account and chain switching, resolve ENS names, show balances, and degrade gracefully when the user has no wallet at all. Each of those steps is a separate spec: EIP-1193 for the provider interface, EIP-6963 for multi-wallet discovery, WalletConnect for mobile and remote wallets, CAIP-2/CAIP-10 for chain and account identifiers. Building that from scratch is a UI and specification project, not an application feature. RainbowKit is the reference React implementation that wraps wagmi and viem behind a single ConnectButton and a provider stack, so an application team spends its effort on the product rather than on wallet plumbing.",
+  "mechanism": "The dApp calls `getDefaultConfig({appName, projectId, chains, ssr})` to build a wagmi config from viem chain definitions. This generates a connector set covering injected EIP-1193 providers, EIP-6963 announced wallets, WalletConnect (which requires a projectId from Reown Cloud, formerly WalletConnect Cloud), and Coinbase Wallet. The React tree is wrapped in `WagmiProvider` → `QueryClientProvider` (TanStack Query) → `RainbowKitProvider`, and a single `<ConnectButton />` renders the connect/disconnect control, the account display, the chain switcher, and the balance. Connector preference is ordered so EIP-6963-discovered wallets appear before legacy injected providers, which is what removes the 'wrong wallet opens' problem. Because wagmi owns account/chain state and TanStack Query caches reads, components consume `useAccount`, `useConnect`, `useSwitchChain`, and `useBalance` rather than talking to `window.ethereum` directly. Transport configuration is the escape hatch: by default each chain uses a public RPC, which is rate-limited, so production apps pass explicit `transports` mapping chain ids to Alchemy/QuickNode endpoints.",
+  "invariants": [
+    "The connector set must be deterministic for a given chain list — wallet ordering must not change between renders, or users will connect the wrong wallet.",
+    "EIP-6963 discovery must take precedence over the legacy `window.ethereum` injection, since the legacy provider is whichever wallet happened to install last.",
+    "All chain reads go through wagmi transports; falling back to public RPC endpoints in production violates the app's own rate assumptions.",
+    "The WalletConnect `projectId` is a public-but-billable identifier: it ships in client bundles, so quota abuse is controlled via the Reown Cloud origin allowlist, not secrecy.",
+    "Server-side rendering must set `ssr: true` and pre-hydrate connectors, or the first client render will mismatch."
+  ],
+  "participants": [
+    {"role": "DApp front-end", "responsibility": "Wires providers, renders ConnectButton, and consumes wagmi hooks."},
+    {"role": "RainbowKit", "responsibility": "Renders the connection UI, wallet list modal, account/chain status, and theming."},
+    {"role": "wagmi", "responsibility": "Owns connection state, connectors, chain switching, and React hooks over viem."},
+    {"role": "viem", "responsibility": "Typed low-level Ethereum client: ABI encoding, transports, multicall."},
+    {"role": "Wallet / provider", "responsibility": "EIP-1193 provider, WalletConnect session, or browser extension exposing accounts and signing."}
+  ],
+  "use_cases": [
+    "Any React dApp needing wallet connect/disconnect, account display, and network switching",
+    "Multi-chain EVM apps that need a unified switcher across wagmi chains (RainbowKit is EVM-only; non-EVM chains need separate adapters)",
+    "Apps adding social-login or embedded wallets alongside injected providers",
+    "Onboarding flows where 'connect wallet' is the first and most-abandoned step"
+  ],
+  "benefits": [
+    "Removes weeks of wallet plumbing: discovery, connection lifecycle, chain switching, and error states are handled once.",
+    "EIP-6963 support out of the box, which fixes wallet selection on machines with multiple extensions installed.",
+    "Customisable theming and modal sizing so the connection UI matches the product rather than looking bolted on.",
+    "Composability: apps needing a custom wallet list can render per-wallet `<WalletButton>` connect buttons (EIP-1193 based; EIP-6963 support planned) instead of the global modal.",
+    "Balances and ENS resolution are built in, and the modal supports custom wallet lists via `connectorsForWallets`."
+  ],
+  "tradeoffs": [
+    "A heavy React dependency chain (wagmi + viem + TanStack Query) for what is conceptually a provider interface.",
+    "WalletConnect requires a separate projectId from Reown Cloud, adding an external relay dependency (free tier; paid plans for scale and analytics).",
+    "Default transports use public RPC endpoints, which are rate-limited and will fail under real traffic if not replaced.",
+    "SSR misconfiguration produces hydration mismatches and a broken first connection attempt.",
+    "The modal is opinionated; heavily custom connection UX eventually requires forking or replacing the component.",
+    "Framework coupling to React — non-React apps must reimplement the same logic on top of wagmi core or viem alone."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 6,
+    "scalability": 6,
+    "decentralization": 6,
+    "composability": 9,
+    "liquidity": 3,
+    "simplicity": 8,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Phishing through a spoofed wallet entry in the connection modal — mitigated by EIP-6963 announcements but only if the wallet participates.",
+    "Malicious dApp scripts harvesting addresses from the connected provider; the wallet, not the library, is the enforcement point.",
+    "RPC endpoint abuse and rate-limit exhaustion when defaults are left in place.",
+    "Chain-confusion: the user signs on one chain believing they are on another, because the chain status is not prominently displayed.",
+    "Supply-chain risk from the transitive dependency set (@rainbow-me/rainbowkit, wagmi, viem, @tanstack/react-query)."
+  ],
+  "mitigations": [
+    "Always render explicit chain status via ConnectButton's `chainStatus` prop so the active network is never ambiguous.",
+    "Set explicit `transports` to a paid RPC provider before mainnet; never rely on the public defaults.",
+    "Pin dependency versions and monitor the transitive tree for supply-chain changes.",
+    "Set `ssr: true` in the wagmi config for server-rendered apps; restrict the `projectId` to production origins in the Reown Cloud dashboard.",
+    "For signature-heavy flows, keep ConnectButton's account/chain status visible and enable the Recent Transactions display so the user always knows the context they sign in.",
+    "Constrain the `chains` array so a malicious configuration cannot silently add an unexpected network."
+  ],
+  "audit_checklist": [
+    "Are explicit transports configured for every chain in the app?",
+    "Is `ssr: true` set for server-rendered apps, and are connectors hydrated to avoid a mismatch?",
+    "Is the active chain visible to the user at the point of every signature request?",
+    "Is the WalletConnect projectId restricted to production origins in the Reown Cloud dashboard?",
+    "Is the connector preference order correct so EIP-6963 wallets are offered before legacy injection?",
+    "Are wallet customisations (custom wallets, custom chains) restricting rather than broadening the allowed set?",
+    "Is the dependency tree audited and pinned?"
+  ],
+  "related_patterns": ["walletconnect-protocol", "social-recovery-pattern", "session-keys-pattern", "user-operations-erc4337"],
+  "design_principles": [
+    "Abstract the connection, not the wallet: apps should not branch on which wallet is present.",
+    "Prefer standardised discovery (EIP-6963) over ambient injection state.",
+    "Make the network visible at the point of risk, not buried in a footer.",
+    "Keep state in one library (wagmi) rather than scattered across components."
+  ],
+  "best_practices": [
+    "Scaffold with `npm init @rainbow-me/rainbowkit@latest` rather than hand-wiring providers.",
+    "Wrap providers in the documented order: WagmiProvider → QueryClientProvider → RainbowKitProvider.",
+    "Use `useConnect`, `useDisconnect`, `useSwitchChain`, `useSignMessage` instead of touching `window.ethereum`.",
+    "Hide or tune balance display with the `showBalance` prop where it adds noise on mobile.",
+    "Use WalletButton only when you need a custom per-wallet connect list; prefer ConnectButton otherwise.",
+    "Use EIP-6963 discovery in your own wallet if you maintain one — it is what makes multi-wallet machines work."
+  ],
+  "ecosystem": [
+    "RainbowKit (@rainbow-me/rainbowkit) built on wagmi, viem, and TanStack Query",
+    "wagmi React hooks over viem as the state and connector layer",
+    "viem as the typed low-level Ethereum client",
+    "WalletConnect v2 (now Reown) for mobile/remote wallets, Coinbase Wallet connector, and EIP-6963 announcement-based discovery",
+    "Alchemy and QuickNode as the recommended production transports"
+  ],
+  "references": [
+    "RainbowKit, Introduction, 2025 — https://rainbowkit.com/en-US/docs/introduction",
+    "RainbowKit, Installation, 2025 — https://rainbowkit.com/docs/installation",
+    "RainbowKit, ConnectButton, 2025 — https://rainbowkit.com/docs/connect-button",
+    "rainbow-me, RainbowKit repository (README), 2025 — https://github.com/rainbow-me/rainbowkit/",
+    "EIP-6963: Multi Injected Provider Discovery (Final) — https://eips.ethereum.org/EIPS/eip-6963",
+    "RainbowKit, WalletButton — https://rainbowkit.com/docs/wallet-button",
+    "WalletConnect, Sign API Overview, 2024 — https://specs.walletconnect.com/2.0/specs/clients/sign"
+  ],
+  "version": "1.0.0"
+}

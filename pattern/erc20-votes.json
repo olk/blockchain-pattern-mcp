@@ -1,0 +1,118 @@
+{
+  "name": "erc20-votes",
+  "aliases": ["votes-token", "governance-token", "delegation-checkpoint-token"],
+  "category": "governance",
+  "layer": "governance",
+  "context": "On-chain governance needs a way to ask 'how much voting power did this account have at time T?', not 'how many tokens does it hold now?'. Those are different questions, and the difference is the entire security property of a vote: snapshots must be historical, because by the time a proposal is open, anyone can borrow tokens, vote, and return them. ERC20Votes adds to ERC-20 a delegation model plus a per-account checkpoint history, so a Governor can weight votes against a fixed past timepoint and a flash loan cannot influence the outcome.",
+  "mechanism": "Voting power is not balance — it is *delegated* balance, and delegation is opt-in. Each account records a delegate; `_delegatee[account]` starts as the zero address, and a delegatee of zero holds no voting power at all: units delegated to `address(0)` are not checkpointed. `delegate(delegatee)` moves the account's entire `_getVotingUnits(account)` balance to that delegate and emits `DelegateChanged` plus `DelegateVotesChanged`; `delegateBySig` does the same from an EIP-712 signed message, so a relayer can submit the transaction while the signer pays no gas. Crucially, `_transferVotingUnits` debits the *sender's delegate* and credits the *recipient's delegate* (via `_moveDelegateVotes(delegates(from), delegates(to), amount)`), not the transacting addresses — so transferring tokens drains voting power from the sender's delegate, and a delegator's voting units always track their own current balance. Every transfer pushes a checkpoint onto the affected delegate `Trace208` structures, while the total-supply trace is only pushed on mint and burn, recording (timepoint, value) where the timepoint comes from EIP-6372 `clock()`, which may be block number or timestamp. Checkpoints are written at most once per clock value: a second change in the same block overwrites the last checkpoint rather than appending, bounding growth. `getPastVotes(account, timepoint)` does a binary search over that history, and reverts with `ERC5805FutureLookup` for a timepoint at or after the current clock so future power can never be read. Supply is capped at `type(uint208).max` by default, because a `uint208` value is what the checkpoint format can hold — exceeding it reverts with `ERC20ExceededSafeSupply` rather than silently truncating and corrupting vote counts.",
+  "invariants": [
+    "Voting power is read from the delegate's checkpoint trace, never from a live balance, so it is stable across the vote period.",
+    "`getPastVotes` MUST revert for a timepoint greater than or equal to the current clock — future votes are not readable.",
+    "Every mint pushes to the total-supply trace and every burn subtracts from it; total delegated power can be less than total supply because undelegated balances cast no votes.",
+    "Checkpoints are never mutated once written for a past timepoint — a new value at the current timepoint overwrites, a past value is immutable.",
+    "Only one checkpoint is written per delegate per clock value, bounding storage growth by clock ticks rather than by transfers.",
+    "`delegate` moves the full current voting units of the delegator and emits both `DelegateChanged` and `DelegateVotesChanged`.",
+    "A token transfer must move voting units between `delegates(from)` and `delegates(to)`, never between the raw addresses.",
+    "Total supply must never exceed the checkpoint width (`uint208` by default) or the vote accounting would silently truncate."
+  ],
+  "participants": [
+    {"role": "Holder", "responsibility": "Owns tokens; must delegate (including to itself) for their balance to carry voting power."},
+    {"role": "Delegate / representative", "responsibility": "Exercises the pooled voting units of all delegators; receives DelegateVotesChanged events."},
+    {"role": "Governor", "responsibility": "Reads `getPastVotes` and `getPastTotalSupply` at a fixed timepoint to weight a proposal."},
+    {"role": "Snapshot / checkpoint mechanism", "responsibility": "The clock plus trace history that makes historical voting power reproducible."}
+  ],
+  "use_cases": [
+    "DAO governance where a token balance determines voting weight (Compound-style, and the OpenZeppelin Governor default)",
+    "Liquid staking and wrapper tokens that must preserve the voting power of the underlying token",
+    "Reputational or loyalty systems where delegation allows pooling and delegation of influence",
+    "Gauges that need historical weight at a past block rather than a live balance",
+    "Voting systems where flash-loan resistance requires a snapshot taken before the proposal opened"
+  ],
+  "benefits": [
+    "Flash-loan resistant: because power is read from a past timepoint's checkpoint, tokens borrowed and returned within the same proposal period cannot vote.",
+    "Vote delegation lets token holders pool influence and lets inactive holders delegate to active governance participants instead of abstaining by default.",
+    "Checkpoint history is auditable on-chain — any observer can verify what the power was at any past block.",
+    "Binary-search lookup keeps `getPastVotes` logarithmic rather than requiring iteration over transfers.",
+    "Gas-efficient transfer path: transfers are cheap because vote accounting only touches the two delegate traces, not every holder's balance.",
+    "The EIP-712 `delegateBySig` path lets a user sign a delegation off-chain so a relayer can submit it — the signature commits to delegatee, nonce and expiry, binding the delegation to prevent replay or redirection."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 6,
+    "scalability": 5,
+    "decentralization": 8,
+    "composability": 8,
+    "liquidity": 6,
+    "simplicity": 5,
+    "privacy": 4
+  },
+  "tradeoffs": [
+    "Delegation is opt-in and invisible: a holder who has not delegated holds zero voting power despite holding tokens, and this is a well-known source of governance participation confusion.",
+    "Checkpoint storage grows unboundedly with the number of distinct (delegate, clock) pairs — every new delegate and every block of activity adds a `uint48 key + uint208 value` word.",
+    "A single delegate accumulating power concentrates governance influence and creates a plutocratic bottleneck by design.",
+    "Cross-chain and bridge re-minters must preserve or deliberately drop voting power; a naive bridge that mints a fresh token on L2 resets checkpoints and can double-count votes.",
+    "Rebasing and fee-on-transfer tokens break the 1:1 assumption between token units and voting units — `_getVotingUnits` is required to be 1:1 with `balanceOf`.",
+    "Historical queries are bounded by how far back the trace goes; pruning checkpoints to save gas would break Governor reads at old timepoints.",
+    "The supply cap of `uint208` is a hard deployment constraint that can conflict with tokenomics wanting a larger or infinite supply."
+  ],
+  "known_attacks": [
+    "Flash-loan vote buying — the attacker borrows tokens, delegates, votes, and repays within the same block. Mitigated by snapshotting at a timepoint before the vote opens; defeated entirely if the Governor reads `getPastVotes` at the proposal's fixed timepoint.",
+    "Checkpoint-history manipulation via an upgradeable implementation that changes `_getVotingUnits` or the clock after votes have been cast, retroactively altering recorded power.",
+    "Double-counting across chains by a bridge or wrapper that mints a second vote-bearing token against a vote-bearing original, letting one economic unit vote on two governors.",
+    "Delegation censorship or replacement at the relayer layer: anyone can submit another user's signed `delegateBySig` (by design), but the EIP-712 signature commits to the delegatee, nonce and expiry, so a front-runner cannot redirect the delegation — they can only submit it, delay it, or let it expire.",
+    "Checkpoint width overflow when voting units exceed `uint208`: in OpenZeppelin v5 this reverts via `SafeCast` and the `_maxSupply` cap instead of corrupting counts, but a custom implementation without the cap check could truncate delegate counts.",
+    "Rebasing-token drift where balance changes without transfers silently desynchronise the 1:1 token-to-vote mapping the module assumes."
+  ],
+  "mitigations": [
+    "Snapshot voting power at a timepoint strictly before the vote opens and read `getPastVotes(account, timepoint)` at that fixed snapshot — never vote on live `getVotes`.",
+    "Enforce the supply cap in `_update` (default `type(uint208).max`) so vote accounting can never silently truncate.",
+    "Expose EIP-712 `delegateBySig` with a nonce and expiry and use the ERC-6372 clock consistently, so delegation cannot be replayed.",
+    "Guard `_getVotingUnits` to be exactly `balanceOf` and reject rebasing/fee-on-transfer assets for vote-bearing tokens.",
+    "Do not upgrade the implementation after votes are cast; freeze the voting module or snapshot-immutable logic for active proposals.",
+    "Bridge vote-bearing tokens by preserving a single canonical voting token, and treat any cross-chain vote duplication as an explicit design decision, not an accident.",
+    "For `delegateBySig`, use short expiries and treat submission as permissionless: the EIP-712 signature fixes the delegatee, so censorship (withholding the transaction until expiry) is the only relayer grief — the snapshot still bounds its impact to the next timepoint."
+  ],
+  "audit_checklist": [
+    "Does `getPastVotes` (and `getPastTotalSupply`) revert for a timepoint >= the current clock?",
+    "Is `_getVotingUnits` guaranteed 1:1 with `balanceOf`, with rebasing/fee-on-transfer explicitly out of scope?",
+    "Do transfers move voting units between `delegates(from)` and `delegates(to)` rather than the raw addresses?",
+    "Is one checkpoint written per delegate per clock value (no same-block duplicate append)?",
+    "Is the total supply cap enforced on mint so `uint208` cannot overflow the checkpoint width?",
+    "Do mint and burn both push to the total-supply trace, keeping `getPastTotalSupply` correct?",
+    "Is `delegateBySig` protected by nonce and expiry, bound to chainId via EIP-712 domain separator?",
+    "Are checkpoint lookups binary-search based, and is the binary search correct at the head and tail of the trace?",
+    "If the token is upgradeable, is the voting logic frozen or snapshot-immutable for the duration of an active proposal?"
+  ],
+  "related_patterns": ["erc721", "erc1155", "erc4626-vault", "erc3643-compliance", "on-chain-governance", "timelock", "erc4337", "soulbound-token"],
+  "design_principles": [
+    "Weight is historical, not current — votes are counted against a fixed past timepoint so capital cannot be borrowed into a vote.",
+    "Delegation separates ownership from exercise — a token holder may own without voting, and delegate without moving tokens.",
+    "Checkpoint, do not recompute — recording (timepoint, value) once makes history O(log n) to query and auditable on-chain.",
+    "Transfers are cheap, voting is opt-in — history tracking is paid for only by those who participate."
+  ],
+  "best_practices": [
+    "Have the Governor read voting power at the proposal's snapshot timepoint, never at the current block.",
+    "Enforce the supply cap and never raise it past `type(uint208).max`.",
+    "Use the EIP-6372 clock consistently across the token and the Governor so timepoints line up.",
+    "Make self-delegation obvious in the UI, since undelegated balances carry no weight.",
+    "Do not prune checkpoints that any active or future Governor proposal could reference.",
+    "Treat vote-bearing tokens as single-canonical across chains; never let a bridge mint a second independently vote-bearing representation.",
+    "Freeze voting logic across active proposals if the token is upgradeable."
+  ],
+  "ecosystem": [
+    "OpenZeppelin Contracts Votes / ERC20Votes / ERC721Votes and the GovernorVotes module",
+    "ERC-6372 contract clock for the snapshot timepoint",
+    "ERC-5805 vote annotation interface implemented alongside IVotes",
+    "Compound-style Governor (OpenZeppelin Governor and GovernorBravoDelegate) as the canonical consumer"
+  ],
+  "references": [
+    "OpenZeppelin, ERC20Votes Extension source, v5.x — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/token/ERC20/extensions/ERC20Votes.sol",
+    "OpenZeppelin, Votes (governance/utils) source, v5.x — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/governance/utils/Votes.sol",
+    "OpenZeppelin, IVotes Interface source, v5.x — https://github.com/OpenZeppelin/openzeppelin-contracts/blob/master/contracts/governance/utils/IVotes.sol",
+    "OpenZeppelin, Governance API Reference (GovernorVotes / Votes), v5.x — https://docs.openzeppelin.com/contracts/5.x/api/governance",
+    "Remco Bloemen, Leonid Logvinov, Jacob Evans, EIP-712: Typed structured data hashing and signing, 2017 — https://eips.ethereum.org/EIPS/eip-712",
+    "Hadrien Croubois, Francisco Giordano, ERC-5805: Voting with delegation (Review), 2022 — https://eips.ethereum.org/EIPS/eip-5805",
+    "Hadrien Croubois, Francisco Giordano, EIP-6372: Contract clock, 2023 — https://eips.ethereum.org/EIPS/eip-6372"
+  ],
+  "version": "1.0.0"
+}

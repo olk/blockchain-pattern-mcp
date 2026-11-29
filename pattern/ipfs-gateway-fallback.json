@@ -1,0 +1,104 @@
+{
+  "name": "ipfs-gateway-fallback",
+  "aliases": ["gateway-redundancy", "multi-gateway-fetch", "content-addressed-resilience", "ipfs-resilient-metadata"],
+  "category": "storage",
+  "layer": "storage",
+  "context": "An NFT contract returns `ipfs://<CID>/metadata.json`, but the client that renders it is an ordinary HTTP consumer with no IPFS node. In practice it fetches through a gateway — historically `https://ipfs.io/ipfs/<CID>` or `https://dweb.link`. Those are best-effort public utilities with no SLA, no support and shared rate limits, and the industry has repeatedly seen metadata 404 when a collection pins against one provider. The pattern is to treat the gateway as an interchangeable transport over content addressing: never bind content availability to a single hostname, and fetch by CID with verification so that any backend that can produce the bytes is an acceptable source.",
+  "mechanism": "Content addressing makes the gateway replaceable: the CID is the identity, the host is only the route, so the same bytes can be fetched from any gateway that has them. The IPFS Foundation's three public hostnames — `ipfs.io` (path resolution), `dweb.link` (subdomain resolution, one origin per CID for browser isolation) and `trustless-gateway.link` (verifiable responses only) — are deliberately *not* three services: they are three interfaces onto the same backend pool, sharing cache, connections and rate limits. Asking all three at once therefore returns the same answer three times, burns the rate limit three times as fast and provides no redundancy. Real redundancy requires a second backend: your own gateway, or one run by a different operator, selected from the public gateway checker. The robust client pattern is `verified-fetch`-style retrieval that races libp2p (Bitswap/WebSocket/WebRTC) against HTTP trustless gateways and verifies the bytes against the CID either way, so a shared gateway is one path among several rather than the only one. Pinning to multiple nodes (ideally across operators, via the Pinning Service OpenAPI specification) is what makes those paths succeed. DNSLink adds a failure mode of its own: a domain resolves to one gateway chosen by the domain owner, so a single overloaded gateway takes the whole site down.",
+  "invariants": [
+    "The CID, not the URL, is the identity — swapping hostnames must not change the content, and content retrieval must be verifiable against the CID.",
+    "Metadata and image bytes for a minted token are retained by at least two independent operators for as long as the token is expected to be transferable.",
+    "A single gateway failure degrades latency, never correctness: the client can only accept bytes whose hash matches the CID.",
+    "Fallback must cross a backend boundary (your own node or a different operator), not merely a hostname of the same pool.",
+    "Browser origin isolation is preserved: subdomain gateways give every CID its own origin, which path-style gateways do not."
+  ],
+  "participants": [
+    {"role": "Token contract", "responsibility": "Returns a content-addressed URI (immutable CID) rather than a provider-specific or mutable URL."},
+    {"role": "Client / dapp", "responsibility": "Tries multiple gateways and/or native IPFS transports, verifies against the CID, and degrades to a placeholder on total failure."},
+    {"role": "Primary gateway", "responsibility": "Serves the content fast; typically a dedicated or self-operated endpoint rather than a shared public one."},
+    {"role": "Fallback gateway / pinning service", "responsibility": "Independent operator that still has the data when the primary fails; selected from a different provider."},
+    {"role": "CDN / reverse proxy", "responsibility": "Fronts the gateway for TLS, caching and rate limiting, without changing the bytes served."}
+  ],
+  "use_cases": [
+    "NFT metadata and media that must remain viewable years after mint",
+    "Deployed contract artifacts and documentation pinned for reproducibility",
+    "Frontend static assets served over IPFS with mirror gateways",
+    "Decentralised applications that must degrade gracefully when one provider is rate-limiting or down"
+  ],
+  "benefits": [
+    "Availability is decoupled from any single provider: the collection does not break when one company has an outage or changes its terms.",
+    "Verification is free and universal — checking the hash against the CID turns an untrusted transport into a trustworthy one.",
+    "Portability: because everything is standards-based (CIDs, path-style gateway URLs, trustless raw responses, delegated routing), changing providers is a configuration change, not a migration.",
+    "Client-side racing hides latency spikes without any server-side work.",
+    "Operator choice becomes a business decision (SLA, pricing, jurisdiction) rather than a technical constraint imposed by the mint."
+  ],
+  "tradeoffs": [
+    "Pin your own CIDs: storage costs money and someone has to pay for the retention guarantee — 'decentralised' does not mean 'free'.",
+    "Client complexity: racing transports, verifying, and rendering a graceful failure state is real work in every dapp.",
+    "Gateways still cost real bandwidth, and a public gateway will rate-limit an application that gets popular.",
+    "A self-hosted gateway has a cold cache and no peering, so first fetches of obscure CIDs are slower until it warms up.",
+    "A self-hosted public gateway is an open service with no built-in abuse protection — it needs its own rate limiting and denylisting.",
+    "Subdomain gateways cost an extra redirect round trip for non-browser clients that do not need origin isolation, and origin isolation only works for domains in the Public Suffix List."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 6,
+    "scalability": 7,
+    "decentralization": 8,
+    "composability": 8,
+    "liquidity": 3,
+    "simplicity": 5,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Gateway phishing: because `{CID}.ipfs.evil.com` is not `ipfs.io`, look-alike hostnames and homoglyphs in shared subdomain gateways are a standing risk; only registered suffixes get origin isolation.",
+    "DNSLink cache staleness: a gateway caching DNS TXT records (default TTL around an hour) keeps serving an obsolete CID after content changes, silently showing users old content.",
+    "Silent content substitution by an untrustworthy gateway: without hash verification, a compromised or hostile gateway can return arbitrary bytes for a valid-looking URL.",
+    "Denial of service through gateway exhaustion: hotlinking one CID from thousands of origins can exhaust a shared public gateway's capacity and get the collection rate-limited.",
+    "Single-provider pin lapse: unpinned content disappears when a host retires; because nothing on-chain references the provider, the failure looks like a broken token."
+  ],
+  "mitigations": [
+    "Always verify fetched bytes against the CID (raw/trustless response plus hash check), whether the gateway is yours or not.",
+    "Configure at least two independent backends — your own gateway plus a third-party one — and a primary/secondary order, not three hostnames of the same pool.",
+    "Pin CIDs on at least two independent nodes/services using the Pinning Service OpenAPI specification, and monitor the pin status.",
+    "Serve trustless responses only on a public HTTPS hostname; keep deserialised responses for internal callers only.",
+    "Put a CDN in front of your gateway for rate limiting and abuse protection, and run your own routing service so the app depends on your infrastructure.",
+    "Render an explicit placeholder and a retry affordance rather than an infinite spinner when all backends fail."
+  ],
+  "audit_checklist": [
+    "Does the client verify the CID, or does it trust whatever bytes the gateway returned?",
+    "Are the configured fallbacks genuinely independent backends, or hostnames sharing one pool?",
+    "Is every minted collection's metadata pinned on more than one node, by more than one operator?",
+    "Does the public gateway hostname serve trustless responses only, and is it on the Public Suffix List if subdomain isolation is used?",
+    "Is there a rate limit and abuse protection in front of any publicly exposed gateway?",
+    "Does the UI degrade to a clear failure state rather than hanging when all gateways fail?"
+  ],
+  "related_patterns": ["on-chain-metadata", "dynamic-nft", "data-timestamping", "erc721", "erc1155"],
+  "design_principles": [
+    "Content addressing makes the transport replaceable — bind identity to the hash, never to a hostname.",
+    "Redundancy must cross a trust boundary; two interfaces onto one backend is zero redundancy.",
+    "Verify at the client, so the trust model degrades to 'any operator' rather than 'our operator'.",
+    "Immutability is a property of the CID; mutability, if needed, belongs in the contract, not in the bytes."
+  ],
+  "best_practices": [
+    "Use `verified-fetch` (Helia) or equivalent so libp2p and HTTP trustless gateways race and both results are verified.",
+    "Pin every minted collection's CID set on at least two operators and export the CID list somewhere durable.",
+    "Run your own gateway plus your own routing endpoint if the collection is expected to be permanent; check the network panel to confirm no public endpoints remain in the path.",
+    "Keep a static HTML fallback with the artwork embedded for the most important tokens.",
+    "Document the CID list and the recovery procedure so a community can rebuild the collection's metadata if you disappear."
+  ],
+  "ecosystem": [
+    "IPFS public gateways: ipfs.io (path), dweb.link (subdomain), trustless-gateway.link (verifiable responses) — same backend pool",
+    "Trustless Gateway specification and `@helia/verified-fetch` (raw CAR/raw responses verified against the CID)",
+    "Pinning Service OpenAPI specification (vendor-agnostic pinning across services)",
+    "Kubo / Rainbow gateways (`Gateway.NoFetch` for non-recursive serving), Someguy delegated routing",
+    "IPFS public gateway checker for operator discovery; delegated-ipfs.dev for routing"
+  ],
+  "references": [
+    "IPFS, Public IPFS Gateways (three hostnames, one backend pool; why hostname fallback is not redundancy), 2026 — https://docs.ipfs.tech/concepts/public-utilities/",
+    "IPFS, Replace public gateways with self-hosted IPFS, 2026 — https://docs.ipfs.tech/how-to/replace-public-gateways-with-self-hosted-ipfs/",
+    "IPFS, Gateway best practices (pinning, origin isolation, DNSLink caching caveats), 2026 — https://docs.ipfs.tech/how-to/gateway-best-practices/",
+    "IPFS, Address IPFS on the web (path vs subdomain gateways, DNSLink, CIDv1), 2026 — https://docs.ipfs.tech/how-to/address-ipfs-on-web/"
+  ],
+  "version": "1.0.0"
+}

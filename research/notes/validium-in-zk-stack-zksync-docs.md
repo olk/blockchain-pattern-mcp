@@ -1,0 +1,113 @@
+---
+title: Validium in ZK Stack - ZKsync Docs
+id: validium-in-zk-stack-zksync-docs
+tags:
+- validium
+created: '2026-10-24T11:40:54.792260Z'
+source: https://docs.zksync.io/zk-stack/customizations/validium
+source_domain: docs.zksync.io
+fetched_at: '2026-10-24T11:40:54.791456Z'
+fetch_provider: builtin
+status: draft
+type: note
+tier: ground_truth
+content_type: docs
+deprecated: false
+---
+
+Validium in ZK Stack - ZKsync Docs
+ZK Stack
+Validium in ZK Stack
+Dive deeper into ZK Stack Validiums.
+What is a DA Layer?
+A Data Availability layer (or DA Layer) is a blockchain network optimized for storing data in a cost-effective way.
+A DA layer
+does not
+prove the correctness of a L2 chain.
+Often DA layers are used in tandem with Ethereum for consensus. A DA layer can prove on Ethereum that some specific data in their network exists.
+By extension, this means that it can prove that data exists in a L2 blockchain that uses that DA layer.
+The ZKsync protocol for the Elastic Network then uses the DA layer's contracts on Ethereum to verify the inclusion proofs it receives from the chain.
+What data does it store?
+The DA layer receives and stores pubdata of
+L1 batches
+from a ZKsync chain.
+Pubdata consists of the state diffs, L2 to L1 logs, L2 to L1 messages, and published bytecodes.
+After the data is sent to the DA layer, the corresponding entry in the node's
+`data_availability`
+table is created.
+Types of Validium
+There are 3 different types of validiums based on the level of data availability they provide:
+Stage 0
+- the simplest type of validium that only stores its pubdata in the database of the node(s) running the
+chain.
+Stage 1
+- a validium that only sends its pubdata to the DA layer, but doesn’t verify its inclusion onchain.
+Stage 2
+- a validium that sends its pubdata to the DA layer, and also verifies its inclusion on the L1,
+either by using verification bridges or ZK proofs directly.
+There are multiple DA layers that ZK Stack will be integrated with, however the first on the list are:
+Avail
+,
+Celestia
+, and
+EigenDA
+.
+How is DA validated?
+The DA inclusion verification process consists of two steps,
+with a corresponding smart contract responsible for each of them:
+Committing to the pubdata, done by the
+`L2DAValidator`
+contract.
+Using a commitment and a data provided by the operator to verify that the pubdata was included in the DA layer, done by the
+`L1DAValidator`
+contract.
+`L2DAValidator`
+The commitment is passed from
+`L2DAValidator`
+to
+`L1DAValidator`
+via L2→L1 logs, this happens within the system
+contracts’ execution, so this process can be trusted as it is covered by ZK proof. The format of the commitment is
+arbitrary, it is up to the
+`L2DAValidator`
+to decide what is the one that suits the specific DA layer the most.
+`L1DAValidator`
+The
+`IL1DAValidator`
+contract interface has one function:
+`checkDA`
+which checks the data availability for the given batch input.
+It returns a struct with the state diff hash, the hashes of the blobs on L1, and the commitments to the blobs on L1.
+Separate contracts that implement this interface are deployed for each DA layer. These contracts are stateless and can't
+be proxies, meaning that they are immutable once deployed.
+The
+`L1DAValidator`
+implementations may have different logic from DA layer to DA layer,
+however the ZKsync protocol only requires it to return whether the commitment and proof pair is valid.
+Approaches
+There are 2 approaches that can be used here: verification bridges and ZK poofs.
+The chain operator would be able to change the implementations of the L1/L2DAValidators, which allows for applying
+updates/optimizations or completely changing the DA verification logic, e.g. due to migration to the different DA layer.
+Verification bridges:
+these are the smart contracts that get updated with the state roots of the specific DA layers.
+They utilize the ZK proofs to verify the validity of the provided state roots.
+Later on, the verification bridges can be called from
+`L1DAValidator`
+contract and normally use Merkle-proofs to verify against the known state roots.
+ZK proofs:
+similarly to the verification bridges, it's possible to utilize ZK proofs here, but directly in the
+`L1DAValidator`
+.
+If we go a step further and do the ZK proof that has the following characteristics:
+Complete the asserts that verification bridges do to ensure the validity of the state root.
+Verify that the pubdata commitment relates to the data included in the data root of some specific block.
+Verify that the data root is included in the state root.
+It would be possible only verify the proof without the need for additional checks against the bridges.
+This solution is especially relevant with DA layers that use the commitments that are inefficient to produce on EVM.
+FAQ
+Is it possible to transition from Validium to Rollup and vice versa?
+How can I enable privacy?
+Custom base tokens
+Learn how to use custom base tokens for a ZKsync chain.
+Transaction filtering
+Learn how to filter transactions on the ZKsync chain, including L1→L2 and L2 transactions.

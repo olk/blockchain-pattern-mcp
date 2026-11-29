@@ -1,0 +1,130 @@
+{
+  "name": "auto-compounding",
+  "aliases": ["compounding-yield", "self-reinvesting-vault", "yield-token", "exchange-rate-token", "accruing-receipt", "cToken"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "A depositor who must call `claim()` before earning is a depositor who will not leave the money parked. Yield farming designs inherited from MasterChef solved this with a separate, claimable reward token and an accumulator — correct, but it splits the position in two (principal in the pool, rewards in the wallet), makes the effective return depend on a claim cadence nobody controls, and hands a standing invitation to a reward-stealing contract. Auto-compounding removes the second leg: the claim step is replaced by the *unit itself becoming more valuable*. In the Compound form the depositor holds a fixed number of receipt tokens and their redeemable value rises with time; in the Aave form the token balance itself grows via the liquidity index while the unit price stays 1:1 — either way nothing needs to be harvested for the return to materialise. Compound's cToken is the canonical form and its exchange rate is the whole mechanism — `exchangeRate = (getCash() + totalBorrows() - totalReserves()) / totalSupply()` — which rises as borrowers pay interest, so a cDAI balance is worth more DAI over time without its balance changing. Aave reached the same place by a different route with a liquidity index multiplying a scaled balance. The pattern has a second, harder form in actively managed vaults: a strategy harvests rewards, sells them for more of the staked asset, and re-deposits, so compounding happens through repeated on-chain round trips rather than through a ratio — which trades the claim risk for harvest gas, sandwich exposure and slippage.",
+  "mechanism": "Two families. (1) Ratio-based, no claim step: a monotonically increasing exchange rate (Compound's cToken, whose rate is literally `(cash + borrows - reserves) / totalSupply`, or Aave's `liquidityIndex` applied to a scaled aToken balance). Deposits mint `amount / exchangeRate` units; withdrawals redeem `units * exchangeRate` units of underlying. In the cToken form the depositor's balance never moves; its meaning does — while an aToken balance grows directly as the index rises. Compound's `accrueInterest()` is lazy: interest compounds only during blocks in which a cToken function is invoked, so an idle market accrues nothing until touched — the rate is a function of the last touch, and a rate read via `exchangeRateStored()` is stale by construction, which is why `exchangeRateCurrent()` calls `accrueInterest()` first. Reserves are subtracted from the numerator, so the exchange rate is a claim on net assets, not on gross. (2) Harvest-based: a keeper calls `harvest()`, the strategy converts earned reward tokens into the staked asset, and calls `deposit()` on the same staking contract. Everything is reinvested atomically, so the depositor's principal position grows without a per-user action. The trade is real: each harvest pays gas, sells at whatever the pool offers, and is visible to sandwichers, so the harvest interval is an economic parameter, not a cron setting.",
+  "invariants": [
+    "The exchange rate must be monotonically non-decreasing unless a reserve withdrawal or loss event is explicitly recognised; a decreasing rate is the signature of a solvency problem, not of yield",
+    "`amount / rate` at deposit and `units * rate` at withdrawal must be exact inverses at the same block — otherwise rounding lets a depositor extract more than they paid",
+    "Reserves are subtracted from the numerator, so the receipt is a claim on net assets; treating reserves as withdrawable breaks the backstop the reserve exists to provide",
+    "Accrual must be lazy but consistent: any function that reads the rate for arithmetic must accrue first, or a caller gets a rate that does not correspond to the current block's state",
+    "Harvest-based compounding must never move the vault below its minimum liquidity, or the next harvest's sell leg executes against a pool the strategy itself drained",
+    "A transfer of receipt tokens transfers the underlying claim — which is why the pattern is composable and why a transfer can put the sender into negative liquidity and revert"
+  ],
+  "participants": [
+    {"role": "Depositor", "responsibility": "Supplies underlying, receives receipt tokens, holds them; earns by holding rather than by claiming."},
+    {"role": "Receipt token contract", "responsibility": "Maintains the exchange rate or liquidity index and mints/burns receipt units against it."},
+    {"role": "Borrowers (rate-based form)", "responsibility": "Pay interest that is the actual source of the rising rate; with no borrowers, the rate is flat."},
+    {"role": "Strategy + keeper (harvest form)", "responsibility": "Trigger and execute the harvest/sell/redeposit round trip, paying its gas and its slippage."},
+    {"role": "Reserve", "responsibility": "The slice of interest withheld from the rate; the protocol's loss-absorption buffer."}
+  ],
+  "use_cases": [
+    "Passive lending deposits (cDAI/cUSDC, aTokens) where the borrower, not the depositor, must be chased for repayment",
+    "Long-horizon staking where an unclaimed reward is economically equivalent to no reward",
+    "Vaults wrapping an LP position so the LP fee and the incentive emission compound together",
+    "Basis strategies holding a delta-neutral position, where rewards are sold back into the collateral leg to keep the delta at target",
+    "A receipt token used as collateral elsewhere, which only works because the claim is continuous and transferable"
+  ],
+  "avoid_when": [
+    "Rewards must be claimable in a different asset (a separate emission with its own recipients) — that is the accumulator model, not this one",
+    "Yield is variable per depositor by design (referral tiers, lock boosts, fee tiers) and therefore cannot be expressed as a single global rate",
+    "The reward asset is illiquid or the harvest sell would move its own price materially",
+    "You need the depositor's realised yield to be observable on-chain per address, which a single global rate deliberately hides",
+    "Any protocol in the position chain can confiscate or blacklist the receipt token, which turns the claim into an unusable balance"
+  ],
+  "anti_patterns": [
+    "Reading a stored rate without accruing first, so a deposit is minted at a stale rate and silently mispriced",
+    "Letting the rate rise for reasons other than paid interest, so a unit's price becomes a function of treasury policy rather than of market solvency",
+    "Paying harvest gas out of depositor principal on an interval shorter than the yield it compounds, so the vault bleeds",
+    "Harvesting into the same pool the strategy just sold into, without depth check, so the strategy eats its own impact",
+    "Treating the receipt token as a fixed claim and ignoring that a transfer moves the underlying claim — including into negative liquidity",
+    "Implementing a claim step 'just in case' on top of a compounding receipt, which reintroduces the two-leg position the pattern removed",
+    "Skipping the reserve term when computing the rate, which inflates every depositor's claim against assets that were never there"
+  ],
+  "known_attacks": [
+    "First-depositor / exchange-rate donation attack: seeding a market at a manipulable initial rate so an attacker captures the appreciation from later deposits",
+    "Harvest sandwiching: a searcher front-runs the harvest sell and back-runs the buy, capturing the price impact the strategy itself created",
+    "Inflation attack against an under-collateralised receipt where a donation to the pool raises the rate and drains the next depositor",
+    "Oracle/asset substitution where the underlying is a fee-on-transfer or rebasing token and the exchange-rate arithmetic silently overstates the claim",
+    "Strategy griefing: a malicious incentive token that reverts on `transfer` bricks `harvest()` and stalls compounding indefinitely",
+    "Yield-token insolvency dressed as yield: a rising exchange rate produced by reward-token inflation rather than by assets actually received"
+  ],
+  "mitigations": [
+    "Seed new markets defensively — a non-trivial initial exchange rate, virtual shares or a virtual offset — so the first depositor cannot capture the second's appreciation",
+    "Enforce `accrueInterest()` on every path that reads the rate for arithmetic and treat `exchangeRateStored()` as display-only",
+    "Use `SafeERC20`-style balance-delta accounting on deposits so fee-on-transfer underliers cannot mint unbacked units",
+    "Bound harvest size to a fraction of pool depth and check the post-trade price impact against a configured ceiling",
+    "Make `harvest()` permissionless but value-sane (any caller may trigger, nobody may redirect proceeds), so MEV cannot profitably censor it",
+    "Report the rate's components — interest earned, reserves taken — so a rising rate is auditable rather than asserted",
+    "Set the harvest interval from the gas-versus-yield break-even, and document it as a tunable economic parameter"
+  ],
+  "audit_checklist": [
+    "Does every rate-reading path accrue first, and is there a single choke point for it?",
+    "Is the rate strictly a function of cash, borrows and reserves, with reserves subtracted?",
+    "Can the first depositor of a new market manipulate the initial rate, and if so what stops them?",
+    "Does deposit use the actual received balance rather than the requested amount?",
+    "Is harvest permissionless, and is its slippage bounded by a checked parameter?",
+    "Can a malicious or broken reward token block the harvest path and silently stop compounding?",
+    "Do integrations treat the receipt as non-fixed, and is any code assuming `balance` equals the claim?",
+    "Is the lazy-accrual staleness window acceptable for the protocol's liquidation or solvency checks, if any?"
+  ],
+  "related_patterns": ["erc4626-vault", "staking-rewards", "cdp-maker", "over-collateralized-lending", "liquidation-mechanism"],
+  "design_principles": [
+    "The unit of account should carry the yield, so that holding is the only action required",
+    "Convert work into a ratio: a single global exchange rate replaces per-depositor bookkeeping",
+    "Compounding must not depend on a liveness assumption about a keeper or a claimer",
+    "When compounding requires an action, that action's gas and slippage are the pattern's real cost — price them explicitly",
+    "The rising rate must be earned, not minted; every component of it is auditable"
+  ],
+  "best_practices": [
+    "Use index/ratio arithmetic rather than iterating depositors, so cost scales with transactions",
+    "Subtract reserves in the numerator and never let the rate move for accounting reasons that are not paid interest",
+    "Accrue on every mutating and every rate-dependent read path",
+    "Seed new pools with a defensible initial rate or virtual liquidity",
+    "Size harvest intervals against gas and impact, and make them triggerable by anyone",
+    "Integrate via ERC-4626 semantics where possible so aggregators do not need per-protocol adapters",
+    "Expose the rate decomposition so integrators can distinguish solvency risk from yield"
+  ],
+  "ecosystem": [
+    "Compound v2 — cToken exchange rate and lazy accrual semantics",
+    "Aave v3 — liquidityIndex / aToken scaled-balance accounting",
+    "ERC-4626 — tokenised vault interface built on the same share-ratio idea"
+  ],
+  "benefits": [
+    "Yield materialises without any depositor action, which is the only reason a passive deposit stays parked",
+    "Constant balance, rising value: the claim survives transfers, so the receipt is a first-class composable collateral asset",
+    "No per-depositor storage growth — the ratio is global, so the protocol's cost scales with transactions",
+    "Removes the reward-stealing contract class, since there is nothing left to harvest",
+    "Single global rate makes accounting, pricing and risk parameters readable in one number"
+  ],
+  "tradeoffs": [
+    "Per-depositor realised yield becomes invisible on-chain; you can read the rate but not any individual's accrual",
+    "Lazy accrual means the rate is stale between touches, which is unacceptable for anything that needs block-accurate solvency",
+    "The global rate cannot express tiered, referral-weighted or lock-boosted rewards without abandoning the pattern",
+    "Harvest-based compounding reintroduces exactly the costs it removes: gas per cycle, slippage per cycle, and sandwich exposure per cycle",
+    "A globally rising rate makes the receipt's market price and its redeemable value two different numbers, so integrations must pick which one they mean",
+    "Any confiscation or blacklist right over the receipt destroys the claim; the holder cannot exit at the quoted rate"
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 9,
+    "scalability": 9,
+    "decentralization": 7,
+    "composability": 9,
+    "liquidity": 8,
+    "simplicity": 8,
+    "privacy": 5
+  },
+  "references": [
+    "Compound v2 Docs, cTokens — 'Interest isn't distributed; instead, simply by holding cTokens, you'll earn interest', exchangeRate = (getCash() + totalBorrows() - totalReserves()) / totalSupply(), https://docs.compound.xyz/v2/ctokens",
+    "Compound v2 Docs, Getting Started — 'Interest compounds only during blocks in which the cToken contract has one of the aforementioned methods invoked'; supplyRatePerBlock and the worked accrual example, https://docs.compound.finance/v2",
+    "compound-finance/compound-protocol, contracts/CToken.sol — accrueInterest, exchangeRateStored, exchangeRateStoredInternal, seizeInternal and the borrowIndex/scaled-balance arithmetic, https://github.com/compound-finance/compound-protocol/blob/master/contracts/CToken.sol",
+    "compound-finance/compound-protocol, contracts/CTokenInterfaces.sol — CTokenStorage layout: accrualBlockNumber, borrowIndex, totalBorrows, totalReserves, totalSupply, https://github.com/compound-finance/compound-protocol/blob/master/contracts/CTokenInterfaces.sol",
+    "Compound: The Money Market Protocol (whitepaper) — 'Assets supplied to a market are represented by an ERC-20 token balance (cToken), which entitles the owner to an increasing quantity of the underlying asset', https://compound.finance/documents/Compound.Whitepaper.pdf",
+    "Aave v3 Docs, Tokenization — aTokens minted/burnt on supply/withdraw; yield distributed by continuously increasing wallet balance via liquidityIndex over scaled balances, https://www.aave.com/docs/aave-v3/smart-contracts/tokenization",
+    "ERC-4626: Tokenized Vaults (Final) — standard API for yield-bearing vault shares of a single underlying ERC-20, https://eips.ethereum.org/EIPS/eip-4626"
+  ],
+  "version": "1.0.0"
+}

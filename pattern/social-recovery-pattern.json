@@ -1,0 +1,112 @@
+{
+  "name": "social-recovery-pattern",
+  "aliases": ["social-recovery", "guardian-recovery", "key-recovery", "multi-party-recovery"],
+  "category": "security",
+  "layer": "wallet",
+  "context": "A single key is the weakest link in self-custody: losing it loses everything, and hardware does not prevent a lost device, a forgotten seed, or a dead dependency. Recovery has historically meant either custodial backup (giving up self-custody) or a written seed phrase (a single artefact with the same failure properties). Social recovery replaces the key with a set of guardians: a threshold of guardians can rotate the account's signer after the owner proves they lost access. The account address never changes — recovery swaps the validator, not the identity — so every token approval, every position, and every integration keeps working.",
+  "mechanism": "An ERC-4337/ERC-7579 recovery module is installed on the smart account alongside the owner's validator. The user registers guardians (EOAs, multisigs, or other smart accounts) and a threshold, typically 2-of-3 or 3-of-5. Recovery is itself a UserOperation: it targets the account, calls the owner-rotation method, and is signed by enough guardians to meet the threshold. The module's on-chain logic verifies that the aggregated signature represents at least `threshold` distinct guardians from the registered set before allowing execution. ERC-7093 generalises this by separating identity verification from the recovery procedure: a `RecoveryPolicyVerifier` contract validates the guardian set and threshold configuration, so policies can be defined per account — including weighted guardians, guardian categories, and tiered thresholds with different lock periods — without changing the account's own code. The recovery nonce is deliberately separate from the account's asset-operation nonces, preventing a guardian signature collected for one recovery from being replayed. Newer implementations add a delay module so the owner can cancel a pending recovery if the guardians were compromised.",
+  "invariants": [
+    "The recovery nonce MUST be independent of the account's transaction nonces so a recovery signature cannot be replayed as a transaction signature or vice versa.",
+    "Guardian signatures MUST be verified against the registered guardian set and be distinct; duplicate signatures must not count toward the threshold.",
+    "Recovery MUST rotate the validator, not move funds — a recovery that transfers assets is a different, much riskier operation.",
+    "Guardians MUST be able to be changed and removed by the current owner while they still control the account.",
+    "The recovery module MUST only be able to update validator configuration; it must not have arbitrary execution rights.",
+    "EIP-712 signing payloads MUST bind the verifyingContract, contract name, version, chainId, policyVerifier, and the proposed new owner set."
+  ],
+  "participants": [
+    {"role": "Account owner", "responsibility": "Holds the primary signer and configures the guardian set, threshold, and policy."},
+    {"role": "Guardians", "responsibility": "Cooperate to authorise a key rotation when the owner loses access. Can only change the validator."},
+    {"role": "Social recovery module / validator", "responsibility": "Verifies that an aggregated guardian signature meets the threshold, then executes the rotation."},
+    {"role": "Recovery policy verifier (ERC-7093)", "responsibility": "Validates guardian identity, weights, and threshold configuration, optionally returning a lock period."},
+    {"role": "Delay module (optional)", "responsibility": "Imposes a cooldown so the owner can cancel a recovery that was initiated by compromised guardians."}
+  ],
+  "use_cases": [
+    "A user who lost their device or forgot their seed phrase but still has access to trusted contacts' keys",
+    "Custody for long-term holdings where a single key is unacceptable risk",
+    "Estate and inheritance planning where guardians execute a documented procedure",
+    "Institutional smart accounts where recovery is a runbook rather than an emergency",
+    "Key rotation after detecting compromise, without migrating the account"
+  ],
+  "benefits": [
+    "Key loss becomes recoverable without custodial compromise or seed phrases.",
+    "The account address and all state survive recovery, so integrations and approvals keep working.",
+    "Security is configurable: the threshold can be raised for high-value accounts and lowered for convenience.",
+    "Guardians need not be technical; they can be multisigs or hardware-backed accounts.",
+    "ERC-7093 lets policies be swapped without redeploying the account."
+  ],
+  "tradeoffs": [
+    "Guardian collusion is a standing confiscation risk: a threshold of guardians can take the account without the owner's consent.",
+    "There is typically no timelock on recovery, so a compromised guardian set can act immediately — Rhinestone documents this explicitly.",
+    "Adding recovery creates a permanent second path to control, which permanently widens the trust surface.",
+    "Guardians must be managed and kept reachable; a guardian set that no longer collaborates is not a recovery path at all.",
+    "Recovery is operationally complex for guardians, so it must be documented and drilled in advance.",
+    "A guardian set all on the same device, provider, or social graph provides no real independence."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 6,
+    "scalability": 7,
+    "decentralization": 6,
+    "composability": 8,
+    "liquidity": 4,
+    "simplicity": 5,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Guardian collusion: a threshold of guardians cooperates to rotate ownership of an account the original owner still wants.",
+    "Guardian compromise: an attacker compromises a threshold of guardians (phishing, SIM swap, key theft) and recovers the account.",
+    "Signature replay: a guardian signature collected for one recovery is reused for another if the recovery nonce is not separate and incrementing.",
+    "Duplicate-signature counting: the module counts concatenated signatures without deduplicating the recovered address.",
+    "Cross-chain replay: a recovery signature validated without binding chainId or verifyingContract is replayable on another chain or account.",
+    "Recovery-before-setup: the account is left in a state where the recovery module is installed but the guardian set is empty or attacker-controlled."
+  ],
+  "mitigations": [
+    "Use separate recovery nonces from transaction nonces, and increment the recovery nonce on every recovery attempt.",
+    "Deduplicate guardian signatures by recovered address before comparing against the threshold.",
+    "Bind guardian signatures with EIP-712 including chainId, verifyingContract (the account), name, version, and the new owner set.",
+    "Add a delay module so the owner has a window to cancel a recovery if guardians were compromised.",
+    "Diversify guardians across people, devices, and providers — a threshold of keys from the same hardware defeats the purpose.",
+    "Document the recovery process for guardians and run a dry-run on a test account before relying on it.",
+    "Verify the configuration is reachable: test that the threshold can actually be met."
+  ],
+  "audit_checklist": [
+    "Is the recovery nonce distinct from the account's transaction nonces?",
+    "Are guardian signatures deduplicated and compared against the registered set?",
+    "Is the EIP-712 domain bound to the account address, contract name/version, and chainId?",
+    "Can the recovery module do anything other than rotate the validator configuration?",
+    "Is there a cancellation path for the owner, and a delay window?",
+    "Is the guardian set editable by the current owner, and are changes evented?",
+    "Are guardians independent (different keys, devices, providers, and ideally different jurisdictions)?",
+    "Has a real recovery been executed end-to-end on a test account with the actual guardians?"
+  ],
+  "related_patterns": ["erc4337", "session-keys-pattern", "user-operations-erc4337", "smart-contract-pattern", "timelock", "soulbound-token"],
+  "design_principles": [
+    "Recovery rotates the key, not the identity — the account address and its state survive.",
+    "Guardians get the minimum authority that solves the problem: validator configuration only.",
+    "Every signature must be domain-separated so it cannot be replayed across accounts, chains, or operations.",
+    "Recovery is a procedure, not a feature: it must be documented and rehearsed by the people who will execute it."
+  ],
+  "best_practices": [
+    "Use 2-of-3 or 3-of-5 as a starting point; raise the threshold for high-value accounts.",
+    "Choose guardians who do not share a device, a recovery channel, or a failure mode with the owner.",
+    "Write the recovery runbook for guardians before you need it — 'recognise a legitimate request' is the step that fails.",
+    "Add a delay module so you can cancel a recovery that you did not initiate.",
+    "Use a multisig or hardware-backed account as at least one guardian.",
+    "Test recovery on a test account with the real guardians before relying on it for meaningful value."
+  ],
+  "ecosystem": [
+    "ERC-7093 Social Recovery Interface with RecoveryPolicyVerifier as the standard interface",
+    "ERC-7579 social recovery validator modules (Rhinestone, ZeroDev, permissionless.js module SDK)",
+    "Safe social recovery module for Safe-based accounts",
+    "Sequence timed recovery and ZeroDev Kernel guardian recovery implementations",
+    "Cometh's delay-module-based recovery with a 24h cooldown and 7-day expiry"
+  ],
+  "references": [
+    "John Zhang, Davis Xiang, Kyle Xu, George Zhang, ERC-7093: Social Recovery Interface, 2023 — https://eips.ethereum.org/EIPS/eip-7093",
+    "ERC-7579, How to recover an account using the Social Recovery Module, 2025 — https://erc7579.com/tooling/module-sdk/using-modules/social-recovery",
+    "Rhinestone, Set up recovery: EVM guardian recovery documentation — https://docs.rhinestone.dev/wallets/custom-signer/recovery/set-up",
+    "ZeroDev, Recovery: guardian-based account recovery for Kernel accounts — https://docs.zerodev.app/advanced/account-recovery/sdk-recovery",
+    "Cometh, Social recovery documentation, 2025 — https://docs.cometh.io/advanced/social-recovery"
+  ],
+  "version": "1.0.0"
+}

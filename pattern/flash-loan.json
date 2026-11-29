@@ -1,0 +1,111 @@
+{
+  "name": "flash-loan",
+  "aliases": ["atomic-loan", "one-block-borrow", "erc3156-flash-loan"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "A flash loan lets a borrower take an arbitrary amount of an asset with zero collateral, use it within a single transaction, and repay principal plus a fee before the transaction ends — or have the whole transaction revert. There is no credit risk for the lender because the EVM gives a binary outcome: either repayment happens or the loan never happened. This is the mechanism that made modern arbitrage, collateral swaps, self-liquidations and oracle manipulation cheap in capital: instead of needing $10m of your own money to move a $10m price, you rent it for 0.05% for one transaction. ERC-3156 standardised the interface in 2020 after a long period of ad-hoc `executeOperation`/`onFlashLoan` callbacks, and the standard's most important clause is not the loan itself but the requirement that the lender verify the callback's return value — without which a non-reverting fallback function can be drained of its approval.",
+  "mechanism": "The lender transfers `amount` to the receiver, calls back, and then pulls `amount + fee` back via `transferFrom` — a pull, not a push, so the lender can implement other features (reserves, accounting) that depend on transferFrom without having to lock those features for the duration. ERC-3156 requires the lender to pass `msg.sender` as the `initiator`, pass `token`, `amount`, `data` through unmodified, pass an explicit `fee` argument, and require the callback to return `keccak256(\"ERC3156FlashBorrower.onFlashLoan\")`. The borrower must approve `amount + fee` before returning from the callback. Aave v3 adds two variants: `flashLoanSimple` for a single reserve (gas-efficient, fee never waived) and `flashLoan` for multiple reserves, which additionally allows the borrower to open a variable-rate debt position instead of repaying, provided the `onBehalfOf` address has approved `msg.sender` to incur debt on its behalf. Aave also waives the fee for ACL-approved `flashBorrowers`, and — critically — the whole `executeFlashLoan` flow reorders itself as (validation → user payload → cache → updateState → changeState → updateRates) specifically to protect against reentrance and rate manipulation inside the user-supplied callback.",
+  "invariants": [
+    "The lender must receive back `amount + fee` before the end of the transaction, or the entire transaction reverts — atomicity is the entire credit model.",
+    "The callback must return the exact `keccak256(\"ERC3156FlashBorrower.onFlashLoan\")` magic value; the lender MUST revert otherwise (without this check, an unsuspecting contract with a non-reverting fallback and a standing approval can be drained).",
+    "The borrower must approve `amount + fee` to the lender before returning from the callback.",
+    "A receiver that keeps a standing approval for a lender must verify the initiator is trusted inside the callback, or the approval is a standing liability.",
+    "A debt-mode flash loan (Aave) may only convert to debt if `onBehalfOf` has previously approved the borrower to incur debt, and only if sufficient collateral exists.",
+    "Fees are optional per ERC-3156 (Balancer charges zero, Aave waives for authorised borrowers): a zero-fee lender simply accepts that griefing borrows cost the attacker only gas — a reverted loan pays no premium at all, so the fee prices successful borrows, not reverts."
+  ],
+  "participants": [
+    {"role": "Borrower", "responsibility": "Implements the callback, uses the capital atomically, approves amount + fee, and returns the magic value."},
+    {"role": "Lender", "responsibility": "Transfers the funds, invokes the callback, verifies the return value, pulls amount + fee, and keeps its reserves solvent throughout."},
+    {"role": "Initiator", "responsibility": "The address that called `flashLoan`; passed through so a receiver can distinguish its own requests from a third party triggering one against it."},
+    {"role": "Fee recipient", "responsibility": "Aave splits the premium between LPs (via the liquidity index) and the protocol treasury (`flashloanPremiumToProtocol`)."}
+  ],
+  "use_cases": [
+    "Atomic arbitrage: borrow on a cheap venue, sell expensive, repay in one transaction.",
+    "Collateral swaps and debt refinancing: borrow the target asset, repay with swapped collateral in the same transaction (Aave's ParaSwap adapters do exactly this).",
+    "Self-liquidations and liquidator operations, where instant settlement is cheaper than bidding capital.",
+    "Oracle manipulation and MEV where the attack requires moving more capital than the attacker has.",
+    "Just-in-time liquidity provisioning using borrowed inventory rather than owned inventory."
+  ],
+  "benefits": [
+    "Zero capital requirement: removes the binding constraint that liquidity, not opportunity, determines arbitrage scale.",
+    "No credit risk for the lender — non-repayment is indistinguishable from a reverted transaction.",
+    "Atomic composition: borrow, act, repay in one transaction, so no intermediate state is ever exposed to a third party.",
+    "ERC-3156 gives a single interoperable interface, so a borrower written once works across lenders.",
+    "Fees are a small fraction of a percent, so the search space of profitable arbitrage is enormous and continuously competed away."
+  ],
+  "tradeoffs": [
+    "Systemic concentration: the dominant DEX, the dominant lending market, and the dominant oracle all sit behind the same atomic primitive, so a single protocol bug becomes a single point of failure for the whole ecosystem.",
+    "It is the enabling mechanism for essentially every AMM spot-price manipulation attack ever recorded (bZx, Cheese Bank).",
+    "Any protocol offering flash loans must assume its own invariants can be broken temporarily mid-transaction; balance-based accounting is meaningless during the callback window.",
+    "Open, unguarded flash loans are a cheap griefing vector — borrow and revert at the repayment step costs only gas, because a reverted loan pays no fee, so the premium cannot price out reverts.",
+    "Lender fee revenue is a rounding error next to the extractable value flash capital enables, so the fee is not a meaningful defence against manipulation-based exploits.",
+    "Debt-mode flash loans (Aave) convert an atomic no-collateral borrow into an ordinary over-collateralised borrow, inheriting all of that market's liquidation risk within the same transaction."
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 9,
+    "scalability": 8,
+    "decentralization": 7,
+    "composability": 10,
+    "liquidity": 8,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Single-transaction oracle manipulation: flash-borrow, skew an AMM's spot price, trigger a victim function priced off that spot, reverse, repay. bZx lost ~$350k and ~$630k in two such attacks in February 2020; Cheese Bank lost ~$3.3m in November 2020 via a 21k ETH dYdX flash loan.",
+    "Donation / balance-manipulation attack: because the protocol's balance is temporarily reduced during the callback, any function that reasons from `token.balanceOf(this)` rather than internal accounting can be induced to misbehave.",
+    "Unguarded callback drain: if the lender does not verify the callback return value, any contract with a non-reverting fallback and a standing ERC-3156 approval can be drained up to its allowance — the ERC explicitly warns about this.",
+    "Griefing by revert: borrow and revert at repayment, costing the attacker only gas (the premium is never paid on a reverted transaction), to grief a protocol that assumes flash-loan-enabled liquidity.",
+    "Callback-based reentrancy: Aave explicitly reorders its execution flow for flash loans to protect against reentrance and rate manipulation inside the user-supplied payload.",
+    "Debt-mode abuse: using a flash loan to open a leveraged position and repay in the same transaction, effectively obtaining a margin loan with no intermediate mark-to-market risk."
+  ],
+  "mitigations": [
+    "On the borrower side: `nonReentrant` on the flash loan entry point so the same asset cannot be flash-borrowed recursively, and `nonReentrant` on the callback.",
+    "Verify the callback returns `CALLBACK_SUCCESS` (keccak256 of the ERC-3156 string) before taking repayment — the single most important lender-side check.",
+    "Validate `msg.sender` is the expected lender and `initiator` is the protocol itself inside the callback; never trust callback arguments without checking the caller against a whitelist of known lenders.",
+    "Use internal accounting, not live balances, for anything that must remain valid during the callback window.",
+    "Segregate reserves that back user deposits from the pool used for flash lending where the protocol also custodies funds.",
+    "Charge a non-zero premium where the model needs it (Aave v3 initialises FLASHLOAN_PREMIUM_TOTAL at 0.05%) so successful borrows pay for liquidity — but note it cannot price out revert-griefing, which costs only gas.",
+    "For anything reading an AMM price, use a TWAP over multiple blocks (v2 cumulative prices / v3 observe) so a single-transaction manipulation cannot move the input."
+  ],
+  "audit_checklist": [
+    "Is the flash-loan entry point `nonReentrant`, and can the same asset be flash-borrowed recursively?",
+    "Does the callback verify both `msg.sender == expectedLender` and `initiator == address(this)` before acting?",
+    "Is the fee appropriate for the lender's model (ERC-3156 permits zero; Balancer charges zero), and can a reverting borrow be used as cheap gas-cost griefing against this protocol?",
+    "Does any function called during the callback rely on `balanceOf(this)` rather than internal accounting?",
+    "Can a callback re-enter the protocol's own flash-loan entry point or any `nonReentrant`-protected function?",
+    "Is debt-mode conversion (Aave) guarded by an explicit `onBehalfOf` debt-delegation approval and a collateral check?",
+    "Does the lender segregate flash-lending reserves from user deposits?",
+    "Does any downstream price read use a spot value instead of a TWAP, given flash capital is assumed unbounded?"
+  ],
+  "related_patterns": ["flash-swap", "uniswapx-pattern", "over-collateralized-lending", "constant-product-amm", "cow-protocol-pattern", "cdp-maker"],
+  "design_principles": [
+    "Atomicity replaces credit risk — the borrower cannot default because non-repayment is a revert, not a loss.",
+    "The callback return value is a security control, not a formality; verifying it prevents a class of drains.",
+    "Pull repayment (transferFrom), not push, so the lender's other machinery can use the transferred tokens.",
+    "Any invariant that must hold 'at the end of a transaction' must also hold during a flash-loan callback window.",
+    "A fee is not a security control against manipulation; and since a reverted loan pays no fee, it cannot deter revert-griefing either — it only prices successful borrows."
+  ],
+  "best_practices": [
+    "Implement ERC-3156 (`IERC3156FlashBorrower.onFlashLoan`) rather than a bespoke callback, for lender interoperability.",
+    "Return `keccak256(\"ERC3156FlashBorrower.onFlashLoan\")` from the callback and require it on the lender side.",
+    "Guard the borrower's entry point with `nonReentrant` and treat the entire callback window as a reentrancy-exposed state.",
+    "Never read this protocol's own token balance as an invariant inside the callback — use internal accounting.",
+    "If building a lender, segregate flash-lending liquidity from custodial reserves and charge a market-appropriate premium."
+  ],
+  "ecosystem": [
+    "ERC-3156 (Flash Loans standard, 2020) as the interoperable interface",
+    "Aave v3 (`flashLoan` multi-reserve with debt-mode, `flashLoanSimple`, `executeOperation`; FLASHLOAN_PREMIUM_TOTAL 0.05%)",
+    "dYdX (origin of large-scale flash-loan arbitrage), Balancer, MakerDAO (Liquidations 2.0 keepers use flash loans to settle Dutch auctions)",
+    "GHO ERC-3156 flash mint (referenced by Aave's ParaSwapDebtSwapAdapterV3GHO)"
+  ],
+  "references": [
+    "Alberto Cuesta Cañada, Fiona Kobayashi, fubuloubu, Austin Williams, ERC-3156: Flash Loans, 2020 — https://eips.ethereum.org/EIPS/eip-3156",
+    "Aave Labs, Flash Loans (Aave v3), 2024 — https://aave.com/docs/aave-v3/guides/flash-loans",
+    "Aave, FlashLoanLogic.sol (executeFlashLoan, executeFlashLoanSimple, flow reordering comment, _handleFlashLoanRepayment), 2024 — https://github.com/aave/aave-v3-core/blob/master/contracts/protocol/libraries/logic/FlashLoanLogic.sol",
+    "Balancer, Flash Loans (Balancer V2 Vault, zero-fee flash loans) — https://docs-v2.balancer.fi/reference/contracts/flash-loans.html",
+    "Aave, Swap Features (ParaSwap repay/debt-swap adapters using flash loans), 2024 — https://aave.com/docs/aave-v3/smart-contracts/swap-features",
+    "CoinDesk, bZx flash-loan attacks explainer (Feb 2020, ~$350k + ~$633k), 2020 — https://www.coindesk.com/tech/2020/02/19/everything-you-ever-wanted-to-know-about-the-defi-flash-loan-attack"
+  ],
+  "version": "1.0.0"
+}

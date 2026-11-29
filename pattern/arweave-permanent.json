@@ -1,0 +1,118 @@
+{
+  "name": "arweave-permanent",
+  "aliases": ["permaweb", "permanent-storage", "blockweave", "spora"],
+  "category": "storage",
+  "layer": "storage",
+  "context": "Arweave solves a problem Ethereum-style chains do not: data written today must still be retrievable in a hundred years, at a price paid once. A blockchain that charges per byte-per-block for permanent retention must either assume storage costs never fall or must refund. Arweave's answer is a storage endowment: the fee an uploader pays is a conservative estimate of 200 years of replicated storage at present prices, deposited into an endowment that pays miners out over time. The protocol parameterises the cost decline with the **Kryder+ rate** — the protocol's estimate of how fast the real cost of storing a byte falls — and the paper's argument is that at a 0.5% Kryder+ rate the endowment sustains itself indefinitely, so declining storage cost converts into declining token release rather than into a shortfall. Users pay a small placement fee (reward) up front plus the endowment contribution, and the token supply removed by the endowment is the permanent-storage budget.",
+  "mechanism": "Three structures. The **blockweave**: each block links to two predecessors — the previous block (chain) *and* a *recall block* selected from history by `BHL[indep_hash mod height]` (the previous block's independent hash modulo its height, per yellow-paper formula 14), a deterministic but unpredictable choice. Proof of Access (PoA) requires a node to hold that recall block's data and to include it in the Block Data Segment that is hashed for the proof of work, so mining requires holding a random slice of historical data rather than the whole archive. **SPoRA** (Succinct Proofs of Random Access) is the generation/verification asymmetry that makes this cheap: instead of proving you hold everything, each block proves only one or two 256 KiB recall chunks, picked pseudorandomly, and the hash of those chunks plus metadata is compared against difficulty. Crucially SPoRA is paired with a VDF, which limits how many recall chunks can be checked per second — so mining is bottlenecked by storage volume, not retrieval bandwidth, which removes the incentive for NVMe and lets miners use commodity hard drives. **Partitions**: the weave is broken into 3.6 TB partitions, each packed using the miner's unique address as a seed, so packing is unique per miner and only that miner earns rewards from chunks in its own partition; this incentivises distinct physical copies and resists correlated failure. Retrieval is Merkle-verified: a transaction's data is split into 256 KiB chunks, the `data_root` is the Merkle root over the chunks, and gateways verify against it. Bulk writes use **ANS-104 bundling** — many independently signed DataItems inside one parent transaction, each with its own id (SHA-256 of its signature) and its own tags, so unrelated writes batch without losing per-item identity. Gateways cache contiguous verified data behind CDN-style endpoints, since reassembling every transaction from 256 KiB chunks for every request is impractical.",
+  "invariants": [
+    "A transaction's data must verify against its `data_root` before being served — integrity is a Merkle proof, not a trust assumption.",
+    "Every block must be minable only by a node holding the recall block it references; recall block height must be strictly less than the current height.",
+    "A block's Proof of Access must include the protocol-selected recall chunks in the hashed material, so access cannot be faked (the original PoA hashed the entire recall block; SPoRA hashes only one or two 256 KiB recall chunks).",
+    "Packing is per-miner (per mining address), so rewards from a partition accrue to exactly one physical copy.",
+    "Endowment purchasing power must be non-decreasing over time for the protocol to remain solvent — this is the Kryder+ argument and its failure mode.",
+    "A DataItem's id must equal SHA-256 of its signature and the signature must verify against the owner's public key, for it to be a valid bundle member.",
+    "Chunk placement must be deterministic and unambiguous: the same `data_root` with a different `data_size` is a different placement, so both must be supplied together."
+  ],
+  "participants": [
+    {"role": "Uploader", "responsibility": "Signs a transaction or DataItem, pays the placement fee plus endowment contribution; the data is permanent once mined."},
+    {"role": "Miner / node", "responsibility": "Stores a slice of the weave, proves access to a recall block (PoA/SPoRA), packs per-address partitions, and earns block rewards plus the storage endowment over time."},
+    {"role": "Gateway", "responsibility": "Serves transaction data, verifies chunks against data roots, indexes bundles and DataItems, and caches contiguous data for fast reads."},
+    {"role": "Bundler", "responsibility": "Packs many DataItems into one parent transaction, paying the single reward on their behalf, so many writers can batch."},
+    {"role": "ARWEAVE token holders", "responsibility": "Supply removed by the endowment funds future storage; holders bear the protocol's solvency."}
+  ],
+  "use_cases": [
+    "Long-lived web content, identity documents, and public web pages that must not rot.",
+    "Immutable, cheap, permanent on-chain storage of documents, NFTs' metadata, and event logs.",
+    "Decentralised, content-addressed hosting where a single hash identifies immutable data forever.",
+    "Bundled multi-writer uploads (social posts, feeds, datasets) where each item keeps its own signed identity."
+  ],
+  "benefits": [
+    "Pay once for ~200 years of replicated storage; the uploader's cost does not scale with retention time.",
+    "Retrievability is cryptographically guaranteed, not an SLA: data is identified by a hash and verified by Merkle proof against the chain.",
+    "Content-addressed identity: a DataItem's id is the hash of its signature, so the item is self-certifying and independently verifiable.",
+    "Bundling (ANS-104) amortises transaction overhead across many independent writes, so per-item cost approaches zero.",
+    "Proof of Access + VDF makes permanent storage economically feasible on commodity hardware, not just fast NVMe.",
+    "Per-miner partitions incentivise diverse physical copies, reducing correlated-failure risk without a central storage authority."
+  ],
+  "tradeoffs": [
+    "The endowment's solvency rests on the Kryder+ assumption — that the real cost of storage keeps falling (the paper notes ~38.5%/year historically). If storage costs stop falling, or token price falls, the endowment's purchasing power erodes and miners are underpaid long-term.",
+    "Permanence is paid *up front* in a token whose price is volatile; the uploader's real cost floats with AR even though the protocol prices it in nominal AR.",
+    "Retrieval is not free for readers: reassembling a transaction from 256 KiB chunks is heavy, so the network depends on gateways/CDNs — a centralisation pressure on the read path.",
+    "Small, infrequent writes are expensive relative to a rollup, since the placement fee and endowment are sized for meaningful data; Arweave is not a cheap key-value store.",
+    "Proof of Access couples mining to data availability: a node that falls behind cannot mine, and the VDF 'speed limit' means slow storage means slow mining.",
+    "No composability with EVM state at the base layer: blocks carry data plus account updates only, so an Arweave write cannot atomically trigger an on-chain DeFi action; general-purpose compute lives in layers built on top (e.g. AO) rather than in the storage consensus itself.",
+    "Data is permanent but not private — everything written is publicly retrievable, and deleting is impossible by design (which is a compliance liability for some data)."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 8,
+    "scalability": 7,
+    "decentralization": 8,
+    "composability": 3,
+    "liquidity": 2,
+    "simplicity": 5,
+    "privacy": 1
+  },
+  "known_attacks": [
+    "Data unavailability / gateway serving stale or unverified bytes: a gateway that serves data without checking it against the data_root can lie about content. Mitigated by client-side Merkle verification against the transaction's data_root.",
+    "Bundle pollution / spam: anyone can bundle arbitrary DataItems into a parent transaction, inflating storage cost paid by the bundler or spamming gateways — the new-account fee and placement fee discourage it.",
+    "DataItem replay via missing/duplicate `anchor`: without an `anchor`, a DataItem can be replayed by a bundling gateway or re-included in multiple bundles; the optional `anchor` (≤32 bytes) provides replay protection for gateways.",
+    "Retrieval cost griefing: an item written so that it requires reassembly across many chunks (or so it is served without caching) imposes heavy load on gateways/readers — mitigated by the network's CDN guidance.",
+    "Endowment depletion (economic attack): sustained, massive data uploads (or a fall in AR price) drain the endowment faster than the Kryder+ assumption replenishes it, eventually under-paying miners and degrading storage replication.",
+    "Chunk placement ambiguity: submitting the same data_root with a different data_size creates a different placement; chunk overlap or mis-offset served by a gateway can reconstruct wrong data unless offset+size are verified together against the chain."
+  ],
+  "mitigations": [
+    "Verify every retrieved chunk against the transaction's `data_root` (Merkle proof) before trusting it; gateways are untrusted for integrity.",
+    "Verify each DataItem independently — id = SHA-256(signature), signature verifies against owner, tags valid, anchor ≤ 32 bytes — regardless of which bundle it arrived in.",
+    "Use the `anchor` field (a recent block hash or last tx id) to give bundling gateways replay protection.",
+    "Cache contiguous, verified transaction data at gateways (the network explicitly instructs this) so reads do not reassemble from chunks each time.",
+    "Price uploads with the placement fee + endowment contribution computed from current difficulty and the Kryder+ multiplier; avoid ad-hoc free writes.",
+    "Track the endowment's purchasing power and the Kryder+ rate as a solvency metric; treat a rising Kryder+ rate as a protocol-health alarm.",
+    "Verify chunk offset and size together against the chain (chain-anchored offset) rather than trusting a peer's claimed offset."
+  ],
+  "audit_checklist": [
+    "Is transaction data verified against `data_root` (Merkle) on read, and is `data_size` always supplied alongside `data_root` to avoid chunk ambiguity?",
+    "For bundled writes: is each DataItem independently verified (id = SHA-256 of signature, signature vs owner key, tags, anchor ≤ 32 bytes)?",
+    "Is an `anchor` set where replay by a bundling gateway matters?",
+    "Does the reader/gateway cache contiguous verified data (rather than reassembling from chunks on every request)?",
+    "Are uploads priced via the current difficulty/Kryder+ (placement fee + endowment), and is a new-account fee applied to deter wallet spam?",
+    "Is the endowment's purchasing power and the Kryder+ rate monitored as a solvency metric?",
+    "Are chunk offsets/sizes cross-checked against the chain (not just a peer's headers) before feeding into a Merkle proof?",
+    "Is the VDF correctly limiting recall-chunk rate per second (so mining is storage-bottlenecked, not bandwidth-bottlenecked)?",
+    "Are per-miner partitions respected, so rewards accrue to exactly one copy per address?"
+  ],
+  "related_patterns": ["ipfs-storage", "data-timestamping", "on-chain-metadata", "calldata-storage", "eip4844-blob"],
+  "design_principles": [
+    "Pay once, store forever: price the full retention horizon up front via a storage endowment rather than charging rent per block.",
+    "Proof of Access replaces Proof of Work over the archive: mine by holding a random recall chunk, not the whole history.",
+    "SPoRA + VDF makes storage economically feasible on commodity disks by bounding chunk-check rate (removing the fast-NVMe incentive).",
+    "Per-miner partitions incentivise diverse physical copies without a central storage authority.",
+    "Content-addressed, self-certifying identity: a DataItem's id is the hash of its signature, verified independently of how it was transported.",
+    "Bundling amortises transaction overhead across independent writes so per-item cost approaches zero.",
+    "Decaying storage cost (Kryder+) converts into endowment purchasing power, making perpetual retention self-funding."
+  ],
+  "best_practices": [
+    "Always verify data against its data_root (Merkle proof) before trusting it from a gateway; gateways are untrusted for integrity.",
+    "Use ANS-104 bundling for bulk/multi-writer data, and set an `anchor` on DataItems where replay matters.",
+    "Choose the Arweave data model (bundled, CDN-cached) deliberately for the read path; small frequent reads are a bad fit.",
+    "Size uploads around the endowment economics — permanent storage is priced for meaningful data, not key-value churn.",
+    "Monitor the Kryder+ rate and endowment purchasing power as leading indicators of storage solvency.",
+    "For anything sensitive, remember Arweave data is permanently public and undeletable — it is not a fit for PII or revocable content."
+  ],
+  "ecosystem": [
+    "Arweave core (blockweave, Proof of Access/SPoRA, VDF, per-address partitions, storage endowment, Kryder+ pricing) as the reference protocol",
+    "ANS-104 / ANS-102 bundling standards (DataItems, nested bundles, deep-hash signing) and Arweave bundler services",
+    "Permaweb / Arweave gateways (AR.IO, arweave.net) providing CDN-cached, Merkle-verified retrieval",
+    "AO (Arweave compute) as the compute layer built on top of permanent storage"
+  ],
+  "references": [
+    "Arweave, Development Overview (blockweave, Proof of Access, SPoRA, VDF, partitions, storage endowment, Kryder+ rate), 2025 — https://docs.arweave.org/developers/development/overview",
+    "Arweave Yellow Paper (recall block, Proof of Access dominant strategy, block data segment, storage endowment equation, transaction pricing) — https://arweave.org/yellow-paper.pdf",
+    "Arweave, Mining Overview (SPoRA H0/H1/H2 hashing, recall chunks, difficulty, block rewards, rebasing), 2025 — https://docs.arweave.org/developers/mining/overview/mining",
+    "Arweave Team, ANS-104: Bundled Data v2.0 (DataItem structure, deep-hash signing, id = SHA-256 of signature, anchor for replay protection, nested bundles), 2023 — https://github.com/ArweaveTeam/arweave-standards/blob/master/ans/ANS-104.md",
+    "Arweave, HTTP API (transaction format, data_root, anchor, chunking and price endpoints), 2025 — https://docs.arweave.org/developers/arweave-node-server/http-api",
+    "Permaweb Cookbook, Fetching Transaction Data (256KB chunks, data verification, CDN caching rationale) — https://cookbook.ar.io/guides/http-api.html"
+  ],
+  "version": "1.0.0"
+}

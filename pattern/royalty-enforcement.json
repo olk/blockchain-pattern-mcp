@@ -1,0 +1,111 @@
+{
+  "name": "royalty-enforcement",
+  "aliases": ["creator-fee-enforcement", "erc721c-enforcement", "operator-filter", "enforceable-royalties"],
+  "category": "nft",
+  "layer": "nft",
+  "context": "EIP-2981 tells anyone what royalty a token claims, and nothing more. The standard is explicitly advisory: royalty payment must be voluntary because a `transferFrom` is not necessarily a sale, so a contract cannot distinguish a marketplace purchase from a wallet consolidation and cannot charge a fee on every transfer. That leaves creators dependent on each marketplace's policy, and in practice optional royalties go unpaid often enough that several collections have failed economically. Royalty enforcement is the pattern that closes the gap: the token itself refuses transfers that were not authorised by an official marketplace which has attested that creator fees were included in the order.",
+  "mechanism": "The token becomes ERC-721-C or ERC-1155-C (LimitBreak creator-token standards): it implements `ICreatorToken`, the collection owner sets a transfer validator, and the token calls the validator during `_beforeTokenTransfer`. A marketplace that supports enforcement (OpenSea's Seaport with hooks, LimitBreak's payment processor) acts as an authorising zone — OpenSea's cross-chain SignedZone. Orders use `FULL_RESTRICTED` or `PARTIAL_RESTRICTED` with the zone set to SignedZone and are fulfilled via `fulfillAdvancedOrder`, `fulfillAvailableAdvancedOrders`, or `matchAdvancedOrders` with SIP-7 `extraData` (substandard 7, 8, or 9, matching the validation function) carrying a server signature returned by OpenSea's Fulfill Listing/Offer APIs. The zone calls the `StrictAuthorizedTransferSecurityRegistry` (or `CreatorTokenTransferValidator`) before and after the transfer to set and unset a flag approving a specific operator, token id, or token id+amount. The token's `validateTransfer(caller, from, to, tokenId[, amount])` consults the registry and reverts if the matching flag is not set, so a direct call or a non-participating marketplace cannot move the token at all. An earlier complementary layer, OpenSea's OperatorFilterRegistry (a denylist of royalty-ignoring operators and codehashes), was sunset in 2024-2025 and its repository archived; it is superseded by the transfer-validator path and MUST NOT be presented as a live enforcement option.",
+  "invariants": [
+    "The registry flag MUST be scoped to the exact operator, token id (and amount for ERC-1155) being transferred, and MUST be cleared after the transfer completes.",
+    "A transfer MUST revert unless the registry shows a currently valid authorisation for that specific transfer.",
+    "The enforcement validator MUST be settable only by the collection owner and MUST be verifiable by anyone via the registry.",
+    "The zone that sets the authorisation MUST be an official marketplace authoriser — an attacker-controlled zone could otherwise set flags for itself.",
+    "Royalty amount and recipient MUST be read via `royaltyInfo` from EIP-2981 and MUST be denominated in the same unit as the sale price passed to it."
+  ],
+  "participants": [
+    {"role": "NFT contract (ERC-721-C / ERC-1155-C)", "responsibility": "Implements validateTransfer and calls the assigned transfer validator during every transfer."},
+    {"role": "Transfer validator / registry", "responsibility": "Holds the per-token transfer policy and the temporary authorisation flags (StrictAuthorizedTransferSecurityRegistry)."},
+    {"role": "Marketplace (Seaport + zone)", "responsibility": "Acts as the authoriser, setting the flag only for orders that include the required creator fees."},
+    {"role": "OperatorFilterRegistry (legacy, sunset 2024-2025)", "responsibility": "Formerly maintained denylists of operators and codehashes known to ignore creator earnings; repository archived and superseded by transfer validators."},
+    {"role": "Creator / collection owner", "responsibility": "Sets the validator, the fee percentage, and the recipient address in OpenSea Studio."}
+  ],
+  "use_cases": [
+    "Collections whose economic model depends on ongoing secondary royalties",
+    "ERC-1155 drops where a transfer validator must authorise both token id and amount",
+    "Collections that must prevent a wash-trade route through a royalty-ignoring marketplace",
+    "OpenSea / Magic Eden style marketplaces enforcing earnings via SIP-7 extraData with the substandard (7, 8, or 9) matching the token's validation function"
+  ],
+  "benefits": [
+    "Creator fees become a property of the token rather than a marketplace setting, so they survive a change of marketplace.",
+    "A bypassing route requires an attacker to control a zone contract, not merely to call `transferFrom` directly.",
+    "The registry scope (operator + token id + amount) prevents an authorisation issued for one transfer being reused for another.",
+    "Enforcement is verifiable: anyone can inspect the validator and the active authorisation flags.",
+    "ERC-721-C remains compatible with existing marketplace order flows that use `fulfillAdvancedOrder` with SIP-7 extraData."
+  ],
+  "tradeoffs": [
+    "Enforcement is marketplace-scoped: selling on a marketplace that does not implement the zone requires a transfer the token will reject. OpenSea documents this as 'sales only supported on OpenSea and marketplaces powered by LimitBreak's Payment Processor'.",
+    "Non-upgradeable collections deployed before a marketplace policy date cannot retroactively gain enforcement.",
+    "Added gas per transfer from the registry call, plus the marketplace's server-side signature flow.",
+    "The (now sunset) OperatorFilterRegistry was a curated denylist that could change without notice and block legitimate integrations — a cautionary precedent for any allowlist/denylist layer.",
+    "Does not address off-chain or OTC sales, where no contract can observe the transfer at all.",
+    "Verification of the ERC-721-C interface is itself a social convention — a badge author's contract can appear compliant on first probe and not actually enforce."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 5,
+    "scalability": 5,
+    "decentralization": 4,
+    "composability": 5,
+    "liquidity": 6,
+    "simplicity": 5,
+    "privacy": 4
+  },
+  "known_attacks": [
+    "Bypassing enforcement by transferring through a marketplace not in the authoriser set, which is only possible if the filter is absent.",
+    "Stale-authorisation reuse: setting a flag for a broader scope than the actual transfer (operator-only instead of token-scoped) so a later transfer inherits it.",
+    "Zone compromise: if an authorised zone contract is upgradeable or its signing key leaks, arbitrary transfers become authorisable.",
+    "Marketplace policy downgrade — a marketplace can change its enforcement policy and drop creator fees without any contract change.",
+    "Wash trading through filtered operators to reset an asset's trading history and avoid secondary royalties.",
+    "A badge/collection that advertises ERC-721-C compliance without implementing the validator call, defeating verifiers that trust the interface ID alone."
+  ],
+  "mitigations": [
+    "Scope every authorisation flag to the narrowest dimension that works: operator only when unavoidable, otherwise operator + token id (+ amount for ERC-1155).",
+    "Always clear the flag after the transfer, even on revert paths, using a try/catch or a post-transfer reset as the zone does.",
+    "Restrict the transfer validator to the owner and publish its address so integrators can verify it.",
+    "Do NOT rely on the OperatorFilterRegistry: it was sunset in 2024-2025 and its repository archived. Enforce via the transfer validator instead.",
+    "Treat EIP-2981 as the amount signal and the transfer validator as the enforcement mechanism — implement both.",
+    "For non-upgradeable collections, accept that enforcement can only be added at redeployment and plan the collection contract accordingly.",
+    "Verify the ERC-165 interface ID by probing behaviour, not by trusting metadata."
+  ],
+  "audit_checklist": [
+    "Does the token call the transfer validator on every balance-changing path, including batch transfers and mint/burn?",
+    "Is the authorisation flag scoped to operator AND token id (and amount for ERC-1155)?",
+    "Is the flag cleared after each transfer, including when the transfer reverts?",
+    "Who can change the transfer validator, and is that a multisig or owner with an event?",
+    "Is the `royaltyInfo` implementation returning an amount denominated in the same unit as the sale price, and is the percentage consistent across prices?",
+    "Does the collection rely on a live operator filter? If so, flag it: OpenSea's OperatorFilterRegistry was sunset in 2024-2025 and is no longer an enforcement path.",
+    "Are non-compliant marketplaces documented to users, so sellers understand where their items can trade?",
+    "If the token is non-upgradeable, is enforcement status stated truthfully in collection metadata?"
+  ],
+  "related_patterns": ["erc721a", "erc1155", "eip2981-royalties", "semi-fungible-tokens", "soulbound-token", "erc721-burnable"],
+  "design_principles": [
+    "Voluntary signalling cannot fund anything: enforcement has to live in the token's own transfer logic.",
+    "Authorise narrowly and expire immediately — a flag should describe one transfer, not a period.",
+    "Enforcement is only as good as the marketplace set that participates; make that set explicit to users.",
+    "Separate the amount (EIP-2981) from the authorisation (transfer validator) and implement both."
+  ],
+  "best_practices": [
+    "Deploy ERC-721-C/ERC-1155-C from the start on an upgradeable proxy so enforcement can be added later.",
+    "Enforce via OpenSea Studio + Seaport 1.6 hooks and document the participating marketplaces.",
+    "Do NOT use DefaultOperatorFilterer for new work — the Operator Filter Registry was sunset in 2024-2025; enforce via the transfer validator.",
+    "Follow the SIP-7 substandards (7, 8, 9) exactly, matching the token's declared validation function; a mismatched substandard means orders silently fail validation.",
+    "Treat royalty percentage changes as an owner action with an event and a governance path where possible.",
+    "Do not rely on EIP-2981 alone — the OperatorFilterRegistry README is explicit that EIP-2981 provides no enforcement."
+  ],
+  "ecosystem": [
+    "EIP-2981 NFT Royalty Standard as the amount signal",
+    "ERC-721-C and ERC-1155-C transfer-validator standards (LimitBreak / sealed-fi)",
+    "Seaport 1.6 hooks and SIP-7 extraData substandards 7-9 with OpenSea's SignedZone",
+    "StrictAuthorizedTransferSecurityRegistry and CreatorTokenTransferValidator (check the current default validator version before deploying)",
+    "Magic Eden via LimitBreak's Payment Processor as a second enforcing marketplace; OperatorFilterRegistry retired (repository archived)"
+  ],
+  "references": [
+    "Zach Burks, James Morgan, Blaine Malone, James Seibel, ERC-2981: NFT Royalty Standard, 2020 — https://eips.ethereum.org/EIPS/eip-2981",
+    "OpenSea, Creator Fee Enforcement documentation, 2025 — https://docs.opensea.io/docs/creator-fee-enforcement",
+    "OpenSea Support, How do I set creator earnings on OpenSea?, 2026 — https://support.opensea.io/en/articles/8867026-how-do-i-set-creator-earnings-on-opensea",
+    "ProjectOpenSea, SIP-7: Interface for Server-Signed Orders — https://github.com/ProjectOpenSea/SIPs/blob/main/SIPS/sip-7.md",
+    "LimitBreak, creator-token-standards (ERC-721-C / ERC-1155-C / transfer validator) — https://github.com/limitbreakinc/creator-token-standards",
+    "OpenSea, Operator Filter Registry (npm package README), 2024 — https://www.npmjs.com/package/operator-filter-registry (fetch blocked, HTTP 403 on 2026-10-24, URL unverified this pass — retained; registry sunset completed Jan 2025 per OAK timeline note, repo archived — historical reference only)"
+  ],
+  "version": "1.0.0"
+}

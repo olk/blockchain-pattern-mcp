@@ -1,0 +1,109 @@
+{
+  "name": "rollup-as-a-service",
+  "aliases": ["raas", "appchain-as-a-service", "managed-rollup"],
+  "category": "l2-scaling",
+  "layer": "scaling-l2",
+  "context": "A production rollup is not a smart contract. It is a sequencer, a batch submitter, a prover or dispute-game service, an indexer, an RPC endpoint, a bridge, an explorer, key management, monitoring, and a coordinated upgrade cadence. Teams that want app-specific execution — custom gas economics, a native token, deterministic ordering, regulatory isolation — used to have to assemble all of that themselves, which in practice meant either building an operations team or giving up on the customisation. Rollups-as-a-Service packages the operational half of a rollup so a product team configures chain parameters and ships the application, while the vendor runs the infrastructure under an SLA.",
+  "mechanism": "The pattern has two halves. The stack is the open-source rollup framework — OP Stack, Arbitrum Nitro/Orbit, Polygon CDK, or zkSync ZK Stack — which determines the security and finality profile. The service layer is the operator: sequencer, batcher, prover (for ZK stacks), bridge contracts, RPC, explorer, indexer, and monitoring, deployed across multiple clouds and regions. Chain ownership, sequencer keys, and admin contracts stay with the customer, so a chain is not hostage to the vendor; the vendor holds an operational contract and can hand over or migrate. The decisive configuration choice is data availability: a rollup posts calldata/blobs to L1 for full DA, while a validium posts to a committee for a data-availability trust assumption at lower cost. Interop is framework-specific — OP Stack chains join the Superchain, Orbit chains settle to Arbitrum One as L3 or to Ethereum as L2 and use the shared bridge, Polygon CDK chains join the AggLayer, ZK Stack chains use the Elastic Chain layer.",
+  "invariants": [
+    "The customer must retain ownership of the rollup contract, sequencer keys, and upgrade authority — operational delegation must not become key custody.",
+    "The framework's security model must be evaluated explicitly: optimistic rollups carry a multi-day challenge window (conventionally 7 days; Arbitrum's default confirmPeriodBlocks = 45818, about 6.4 days), ZK rollups carry prover hardware cost, Orbit AnyTrust chains carry a DAC trust assumption.",
+    "The DA mode (rollup vs validium) is a permanent architectural decision, not a tuning knob.",
+    "Upgrade cadence must be coordinated against queued governance operations; upgrading a chain mid-flight is an operational risk.",
+    "Vendor lock-in is bounded by the framework's own portability — if the framework is open source, the chain is portable even if the operator is not."
+  ],
+  "participants": [
+    {"role": "Chain owner (customer)", "responsibility": "Configures chain parameters, holds admin and sequencer keys, and approves upgrades."},
+    {"role": "RaaS operator", "responsibility": "Runs sequencer, batcher, prover, bridge, RPC, indexer, and explorer under an uptime SLA."},
+    {"role": "Rollup framework", "responsibility": "Provides the node and contract implementation (OP Stack, Orbit, CDK, ZK Stack) that defines the security model."},
+    {"role": "Data availability layer", "responsibility": "Ethereum blobs/calldata, Celestia, or a DAC, depending on the chain's DA mode."},
+    {"role": "Interop layer", "responsibility": "Superchain, AggLayer, or Elastic Chain, providing shared bridging and liquidity."}
+  ],
+  "use_cases": [
+    "App-specific chains with custom gas economics or a native token",
+    "Enterprises requiring compliant, private, or regionally hosted deployments",
+    "Games and high-volume consumer apps where execution cost dominates",
+    "Protocols migrating from a shared L2 to a chain they control without hiring an infra team"
+  ],
+  "benefits": [
+    "Time to production measured in weeks rather than years — the operational burden is the hard part, not the contracts.",
+    "Custom execution environments without reimplementing consensus, proving, and bridging.",
+    "Enterprise deployment options: multi-cloud, multi-region, hybrid, and private variants.",
+    "Framework upgrades are applied on a coordinated schedule and tested on testnet first.",
+    "Shared interop and liquidity from joining Superchain, AggLayer, or Elastic Chain."
+  ],
+  "tradeoffs": [
+    "Centralisation: a single vendor usually runs the sequencer and prover, which is a liveness and censorship dependency the customer cannot audit away.",
+    "Prover cost is real for ZK stacks — proving infrastructure scales with throughput and is the dominant operating expense.",
+    "Cost and complexity of a dedicated chain only pays off at sufficient volume; below that, a shared L2 is cheaper.",
+    "Vendor lock-in at the operational layer even when the framework is open source; migrating operators mid-chain is non-trivial.",
+    "The customer inherits framework-level risk (e.g. AnyTrust DAC assumptions in Orbit chains) whether or not they understand them.",
+    "Dedicated chains fragment liquidity and require users to bridge."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 6,
+    "scalability": 8,
+    "decentralization": 5,
+    "composability": 7,
+    "liquidity": 4,
+    "simplicity": 7,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Operator key compromise: a leaked sequencer or admin key allows arbitrary state manipulation until rotation.",
+    "Prover cartel / proof-generation stall: a ZK chain cannot finalize new batches if the prover goes offline, even though previously proven state roots remain valid.",
+    "DAC withholding in AnyTrust-style Orbit chains, where a colluding DAC forces the sequencer to fall back to posting full data onchain (Rollup mode), raising costs until the DAC cooperates or is reconstituted.",
+    "Vendor compromise: the operator's infrastructure is a single point of control over sequencing and (for ZK) proof generation.",
+    "Forced-inclusion absent: a hostile operator can censor transactions indefinitely with no L1 escape hatch.",
+    "Upgrade-time state corruption from a framework release applied under load rather than in a low-traffic window."
+  ],
+  "mitigations": [
+    "Keep admin and sequencer keys in an HSM or multisig controlled by the customer, not the operator.",
+    "Evaluate the framework's trust assumptions explicitly and document the DA mode choice in the chain's own risk disclosure.",
+    "Use a ZK stack where fast trust-minimized settlement matters more than proving cost, but require a forced-inclusion path for censorship-resistance — validity proofs do not stop a sequencer from ignoring transactions.",
+    "Insist on forced inclusion and an L1 escape hatch as contractual requirements.",
+    "Run framework upgrades on testnet first and deploy to mainnet in low-traffic windows.",
+    "Ensure the rollup contract is not behind an unrecoverable proxy admin — a governance path must exist to replace the operator.",
+    "Budget prover capacity for peak throughput, not average, or accept liveness risk."
+  ],
+  "audit_checklist": [
+    "Who holds the rollup contract admin key and the sequencer signing key, and is either multisig-controlled?",
+    "What is the DA mode and what trust assumption does it introduce?",
+    "Does the chain have a forced-inclusion path and a documented L1 escape hatch?",
+    "Is the framework version pinned, with a tested upgrade procedure and a rollback plan?",
+    "Who can pause the chain, and is that capability governance-controlled?",
+    "What happens to the chain if the RaaS operator is unavailable — is there a documented handover path?",
+    "Are prover/batcher capacity plans in place for expected peak traffic?"
+  ],
+  "related_patterns": ["optimistic-rollup", "zk-rollup", "validium", "sidechain-validator", "optimistic-bridge", "lock-mint-bridge"],
+  "design_principles": [
+    "Delegate operations, never ownership — the customer keeps keys, admin rights, and the ability to migrate.",
+    "Choose the framework for its security model, not just its performance.",
+    "Decouple execution customisation from infrastructure cost by picking a managed stack over building one.",
+    "Interoperability is a design goal: join the framework's shared layer rather than being an island."
+  ],
+  "best_practices": [
+    "Pick the stack by finality, cost, and decentralisation profile, then document the choice for users.",
+    "Use a dedicated chain only when volume justifies it; otherwise use a shared L2.",
+    "Verify key custody arrangement contractually before signing an RaaS agreement.",
+    "Test upgrade procedures on a testnet replica of production configuration.",
+    "Take advantage of interop (Superchain, AggLayer, Elastic Chain) for bridging and liquidity rather than building your own.",
+    "Run the sequencer/batcher with redundant infrastructure across regions and providers."
+  ],
+  "ecosystem": [
+    "OP Stack / Optimism Superchain",
+    "Arbitrum Nitro and Orbit chains",
+    "Polygon CDK and the AggLayer",
+    "zkSync ZK Stack (Boojum, EraVM) and Elastic Chain",
+    "Operators including Zeeve, Alchemy, Instanodes, Antier, TrueZK, and Gelato RaaS"
+  ],
+  "references": [
+    "Zeeve, Rollups-as-a-Service Platform, 2024 — https://www.zeeve.io/rollups/",
+    "Alchemy, ZK Rollup Guide: Zero-Knowledge, RaaS, Custom Blockchains, 2025 — https://www.alchemy.com/overviews/zk-rollup-complete-raas-guide",
+    "Instanodes, Rollup as a Service, 2025 — https://instanodes.io/solutions/rollup-as-a-service",
+    "TrueZK, Rollup as a Service documentation, 2025 — https://docs.truezk.com/docs/raas",
+    "Antier, Rollups as a Service provider overview, 2025 — https://www.antier.com/rollups-as-a-service-provider/"
+  ],
+  "version": "1.0.0"
+}

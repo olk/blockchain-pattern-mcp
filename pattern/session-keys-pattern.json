@@ -1,0 +1,112 @@
+{
+  "name": "session-keys-pattern",
+  "aliases": ["session-key", "permissions-system", "delegated-key", "smart-session"],
+  "category": "account-abstraction",
+  "layer": "wallet",
+  "context": "A dApp that needs twenty signatures for twenty actions has two bad options: ask the user to sign every time (friction, abandonment) or ask for the master key (catastrophe). Session keys solve this by splitting authority in two: the owner keeps the key that can change everything, and mints a second, temporary, narrowly scoped key that an application or agent can use within explicit limits. The owner signs once to grant a bounded permission; the session key then executes within those bounds and expires. It is the mechanism behind ERC-4337 session validators, ERC-7710 delegations, ZeroDev Kernel session keys, and Sequence smart sessions.",
+  "mechanism": "The owner authorises a permission set: each entry names a target contract, a function selector, per-argument conditions (EQUAL, GREATER_THAN, LESS_THAN, NOT_EQUAL…), a `valueLimit`, an operation type (call vs delegatecall), and optionally a `paymaster` requirement. The owner signs that permission set with EIP-712, binding chainId, the account address, and an expiry. The account stores the permission keyed by the session key's address; while `block.timestamp` is within the validity window, an operation signed by the session key is validated against the permission set on-chain and executed. Spend limits may be per-call caps or cumulative caps decremented on-chain across several calls, depending on the implementation. Session keys can be created in two directions — owner-generated and shared with the agent, or agent-generated where the agent holds the private key and the owner only signs a partial key, so the agent's private key never leaves the agent. Revocation is a first-class operation; if a session key is allowed to call `disable`, it can revoke itself.",
+  "invariants": [
+    "Every permission MUST be bound to the account address and chainId; an unbound permission can be replayed on another account or chain.",
+    "A session key's authority MUST be strictly less than or equal to the owner's, and MUST expire — an unexpiring session key is a permanently leaked authority.",
+    "Cumulative spend limits MUST be enforced on-chain and decremented before the operation executes, not trusted from the session key.",
+    "Permissions MUST be revocable independently of expiry; revocation takes effect on-chain from the revoking transaction, but cannot recall operations already signed or in a mempool.",
+    "A session key MUST NOT be able to modify its own permissions unless that ability is explicitly granted as a permission entry.",
+    "The owner MUST be able to identify and enumerate every active session key without reconstructing state off-chain."
+  ],
+  "participants": [
+    {"role": "Owner", "responsibility": "Holds the master key, signs the permission grant, and can revoke at any time."},
+    {"role": "Agent / dApp", "responsibility": "Holds the session key private key and submits operations within the permission set."},
+    {"role": "Account (smart wallet)", "responsibility": "Validates the session key against stored permissions on-chain and executes within them."},
+    {"role": "Permission validator module (ERC-7579)", "responsibility": "Implements the permission data structure, the revocation, and the self-revocation path."},
+    {"role": "Delegation manager (ERC-7710)", "responsibility": "Redeems delegations by verifying authority and calling the delegator."}
+  ],
+  "use_cases": [
+    "One-click trading in a game or DEX, where each action would otherwise need a wallet prompt",
+    "Automated execution by a server-side agent within a bounded spend cap",
+    "Grants for AI agents that may act on-chain under policy constraints",
+    "DApp sessions bound to a single origin, so the session is useless anywhere else",
+    "Shareable capability links that grant a specific, expiring permission"
+  ],
+  "benefits": [
+    "Users sign once instead of on every action, removing the dominant UX failure in on-chain applications.",
+    "The blast radius of a leaked session key is bounded by the permission set, not by the whole account.",
+    "Works for EOAs as well as smart accounts at the delegation layer — ERC-7710 permits EOA delegates — though the permissioned session-key validators themselves require a smart account (or EIP-7702-delegated EOA).",
+    "Composable with paymasters: a session key plus a paymaster gives a fully gasless, popup-free flow.",
+    "ERC-7715/7710 standardise how wallets grant permissions, so the pattern is no longer vendor-specific."
+  ],
+  "tradeoffs": [
+    "Two-key complexity changes the security model users must understand; a session key is still a live key.",
+    "Permissions must be modelled carefully — a `valueLimit` of 0 and a `target` of `address(0)` can still permit arbitrary calls, which is exactly the configuration an implementer gets wrong.",
+    "Revocation races with pending operations: a session key in flight can execute after the user believes they revoked.",
+    "Cumulative limits require correct decrement logic; an off-by-one in permission accounting is a direct fund loss.",
+    "A malicious agent can grief by submitting failing operations; without a paymaster requirement the agent can also set an arbitrarily high gas price and submit the operation itself to profit from the gas, draining the user's ETH.",
+    "Standards fragmentation: ERC-7710, ERC-7715, ERC-7679, and vendor session validators do not interoperate out of the box."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 7,
+    "scalability": 7,
+    "decentralization": 8,
+    "composability": 8,
+    "liquidity": 4,
+    "simplicity": 5,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Over-broad default permission: a session key created with no target restriction can call arbitrary contracts, defeating the point of the pattern.",
+    "Limit bypass via batching or delegatecall, where a permission that allows `call` to a router is reused to `delegatecall` arbitrary code.",
+    "Revocation race: an operation already signed and in the mempool executes after the revocation transaction.",
+    "Self-revocation denial: preventing the agent from revoking itself turns a compromised session key into a permanent liability.",
+    "Paymaster griefing: a malicious agent sets an arbitrarily high gas price on operations using the session key and submits them itself, draining the user's ETH.",
+    "Permission replay across accounts/chains when the EIP-712 domain is incomplete."
+  ],
+  "mitigations": [
+    "Always bind the grant to chainId and the account address in the EIP-712 domain.",
+    "Require the `paymaster` flag in session key permissions unless the agent is fully trusted, precisely to stop gas-price griefing.",
+    "Make permissions cumulative and decrement them in the validator before execution.",
+    "Support revocation from both the owner and the session key itself.",
+    "Restrict `operation` to `Call` by default; require an explicit permission entry before allowing `Delegatecall`.",
+    "Simulate delegation redemptions before submitting — dApps cannot trust a delegation that has not been simulated.",
+    "Enumerate active session keys in the account UI with expiry timestamps, not just an opaque list."
+  ],
+  "audit_checklist": [
+    "Is the grant bound to chainId, verifying contract (account), and a nonce?",
+    "Are defaults restrictive — is a session key created without explicit permissions actually able to do nothing?",
+    "Are `target`, `functionName`, per-argument conditions, and `valueLimit` all checked on-chain during validation?",
+    "Is `delegatecall` disallowed unless explicitly permitted?",
+    "Are cumulative limits decremented before execution, and are the arithmetic operations overflow-checked?",
+    "Can the session key revoke itself, and is it understood that revocation cannot recall operations already signed or in a mempool?",
+    "Is the paymaster requirement set for untrusted agents?",
+    "Is expiry enforced on-chain by `block.timestamp` comparison, not only by the off-chain service?"
+  ],
+  "related_patterns": ["erc4337", "paymaster-pattern", "user-operations-erc4337", "social-recovery-pattern", "erc6551-tba", "rainbowkit-pattern"],
+  "design_principles": [
+    "Least privilege by default: a session key should start with no authority and be widened explicitly.",
+    "Every grant must be time-bounded and revocable independently of the grant.",
+    "Separate authority from custody — the agent holds the key, the owner holds the policy.",
+    "Policy enforcement belongs on-chain; an off-chain permission service is a convenience, not the boundary."
+  ],
+  "best_practices": [
+    "Use ERC-7715 `wallet_requestExecutionPermissions` (formerly `wallet_grantPermissions`) for the grant UX and ERC-7710 for redemption where wallet support exists.",
+    "Use zeroDev Kernel's session key validator or Sequence's Smart Sessions rather than hand-rolling permission storage.",
+    "Always display the concrete permission (contract, function, cap, expiry) in human-readable form before the owner signs.",
+    "Include a total spend cap across all calls, not only a per-call cap.",
+    "Test that a session key cannot exceed its permission under any batching or call-ordering arrangement.",
+    "Document that a session key is a real key — advise a short expiry for untrusted apps."
+  ],
+  "ecosystem": [
+    "ERC-4337 with ERC-7579 validators as the substrate for session permissions",
+    "ERC-7710 Smart Contract Delegation and ERC-7715 wallet_grantPermissions",
+    "ZeroDev Kernel v2/v3 session key validators and the v3 permissions system",
+    "Sequence Smart Sessions (Implicit and Explicit) as a wallet-native implementation",
+    "MetaMask Smart Accounts Kit (Delegation Framework) with caveat enforcers"
+  ],
+  "references": [
+    "Ryan McPeck, Dan Finlay, Rob Dawson, Derek Chiang, ERC-7710: Smart Contract Delegation, 2024 — https://eips.ethereum.org/EIPS/eip-7710",
+    "Ethereum ERCs, ERC-7715: Request Permissions from Wallets (`wallet_requestExecutionPermissions`, formerly `wallet_grantPermissions`), 2024 — https://github.com/ethereum/ERCs/blob/master/ERCS/erc-7715.md",
+    "Sequence, Smart Sessions documentation, 2025 — https://docs.sequence.xyz/solutions/wallets/ecosystems/smart-sessions",
+    "ZeroDev, Session Keys documentation, 2025 — https://docs.zerodev.app/smart-accounts/permissions/session-keys",
+    "Vitalik Buterin, Yoav Weiss, Dror Tirosh, Shahaf Nacson, Alex Forshtat, Kristof Gazso, Tjaden Hess, ERC-4337: Account Abstraction Using Alt Mempool, 2021 — https://eips.ethereum.org/EIPS/eip-4337"
+  ],
+  "version": "1.0.0"
+}

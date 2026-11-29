@@ -1,0 +1,119 @@
+{
+  "name": "liquid-restaking-lrt",
+  "aliases": ["lrt", "restaking-token", "exchange-rate-restaking-token", "liquid-restaking-token"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "An LRT wraps a restaked ETH (or LST) position into a transferable, DeFi-composable token. Native restaking forces you to run a validator; liquid restaking was invented to remove that requirement for users who just want the yield, and it works by taking an already-liquid asset — an LST such as stETH, or wstETH, or plain ETH — depositing it into a restaking layer, delegating it to operators who run Actively Validated Services, and issuing an LRT whose exchange rate against the underlying rises as rewards accrue. The economics are simple to state and easy to get wrong: reward and risk stack on the same capital base. The holder gets base staking yield plus AVS operator fees plus DeFi side-yield; the holder simultaneously inherits base staking slashing plus each AVS's slashing conditions, on the same underlying ETH, and those slashing conditions are not independent. Renzo's ezETH depegged sharply in April 2024 under an airdrop-driven liquidity shock, which is the standard illustration that the peg is a market outcome the mechanism defends, not a constant.",
+  "mechanism": "Three contracts, as the reference architecture describes. The **deposit pool / vault** accepts LST or wETH, holds the pooled assets, and mints LRT shares: `LRT = deposit / assetsPerShare`, where `assetsPerShare = totalVaultAssets / totalLRTSupply`. A **strategy manager** delegates the restaked capital to one or more AVSs and manages allocation and reward accrual. A **coordinator / oracle** tracks accrued AVS rewards and slashing events and updates the exchange rate — often via a permissioned keeper set, because consensus-layer data is not available on the execution layer in real time. Because the token is exchange-rate-based rather than rebasing, `totalAssets()` is the single source of truth for value and the LRT token contract stays a plain ERC-20 (transfers, permits) with mint/burn restricted to the vault. Rewards are added to `totalAssets()`, so `assetsPerShare` rises and every holder's redeemable amount grows without any claim transaction — the compounding is automatic. Redemption is the mirror: burn LRT, receive underlying, but often through a queue (EigenLayer imposes a withdrawal delay; unbonding is ~7 days for LSTs, ~24 days for EIGEN) during which validator churn and AVS delegation cycles are settled. Fees stack in three layers — the underlying staking protocol fee, the AVS split between operator and restaking protocol, and the LRT protocol's own fee on aggregate yield — so the LRT holder receives materially less than the gross rate suggests (Ether.fi's eETH routes 90% of protocol revenue to stakers, 10% to treasury).",
+  "invariants": [
+    "The LRT must remain redeemable at (or near) the backing value: `totalAssets / totalSupply` must track the restaked position's value, and any divergence must be arbitrageable, not permanent.",
+    "Restaking slashing stacks on base staking slashing — the LRT's real exposure is the *union* of base-layer and every AVS's slashing conditions, not an average.",
+    "The exchange rate oracle must update often enough that a slashing event or large exit cannot leave `assetsPerShare` materially stale — a slow feed is a depeg vector the moment restaked positions move faster than the price feed.",
+    "A queued withdrawal must be redeemable at a value the holder can bear; if the unbonding window exceeds market tolerance, the LRT trades below backing and that gap is not a bug but a liquidity cost.",
+    "Slashing must be applied to the exchange rate proportionally to all holders, not selectively — a haircut applied to late redeemers only transfers loss between holders.",
+    "Operator bonds must be slashed before LRT principal, so LRT holders absorb residual loss only after the bond is exhausted.",
+    "The token must not accrue reward while silently changing the total backing — rewards are added to `totalAssets`, never minted as new unbacked supply."
+  ],
+  "participants": [
+    {"role": "LRT holder", "responsibility": "Deposits LST/ETH, receives exchange-rate-bearing LRT; earns base + AVS yield and bears combined slashing and depeg risk."},
+    {"role": "Vault / deposit pool", "responsibility": "Holds pooled assets, mints/burns LRT at the current exchange rate, and is the single source of truth for `totalAssets`."},
+    {"role": "Strategy manager", "responsibility": "Delegates the restaked capital to AVSs, manages allocation, and handles AVS reward and slashing events."},
+    {"role": "Operator", "responsibility": "Runs the AVS software under delegated stake, is paid operator fees, and has delegated stake slashable by the AVS."},
+    {"role": "AVS", "responsibility": "Defines its own slashing conditions, verifies tasks, and pays operator fees; independently sets the price of security via supply and demand."},
+    {"role": "Exchange-rate oracle / keeper", "responsibility": "Reports consensus-layer and AVS state and updates `assetsPerShare`; a liveness and security dependency for the whole protocol."}
+  ],
+  "use_cases": [
+    "Earning base staking yield plus AVS rewards without running a validator or locking into an exit queue.",
+    "Using restaked ETH as DeFi collateral (the main reason LRTs exist beyond yield).",
+    "Restaking exposure for protocols that want economic security from restaked capital rather than their own token.",
+    "Leveraged loop strategies that restake, lend, and re-deposit — high leverage on top of a peg that must not break."
+  ],
+  "benefits": [
+    "Removes the operational and capital barrier to restaking: no validator key management, no 32 ETH lockup, no node operations.",
+    "Combines base staking yield and AVS operator fees on one position, and adds DeFi side-yield on top.",
+    "Exchange-rate design keeps the token a plain, composable ERC-20 (unlike rebasing LSTs, which most DEXs and lending markets do not support).",
+    "Automatic compounding — no claim transaction, the rate just rises.",
+    "Queued redemption with a defined unbonding window preserves protocol solvency even when the LRT trades below backing."
+  ],
+  "tradeoffs": [
+    "Yield stacks, so risk stacks: the holder is exposed to base-layer slashing and every AVS's slashing conditions simultaneously, on the same ETH, and these are correlated in practice (a shared validator-client bug can trigger slashing across multiple AVSes).",
+    "The independence assumption fails — designs that model AVS slashing as independent and uncorrelated systematically under-price correlated slashing.",
+    "Depeg is the shared failure mode with LSTs: a long redemption queue or a restaked position that cannot unwind quickly leaves holders selling below backing into thin liquidity (ezETH, April 2024).",
+    "Stacked leverage on LRT collateral creates a cascade risk: leveraged positions liquidate into falling LRT price, further depleting liquidity.",
+    "Three fee layers mean the holder receives materially less yield than the headline rate, and the split between operators, treasury, and holders determines whether the slashing reserve is fundable.",
+    "Oracle liveness and freshness: the exchange rate depends on off-chain-reported consensus/AVS state; a slow or single-source feed is a direct depeg and manipulation vector.",
+    "The restaking base layer (EigenLayer) imposes a withdrawal delay as a security measure for vulnerability disclosure, so LRT liquidity is structurally gated on an unbonding window (~7 days for LSTs).",
+    "The LRT cannot be safe if the LST underneath it is not — the stack inherits the base layer's centralisation and slashing profile."
+  ],
+  "quality_attributes": {
+    "security": 4,
+    "cost_efficiency": 7,
+    "scalability": 6,
+    "decentralization": 5,
+    "composability": 8,
+    "liquidity": 6,
+    "simplicity": 4,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Correlated slashing: one validator-client bug or coordinated exploit across multiple AVSes slashes the same capital several times, and losses compound exactly when liquidity is thinnest.",
+    "Oracle lag / exchange-rate manipulation: a slow `assetsPerShare` update lets the market price diverge from backing; a keeper-set rate can be pushed or simply go stale during an event.",
+    "Cascading liquidation: LRT used as leveraged collateral liquidates into a falling LRT price, feeding back into more liquidations.",
+    "Liquidity evaporation: redemption queue plus thin LRT markets collide as holders rush to exit — the ezETH April 2024 shock is the canonical case.",
+    "Underlying-LST depeg propagation: if the base LST (e.g. stETH/wstETH) depegs or suffers a slashing, the LRT inherits it amplified by its own leverage and queue.",
+    "Reward-fee extraction / griefing: if reward accrual is permissioned and manipulable, a malicious or compromised keeper can inflate `totalAssets` temporarily and mint cheap LRT against it.",
+    "Withdrawal-queue griefing: an attacker floods the unbonding queue, delaying legitimate exits and widening the market/backing gap.",
+    "Operator bond insufficiency: if the bond is smaller than the slashable exposure, LRT principal absorbs the shortfall — the exact mechanism the bond is meant to prevent."
+  ],
+  "mitigations": [
+    "Size the insurance/slashing reserve to the *correlated* worst case (multiple AVSes slashed at once), not to per-AVS independent probabilities.",
+    "Cap the maximum slashable percentage per AVS exposure so a single service cannot wipe the position.",
+    "Slash operator bonds before LRT principal; require bonds sized to the operator's slashable allocations.",
+    "Use a fast, multi-source, deviation-bounded exchange-rate oracle with freshness checks, and reverts on a stale rate for mint/burn.",
+    "Model correlated slashing explicitly in stress tests (a single bad event slashing several AVSes at once), not each protocol in isolation.",
+    "Provide a liquid secondary market and a bounded arbitrage band so the LRT price is pulled back toward backing (the same create/redeem discipline as an ETF tracking NAV).",
+    "Queue redemptions with a published unbonding window and keep LRT liquidity (AMM depth) sufficient for the expected exit rate without forcing large unbondings.",
+    "Enforce slippage bounds and pause minting during slashing events so the protocol is not drained into a falling rate."
+  ],
+  "audit_checklist": [
+    "Is `assetsPerShare` computed from internal total assets (across all strategies), and is the freshness/staleness of that total enforced?",
+    "Does the exchange-rate update handle AVS rewards AND slashing events, or only rewards? Slashing must reduce totalAssets.",
+    "Is slashing applied proportionally to all holders via the exchange rate, not selectively at redemption?",
+    "Are operator bonds sized to slashable allocations and slashed before LRT principal?",
+    "Is there an insurance reserve, and is it sized to the *correlated* multi-AVS slashing case?",
+    "Is the redemption queue bounded and published, and is secondary liquidity sufficient to absorb the exit rate without a forced unbonding?",
+    "Are all mint/burn/redeem paths subject to slippage bounds, and is minting pausable during a slashing event?",
+    "Do the three fee layers reconcile to the advertised net yield, and is the fee split fundable (does it leave enough for the reserve)?",
+    "If the LRT is used as collateral elsewhere, is the combined leverage stress-tested for cascading liquidation?"
+  ],
+  "related_patterns": ["native-restaking-eigenlayer", "erc4626-vault", "staking-rewards", "over-collateralized-lending", "hybrid-stablecoin-frax"],
+  "design_principles": [
+    "Reward stacking implies risk stacking — design the slashing reserve and stress tests before designing the yield loop.",
+    "Exchange-rate tokens (not rebasing) preserve DeFi composability; most DEXs and lending markets reject rebasing balances.",
+    "Keep `totalAssets` as the single source of truth and make the token contract a thin ERC-20 with mint/burn restricted to the vault.",
+    "Correlated slashing, not independent per-AVS slashing, is the correct stress case.",
+    "The peg is defended by arbitrage against a liquid redemption path; a long queue is a structural liquidity cost, not a bug."
+  ],
+  "best_practices": [
+    "Decompose yield into base staking + AVS fees + DeFi side-yield and price the combined slashing exposure that sits underneath.",
+    "Stress-test the correlated-slashing scenario (one event slashing several AVSes at once) as the primary case.",
+    "Use a fast, deviation-bounded, multi-source exchange-rate oracle with a stale-rate revert on mint/burn.",
+    "Slash operator bonds before LRT principal and fund an insurance reserve sized to correlated loss.",
+    "Keep the withdrawal queue bounded and maintain secondary liquidity so the exit rate does not force large unbondings.",
+    "Treat the LRT as a stacked-risk instrument before treating it as a yield product."
+  ],
+  "ecosystem": [
+    "Ether.fi (eETH: 90% of protocol revenue to stakers, 10% to treasury; a reference fee split)",
+    "Renzo (ezETH — April 2024 airdrop-driven depeg, the canonical LRT liquidity-shock case)",
+    "Lido (wstETH as the LST substrate that most LRTs restake)",
+    "Jito, Coinbase cbETH, and Frax frxETH as LST/LRT variants; the general vault+strategy+exchange-rate architecture (Rocket Pool-style operator bonds applied to restaking)"
+  ],
+  "references": [
+    "arXiv, SoK: Liquid Staking Tokens (LSTs) and Emerging Trends in Restaking (LRTs, token models, correlated depeg), 2024 — https://arxiv.org/html/2404.00644",
+    "Tokenomics.net, LRT Tokenomics: The Three-Layer Model (stacked yield/slashing, correlated slashing, DeFi legibility), 2026 — https://www.tokenomics.net/guides/lrt-tokenomics/",
+    "Tokenomics.net, LRT Tokenomics: Mechanism Design for Liquid Restaking Protocols (fee layers, operator bonds, insurance reserve, AVS slashing caps), 2026 — https://www.tokenomics.net/blog/lrt-tokenomics/",
+    "Lido, Lido Contracts (rebase model, shares, oracle report, totalPooledEther — the LST base layer), 2024 — https://docs.lido.fi/contracts/lido",
+    "ChainScore Labs, How to Build a Liquid Restaking Token (LRT) System (vault + strategy manager + exchange-rate oracle), 2024 — https://chainscorelabs.com/guides/smart-contract-development/restaking-and-eigenlayer-smart-contracts/launching-a-liquid-restaking-token-lrt-system"
+  ],
+  "version": "1.0.0"
+}

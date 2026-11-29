@@ -1,0 +1,132 @@
+{
+  "name": "ipfs-storage",
+  "aliases": ["content-addressed-storage", "cid-pinning", "offchain-metadata", "ipfs-metadata-uri", "content-addressing"],
+  "category": "storage",
+  "layer": "storage",
+  "context": "A token or contract that needs to reference something larger than a word cannot store it on-chain, so it stores a content address instead. The content itself goes on IPFS, a content-addressed distributed file system: adding a file produces a CID — a multihash plus codec information — and the CID is derived from the content, so the same content added anywhere yields the same CID and any tampering changes the CID. On-chain you store `ipfs://<cid>` (or the bare CIDv1 in base32) and the link is tamper-evident forever, because a different document has a different address. The pattern's hard edge is availability, not identity: IPFS aggressively garbage-collects unpinned objects when a node fills up, so persistence is an operational commitment (pin your own nodes, run IPFS Cluster, or pay a remote pinning service such as Pinata or Filebase via the Pinning Service API). Mutability gets a second layer: IPNS records, self-certifying mutable pointers signed by a key pair, so you publish one name and update what it points at.",
+  "mechanism": "Adding a file chunks it into blocks (typically 256 KiB–1 MiB), organises the blocks into a DAG, wraps the structure in a codec (UnixFS/dag-pb, dag-cbor, raw), and hashes the root block — the CID is that multihash plus the codec metadata. Because a CID is derived from structure as well as bytes, two identical files can have different CIDs if chunking or DAG layout differs, which is why CID profiles matter when you need reproducibility. Storage nodes cache whatever you fetch, but those copies are temporary: pinning tells a node the object must survive garbage collection, and pinning comes in direct, recursive, and indirect forms (objects added with `ipfs add` are recursively pinned by default). Remote pinning services speak the Pinning Service API so the same client code can pin to any of them without vendor lock-in, and because addressing is by content rather than location you can move between pinning providers or bring your own infrastructure as you grow. For mutation, an IPNS name is the multihash of a libp2p public key; an IPNS record contains the target path, a sequence number, an expiry, and a signature by the corresponding private key. DHT peers keep records for at most 48 hours regardless of the record's own validity field, so publishers must re-publish inside that window (Kubo defaults to every 4 hours) or the name stops resolving; IPNS over pubsub adds a persistence layer with its own rebroadcast cadence instead. Resolution of an IPNS name through a gateway is trusted: you delegate path resolution to the gateway without any way to verify the returned record's authenticity — whereas a plain `/ipfs/<cid>` fetch stays verifiable because the client can rehash the blocks against the CID.",
+  "invariants": [
+    "A CID is derived from the content — the same bytes with the same chunking and codec always produce the same CID, so a link is tamper-evident.",
+    "Object availability is not implied by a CID: unpinned objects are eligible for garbage collection and will disappear from a node without warning.",
+    "An IPNS name resolves only to a record whose signature verifies against the embedded public key; resolution must fail on the first verification error.",
+    "IPNS record sequence numbers must increase so the newest record wins; out-of-order publication reverts to a stale pointer.",
+    "IPNS records expire — the validity/lifetime field trades consistency (short validity, frequent republication) against availability (long validity, more dependence on the key holder).",
+    "A gateway's answer is trusted; path resolution through a gateway delegates authenticity checking to that gateway unless the record is verified client-side."
+  ],
+  "participants": [
+    {"role": "Publisher / token contract", "responsibility": "Adds content, obtains the CID, and stores `ipfs://<cid>` on-chain — or updates an IPNS name when the content is meant to change."},
+    {"role": "IPFS node operator", "responsibility": "Serves and caches blocks, and must pin what the application depends on or garbage-collect it."},
+    {"role": "Remote pinning service (Pinata, Filebase, own cluster)", "responsibility": "Holds a durable, redundant copy so availability survives the publisher's own infrastructure."},
+    {"role": "Gateway / retrieval client", "responsibility": "Resolves `ipfs://` or `/ipns/` to content; may also resolve IPNS records and is trusted for that resolution."},
+    {"role": "IPNS key holder", "responsibility": "Signs and republishes pointer records; loses the name if the key is lost, since the name is the hash of the public key."}
+  ],
+  "use_cases": [
+    "NFT metadata JSON and media linked from the token contract via `ipfs://<cidv1>` rather than an HTTP gateway URL",
+    "Off-chain data that contracts reference: documents, images, datasets, configuration, audit reports",
+    "Decentralised website and application hosting where the deployment artifact must stay fetchable",
+    "Governance proposal bodies stored as a CID inside the signed proposal envelope (Snapshot does this)",
+    "Mutable collections via IPNS, so users keep one address while the underlying document is republished"
+  ],
+  "avoid_when": [
+    "The content must be mutable and the consumer cannot resolve IPNS or follow a pointer — every edit produces a new CID",
+    "You need deletion or a right to be forgotten — content addressing and replication make removal a best-effort exercise, not a guarantee",
+    "The data must be confidential — a CID is public the moment it is published, and content addressed data is retrievable by anyone who has it",
+    "You cannot commit to paying for or operating a pinning service, because unpinned data has no availability guarantee at all",
+    "You need writes or mutable state — IPFS is a content-addressed file store, not a database; put a database on top instead"
+  ],
+  "anti_patterns": [
+    "Storing `https://<gateway>/ipfs/<cid>` in token metadata instead of the `ipfs://` URI, which pins the design to one gateway vendor",
+    "Adding content and assuming it will persist — without pinning it is garbage-collected as soon as the node fills up",
+    "Using CIDv0 where CIDv1 base32 is expected, or relying on CIDs without a documented CID profile so identical content yields different addresses",
+    "Treating a file hash as a CID — a Multihash is the hash of the root block, not of the file's bytes, so SHA file checksums will not match except for single-block raw leaves",
+    "Putting mutable content directly on IPFS and republishing a new CID to users on every change, rather than an IPNS pointer",
+    "Using DNSLink or a gateway-hosted mutable path and calling it content-addressed — the pointer itself then becomes the trusted, mutable part"
+  ],
+  "known_attacks": [
+    "Pharming the mutable pointer — if consumers follow an IPNS name rather than a fixed CID, whoever holds the key can repoint it at entirely different content, and the CID link gives no protection",
+    "Silent data loss from unpinned objects — GC removes blocks that no local consumer asks for, so a token's metadata becomes unresolvable with no on-chain signal",
+    "Pinning-service withdrawal — a hosted pinning service can be shut down or de-pinned, and if nothing else holds the object the data is gone",
+    "Gateway substitution — resolution via a trusted gateway lets that gateway serve substituted content; the client has no way to verify a path answer it did not sign",
+    "IPNS key loss — the name is the hash of the public key, so a lost private key makes the name permanently unresolvable and un-updatable",
+    "Stale IPNS records — if republication stops, a previously working pointer resolves to nothing, and on-chain links pointing at the name break without any transaction"
+  ],
+  "mitigations": [
+    "Use `ipfs://` URIs in token metadata and keep gateway URLs as a presentation-layer convenience, so the canonical link is gateway-independent",
+    "Pin everything the application depends on, via your own IPFS Cluster or at least two independent remote pinning services",
+    "Pin mutable pointers too and republish IPNS records on a schedule well inside the validity window",
+    "Verify IPNS record signatures client-side rather than trusting gateway path resolution",
+    "Adopt a documented CID profile (chunk size, DAG layout, codec, CID version, multibase) so CIDs are reproducible across tools",
+    "For critical data, keep a second independent copy (e.g. Arweave) so a single storage failure is not a permanent loss"
+  ],
+  "audit_checklist": [
+    "Does the on-chain metadata use `ipfs://` URIs rather than a single vendor's gateway URL?",
+    "Is every CID the token depends on actually pinned, and by how many independent operators?",
+    "Is the CID version, codec and multibase documented, so links are reproducible?",
+    "If an IPNS name is used, who holds the key, and who republishes the record on what schedule?",
+    "Are IPNS signatures verified client-side, or is resolution delegated to a trusted gateway?",
+    "Is mutable content behind a pointer rather than republished as new CIDs to every consumer?",
+    "Does anything sensitive or erasable get written here by mistake?"
+  ],
+  "related_patterns": ["eternal-storage-pattern", "snapshot-governance", "erc721", "erc1155", "ipfs-gateway-fallback", "arweave-permanent"],
+  "design_principles": [
+    "Content addressing makes identity tamper-evident — a changed document is a different address, forever",
+    "Identity is not availability — a CID proves what the content is, never that anyone still has it; pinning is the availability commitment and it is separate",
+    "Use gateway-independent links in state, and gateway URLs only in presentation",
+    "Mutability needs an indirection layer — IPNS gives you a signed pointer that preserves content addressing underneath",
+    "Reproducibility requires a documented CID profile, since chunking and codec are part of the address"
+  ],
+  "best_practices": [
+    "Store `ipfs://<cidv1-base32>` on-chain; convert to a gateway URL in the UI only",
+    "Pin all referenced CIDs, ideally with IPFS Cluster or a redundant pinning service, and never rely on a single provider",
+    "Create the metadata only after the media assets are uploaded, so the CIDs are known",
+    "Use a fixed CID profile across your pipeline so identical content always yields identical CIDs",
+    "For anything that changes, publish an IPNS pointer and republish it well inside its validity window",
+    "Keep a second, independently operated copy of anything whose loss would be unrecoverable"
+  ],
+  "ecosystem": [
+    "IPFS Docs, Content Identifiers (CIDs) — multihash, multiformats, chunking, codecs, CIDv0/v1 — https://docs.ipfs.tech/concepts/content-addressing/",
+    "IPFS Docs, Pin files — direct/recursive/indirect pinning and the Pinning Service API, https://docs.ipfs.tech/how-to/pin-files/",
+    "IPFS Docs, IPNS (InterPlanetary Name System) — self-certifying mutable pointers, https://docs.ipfs.tech/concepts/ipns/",
+    "IPFS Specs, IPNS Record and Protocol — IpnsEntry structure, signature verification, sequence numbers, https://specs.ipfs.tech/ipns/ipns-record/",
+    "IPFS Docs, Best Practices for Storing NFT Data using IPFS — `ipfs://` URIs and persistence, https://docs.ipfs.tech/how-to/best-practices-for-nft-data/",
+    "Pinata and Filebase — remote pinning services implementing the IPFS Pinning Service API"
+  ],
+  "benefits": [
+    "Tamper-evident by construction: the link on-chain cannot be silently redirected to different content without changing the address",
+    "Gateway-independent — because addressing is by content and not by location, you can switch pinning providers or bring your own infrastructure without touching the on-chain link",
+    "Cheap: the full document lives off-chain and the chain stores only a short CID",
+    "Dedup is automatic — identical content added anywhere produces the same CID and can be served from any node that has it",
+    "Pinning decouples durability from the publisher, so data survives the original uploader's infrastructure",
+    "IPNS adds verifiable mutability without giving up content addressing underneath",
+    "Retrieval is distributed — users fetching content keep local copies, spreading load rather than concentrating it"
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 9,
+    "scalability": 9,
+    "decentralization": 7,
+    "composability": 8,
+    "liquidity": 3,
+    "simplicity": 8,
+    "privacy": 2
+  },
+  "tradeoffs": [
+    "Availability is a separate, operational commitment — a CID guarantees identity and nothing about continued existence; unpinned data is garbage-collected silently",
+    "Immutability is the point and also the constraint — every edit is a new CID, so mutable collections need an extra pointer layer",
+    "IPNS introduces a mutable, key-controlled surface that the content addressing was specifically designed to remove",
+    "IPNS records expire and must be republished inside the 48-hour DHT retention window (Kubo republishes every 4 hours by default), so a pointer is a recurring obligation, not a one-time write",
+    "Gateway path resolution is trusted — you delegate authenticity of the answer to the gateway unless you verify records client-side",
+    "Pinning costs money and creates a provider dependency, which trades the vendor lock-in of a gateway URL for a smaller but real one",
+    "Public by construction: anything published is retrievable by anyone who has the CID, which is disqualifying for confidential data",
+    "CIDs are not reproducible unless chunking, DAG layout, codec and version are all pinned by policy"
+  ],
+  "references": [
+    "IPFS Docs, Content Identifiers (CIDs) — chunking, DAG structuring, codecs, multihash/multicodec/multibase, CIDv0 vs v1, https://docs.ipfs.tech/concepts/content-addressing/",
+    "IPFS Docs, Pin files — direct/recursive/indirect pinning, garbage collection, IPFS Pinning Service API, https://docs.ipfs.tech/how-to/pin-files/",
+    "IPFS Docs, IPNS (InterPlanetary Name System) — self-certifying mutable pointers, DHT vs PubSub routing, validity trade-off, https://docs.ipfs.tech/concepts/ipns/",
+    "IPFS Specs, IPNS Record and Protocol — IpnsEntry protobuf, signature verification requirements, sequence numbers, https://specs.ipfs.tech/ipns/ipns-record/",
+    "IPFS Docs, Best Practices for Storing NFT Data using IPFS — `ipfs://` URIs, CIDv1 base32, metadata ordering, persistence, https://docs.ipfs.tech/how-to/best-practices-for-nft-data/",
+    "IPFS Docs, Immutability — immutable building blocks and the mutable-pointer construction, https://docs.ipfs.tech/concepts/immutability/"
+  ],
+  "version": "1.0.0"
+}

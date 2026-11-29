@@ -1,0 +1,111 @@
+{
+  "name": "zkstark-pattern",
+  "aliases": ["stark", "zk-stark", "transparent-proof"],
+  "category": "privacy",
+  "layer": "execution",
+  "context": "A zk-SNARK buys compact proofs and fast verification at the price of a trusted setup — a secret whose leakage silently enables forgery, requiring a multi-party ceremony per circuit and creating a governance and operational burden. STARKs remove that price. They use hash-based commitments (Merkle trees over field elements) and public randomness for verifier queries, so there is no secret, no ceremony, and no participant who can betray the system. What they cost instead is proof size: STARK proofs are far larger than SNARK proofs, which matters when the verifier is an L1 contract paying gas per byte.",
+  "mechanism": "The prover's execution trace (the AIR — algebraic intermediate representation — of registers, constraint evaluations, and composition polynomials) is committed with a Merkle tree. The verifier samples a few query indices using public randomness and checks consistency between the trace and the composition polynomial at those points. That sampling alone is not sound, so FRI (Fast Reed-Solomon Interactive Oracle Proof of Proximity) tests whether the committed data really is evaluations of low-degree polynomials: each round halves the degree by folding the two halves of the polynomial with a random challenge and committing to the result, with the verifier checking that each layer follows consistently from the previous one, until a constant-degree polynomial remains. Fiat-Shamir turns the interactive protocol non-interactive. Soundness is roughly 2^-λ, achieved by making λ/k queries with a blowup factor of 2^k. Scalability comes from the asymptotics: prover arithmetic is quasi-linear in the trace length with small constants and no per-gate elliptic-curve work, and verifier arithmetic is logarithmic.",
+  "invariants": [
+    "No secret parameter may exist that, if known, permits forging a proof — this is the defining property and the reason to choose STARKs over SNARKs.",
+    "The AIR must fully constrain the computation, including the correct field, so that a valid low-degree trace implies correct execution.",
+    "The verifier must derive its query indices from public randomness over the prover's transcript (Fiat-Shamir), not from values the prover chose.",
+    "FRI layer reduction must be verified for consistency between layers, not just that each layer is committed.",
+    "The query count and blowup factor must be configured so soundness error is at or below the target 2^-λ."
+  ],
+  "participants": [
+    {"role": "Prover", "responsibility": "Builds the execution trace, runs the prover, commits with Merkle trees, and produces the FRI layers."},
+    {"role": "Verifier", "responsibility": "Derives query indices via Fiat-Shamir, samples the trace and FRI layers, and accepts or rejects."},
+    {"role": "L1 verifier contract", "responsibility": "Checks the STARK on-chain (through the STARK verifier), which costs more gas than a Groth16 check."},
+    {"role": "Circuit / AIR designer", "responsibility": "Defines the registers and constraints that the trace must satisfy."},
+    {"role": "Hash function designer", "responsibility": "Chooses a STARK-friendly hash (Rescue in ethSTARK) that is cheap to arithmetise in the field."}
+  ],
+  "use_cases": [
+    "Validity proofs for ZK rollups where avoiding a per-circuit ceremony is a design priority",
+    "Post-quantum-oriented systems, since the hash-based commitments and FRI are not broken by a quantum adversary in the same way pairings are",
+    "Proving large computations where prover time dominates (STARK prover time grows quasi-linearly with witness size, so large batches amortise well)",
+    "Starknet's validity rollups and StarkEx, both of which use STARKs",
+    "Applications that want transparent verifiability: anyone can check a proof with no setup artifacts to trust"
+  ],
+  "benefits": [
+    "No trusted setup: no ceremony, no toxic waste, no governance around contributor lists.",
+    "Scalable prover: proving time is quasi-linear in witness size with small constants and no per-gate elliptic-curve work, so large batches amortise well.",
+    "Verifier arithmetic is logarithmic in the trace size — verification cost grows very slowly with computation.",
+    "Plausibly post-quantum secure, which matters for long-lived systems.",
+    "Hash-based commitments mean the security reduces to collision resistance of the chosen hash, which is simpler to reason about than pairing assumptions."
+  ],
+  "tradeoffs": [
+    "Proofs are substantially larger than Groth16's — ZK-STARKs were noted as roughly 1000x longer in early implementations — so on-chain verification gas is higher.",
+    "No succinctness in the strict sense: verifier arithmetic is logarithmic, not constant, so proofs do not fully compress.",
+    "The AIR is a difficult artefact to write and to audit; constraint completeness is the dominant correctness risk.",
+    "STARK-friendly hash functions must be arithmetised in the prime field, which constrains hash design and costs extra constraints.",
+    "STARKs on their own are not sufficiently succinct for direct on-chain verification in many systems, so production chains often use STARKs internally and wrap them in a SNARK (as Polygon zkEVM does).",
+    "Fewer production deployments and a smaller tooling ecosystem than Groth16."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 6,
+    "scalability": 9,
+    "decentralization": 8,
+    "composability": 7,
+    "liquidity": 5,
+    "simplicity": 4,
+    "privacy": 9
+  },
+  "known_attacks": [
+    "Incomplete AIR constraints allowing an invalid execution trace to satisfy all stated constraints and pass the proof.",
+    "FRI soundness failure if the number of queries is too low for the blowup factor, letting a prover commit to a non-low-degree polynomial.",
+    "Too few FRI queries or a misconfigured `fri_step_sizes` dropping soundness below the target level (or excessive queries bloating proofs and gas).",
+    "Hash-function weakness in a custom STARK-friendly hash, collapsing the Merkle commitment assumption.",
+    "Fiat-Shamir domain-separation failure allowing a prover to predict the verifier's query indices.",
+    "On-chain gas griefing: proof size variance between blocks makes verification cost unpredictable."
+  ],
+  "mitigations": [
+    "Audit the AIR against the intended computation and confirm every register is constrained, including field membership.",
+    "Configure query count and blowup to hit the target soundness (roughly λ/k queries at blowup 2^k), and treat the parameters as security-critical.",
+    "Use a reviewed STARK-friendly hash (Rescue as specified in ethSTARK) rather than a bespoke construction.",
+    "Domain-separate the Fiat-Shamir seed over the full prover transcript before any query index is derived.",
+    "Verify FRI layer consistency between layers, not only the terminal layer's degree.",
+    "Where on-chain gas is the binding constraint, wrap the STARK in a SNARK (STARK-in-SNARK) as Polygon zkEVM does.",
+    "Track the StarkWare/STARKnet verifier specifications as the security baseline for any custom deployment."
+  ],
+  "audit_checklist": [
+    "Is every AIR register constrained, including that all values come from the base field?",
+    "Are query indices derived from a Fiat-Shamir hash of the entire prover transcript?",
+    "Is the query count and blowup factor chosen to reach the intended soundness error?",
+    "Is the STARK-friendly hash a reviewed construction rather than a bespoke one?",
+    "Is consistency between FRI layers verified, not just the final layer?",
+    "Is the proof size bounded, and is the on-chain verifier gas accounted for in the protocol's cost model?",
+    "Is the STARK wrapped in a SNARK where on-chain verification cost would otherwise dominate?",
+    "Are the verifier's security assumptions documented in the random oracle / IOP model?"
+  ],
+  "related_patterns": ["zksnark-groth16", "plonk-pattern", "zk-rollup", "validium"],
+  "design_principles": [
+    "Transparency over ceremony: no secret parameter is a stronger guarantee than a well-run multi-party one.",
+    "Sample widely, test structure rigorously — random queries plus a real low-degree test (FRI) is what makes the proof sound.",
+    "Prover cost scales with the computation; verifier cost scales logarithmically — put the expensive side where it repeats less.",
+    "The AIR is the specification; an unconstrained register is an unproven claim."
+  ],
+  "best_practices": [
+    "Use the ethSTARK documentation and the Starknet verifier spec as your implementation reference.",
+    "Write the AIR and have it reviewed independently of the surrounding application contract.",
+    "Tune `fri_step_sizes` and query counts deliberately; skipping FRI layers trades Merkle trees for larger decommitments.",
+    "Use StarkWare's production configurations (StarkEx, Starknet) as the reference rather than a from-scratch STARK.",
+    "Wrap STARKs in a SNARK when on-chain verification gas would otherwise dominate the economics.",
+    "Treat the STARK-friendly hash (Rescue) as part of the security boundary and pin its parameters."
+  ],
+  "ecosystem": [
+    "StarkWare StarkEx and Starknet as the primary production STARK deployments",
+    "ethSTARK (StarkWare, Ethereum Foundation grant) with the Rescue hash family",
+    "Starknet's FRI verifier specification as the de facto standard for FRI-PCS parameters",
+    "Polygon zkEVM's PIL-STARK with STARK proofs wrapped by a SNARK for on-chain verification",
+    "libSTARK as the research reference implementation from the original STARK papers"
+  ],
+  "references": [
+    "Eli Ben-Sasson, Iddo Bentov, Yinon Horesh, Michael Riabzev, Scalable, Transparent, and Post-Quantum Secure Computational Integrity, 2018 — https://eprint.iacr.org/2018/046.pdf",
+    "Eli Ben-Sasson, Iddo Bentov, Yinon Horesh, Michael Riabzev, Scalable Zero Knowledge with No Trusted Setup (libSTARK), CRYPTO 2019 — https://iacr.org/archive/crypto2019/116940201/116940201.pdf",
+    "StarkWare, ethSTARK Documentation v1.2, 2021 — https://eprint.iacr.org/2021/582.pdf",
+    "Polygon Labs, Everything You Wanted to Know About Polygon zkEVM's Prover (PIL-STARK wrapped in a SNARK for on-chain verification), 2023 — https://polygon.technology/blog/everything-you-wanted-to-know-about-polygon-zkevms-prover-but-were-too-afraid-to-ask",
+    "zkSecurity, Starknet FRI Verifier specification, 2024 — https://zksecurity.github.io/RFCs/rfcs/starknet/fri.html"
+  ],
+  "version": "1.0.0"
+}

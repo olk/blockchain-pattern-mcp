@@ -1,0 +1,120 @@
+{
+  "name": "calldata-over-memory",
+  "aliases": ["calldata-params", "calldata-slice", "skip-abi-decode-copy", "calldata-read-path"],
+  "category": "developer-tooling",
+  "layer": "execution",
+  "context": "An `external` Solidity function whose parameter is declared `memory` forces the ABI decoder to copy the entire argument out of calldata into memory before your function body runs, even if your body only reads the argument once. The copy is not free and not free of instructions: the decoder emits a per-element loop doing `mstore(dst, calldataload(src))` plus pointer arithmetic and a bounds check, and the compiler can also choose to expand memory, which has a quadratic component. The same argument declared `calldata` is read in place with `calldatacopy`/`calldataload` and never materialised as a memory array. This is a data-location choice, not a storage choice: it only affects how a parameter is read within a single call, not where data lives across transactions. It is the single highest-leverage Solidity gas fix for array- and bytes-heavy external functions — airdrops, batch swaps, multicalls, order books — and it is also the enabling trick for run-length-compressed calldata dispatched through `fallback`.",
+  "mechanism": "Declaring the parameter `calldata` gives you a (offset, length) pair into the call's input buffer instead of a freshly allocated memory array. Element access becomes `calldataload(add(offset, mul(i, 32)))`, each `calldataload` costing 3 gas (`G_verylow`), and there is no memory expansion and no per-iteration `mstore`. The ABI decode for a `calldata` parameter is a validation pass over the buffer rather than a materialisation. The gap is not marginal: Code 423n4 filed the same gas finding against two separate audits (Mellow, NFTX) and it was classified G — Gas Optimization — and sponsored; a published Foundry benchmark on a 1,000-recipient airdrop measured 27,838,295 gas with `memory` against 27,617,798 with `calldata`, a 220,497-gas saving that scales linearly with recipient count. The compiler already lowers a bulk `calldatacopy` to a single instruction; a YulOpti proposal (solidity#11586, closed as stale) shows the hand-rolled copy loop costs ~67–85 gas per iteration versus ~6 gas amortised for `calldatacopy`, and cites a production function dropping from 3k to 700 gas after the rewrite. Solady's `LibZip` takes the same idea to its logical extreme: run-length-encode runs of 0x00 and 0xff in calldata, then have `cdFallback()` decompress directly from `calldatasize()` into memory and `DELEGATECALL` the real function — the parameter never exists as a memory array at all.",
+  "invariants": [
+    "The parameter must never be mutated; `calldata` locations are read-only, so any write forces a memory copy anyway.",
+    "The function must be `external` or `public` to benefit — since Solidity 0.6.9 `calldata` parameters are legal in any function, but only external/public calls carry real calldata; constructor parameters cannot use `calldata` at all.",
+    "Passing a `calldata` parameter to an internal or library function that expects `memory` reintroduces the copy exactly once; the saving is in avoiding it, not in making it impossible.",
+    "The signature change from `memory` to `calldata` does not alter the ABI, so the selector and all existing callers are unaffected.",
+    "Bounds are still validated — the calldata decoder checks the buffer is large enough and reverts otherwise; reading unvalidated calldata yourself is not equivalent."
+  ],
+  "participants": [
+    {"role": "External caller", "responsibility": "Supplies the argument; pays intrinsic calldata gas (4 gas/zero byte, 16 gas/non-zero byte) regardless of how the callee reads it; since EIP-7623 (Pectra) data-heavy transactions additionally face a floor of 10 gas per calldata token."},
+    {"role": "ABI decoder", "responsibility": "Materialises the argument into memory for `memory` parameters; for `calldata` parameters it only validates the buffer."},
+    {"role": "Function body", "responsibility": "Reads elements in place via `calldataload` when the parameter is `calldata`."},
+    {"role": "Internal callee", "responsibility": "The point where the copy is re-introduced if it takes a `memory` parameter — the single most common way this optimisation is accidentally undone."}
+  ],
+  "use_cases": [
+    "Batch operations over dynamic arrays — airdrops, whitelist distributions, multi-swap routers, batch order fills",
+    "External functions that take `bytes`/`string` payloads only to forward, hash, or verify them",
+    "Verifying signatures and proofs whose payload is opaque (`bytes calldata proof`, `bytes calldata data`)",
+    "Custom ABI decoders for permessage-signed structs (EIP-712 verifier patterns) that must not copy",
+    "Compressed-calldata dispatchers such as Solady `LibZip.cdFallback()`, where runs of 0x00/0xff are RLE-encoded and decompressed straight into memory for a DELEGATECALL"
+  ],
+  "avoid_when": [
+    "The parameter must be modified — `calldata` is read-only, so a mutation forces the memory copy anyway",
+    "The function is `internal` or `private` — `calldata` is legal there since Solidity 0.6.9 but buys nothing without real call input",
+    "The parameter is passed to an internal function or library expecting `memory`, where the copy is simply moved rather than removed",
+    "The argument is small (a single `uint256` or `address`), where the decode copy is in the noise",
+    "The function is a constructor — constructor parameters cannot use `calldata` as their data location"
+  ],
+  "anti_patterns": [
+    "Declaring `bytes memory` in an external function that only reads it — the canonical missed optimisation",
+    "Using `memory` and then immediately copying the memory array back into another structure, paying two copies",
+    "Assuming `calldata` params are free to index — `calldataload` is 3 gas per element plus offset arithmetic, not zero",
+    "Hand-rolling a `calldataload`→`mstore` copy loop where a single `calldatacopy` would do (the solidity#11586 case)",
+    "Applying it to `internal`/`private` helpers expecting a saving — the copy only disappears at the external/public entry point where real calldata exists"
+  ],
+  "known_attacks": [
+    "Not a security pattern — it is a gas optimisation, but sloppy application can introduce real bugs: casting calldata bytes to a wider type without masking lets a caller smuggle high-order bits through unchecked assembly",
+    "Slicing calldata in assembly and passing the result to `abi.decode` bypasses the decoder's bounds validation, so a truncated buffer reads zeros from padding rather than reverting",
+    "A naive compressed-calldata dispatcher that delegates before validating the decompressed length can be handed a decompression bomb, turning a cheap transaction into an expensive one"
+  ],
+  "mitigations": [
+    "Keep the parameter read-only and pass it through; if an internal helper needs `memory`, accept the single copy there rather than duplicating it",
+    "Never hand-roll calldata reads in assembly for validated paths — let the compiler's calldata decoder do the bounds check",
+    "When slicing calldata manually, mask every value to its declared width before use, exactly as the generated decoder does",
+    "For compressed-calldata dispatchers, enforce a hard maximum decompressed length before the DELEGATECALL and revert early",
+    "Measure with `forge test --gas-report` rather than assuming; the saving is proportional to argument size, so small arguments show nothing"
+  ],
+  "audit_checklist": [
+    "Do any `external` functions take `bytes memory` / `string memory` / array `memory` parameters that are only read?",
+    "Are any `calldata` parameters passed to an internal function, reintroducing the copy?",
+    "Do any assembly reads of calldata mask values to their declared width, or could high bits leak through?",
+    "Does any hand-rolled copy loop use `calldatacopy`/`returndatacopy` instead of per-element `mstore`?",
+    "If a compressed-calldata fallback exists, is the maximum decompressed size bounded and checked before delegation?",
+    "Is the ABI unchanged so existing callers and selectors still resolve?"
+  ],
+  "related_patterns": ["calldata-storage", "storage-packing", "unchecked-math"],
+  "design_principles": [
+    "Never materialise data you only read — a copy is a cost with no benefit",
+    "Calldata is already a contiguous byte buffer; treat the parameter as a (offset, length) view, not as an owned object",
+    "This is a read-path decision, distinct from where data lives across transactions — see calldata-storage for the persistent side",
+    "Measure before and after; savings scale with argument size and are invisible on small arguments"
+  ],
+  "best_practices": [
+    "Default to `calldata` for every read-only parameter of every external function",
+    "Prefer `external calldata` entry points with `internal` implementations, and keep `calldata` parameters on `public` functions too when they only read them",
+    "Pass `calldata` parameters straight through to helpers instead of `abi.decode`-ing them early",
+    "Use `calldatacopy` for bulk copies rather than element loops",
+    "Verify the win with a gas report on a realistic payload size, not a toy argument"
+  ],
+  "ecosystem": [
+    "Solidity data location semantics — `calldata`, `memory`, `storage`, and the ABI decoding rules",
+    "Code 423n4, 'Use `calldata` instead of `memory` for function parameters' — sponsored gas findings (Mellow #78, NFTX #132)",
+    "Solady LibZip — calldata RLE compression (`cdCompress`/`cdDecompress`) and the `cdFallback()` dispatcher",
+    "ethereum/solidity issue #11586 (closed as stale) — converting copy loops into `calldatacopy`/`returndatacopy`",
+    "OpenZeppelin, Solmate, Solady — standard libraries whose external APIs follow the calldata convention"
+  ],
+  "benefits": [
+    "Removes an entire ABI-decoding copy: one `calldatacopy` replaces a per-element `calldataload`+`mstore` loop with bounds checks and pointer arithmetic",
+    "No memory expansion, so the quadratic memory cost component is never incurred for large arguments",
+    "Zero ABI change — the function selector and all callers are unaffected, making it a drop-in optimisation",
+    "Savings scale linearly with argument size, so it is disproportionately valuable for airdrops, multicalls, and batch routers",
+    "Less deployed bytecode per function, which reduces deploy cost and pushes code size further under the 24,576-byte limit",
+    "Enables the compressed-calldata dispatch technique (Solady `LibZip`), where arguments can shrink enough to matter for the intrinsic calldata gas the caller pays"
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 9,
+    "scalability": 7,
+    "decentralization": 5,
+    "composability": 6,
+    "liquidity": 3,
+    "simplicity": 8,
+    "privacy": 5
+  },
+  "tradeoffs": [
+    "Read-only only — any mutation forces a memory copy, so hot paths that mutate an argument gain nothing",
+    "`calldata` is read-only and constructor parameters cannot use it; since Solidity 0.6.9 it is legal on any function, but only `external`/`public` entry points carry real calldata to save on",
+    "The copy often just moves rather than disappears when the argument is handed to an internal function or library expecting `memory`",
+    "The saving is proportional to argument size and vanishes for small arguments, so it is easy to over-apply and easy to under-apply",
+    "Hand-rolled calldata slicing in assembly bypasses the decoder's bounds validation and can read zero-padding instead of reverting, which is a genuine bug class",
+    "Pushing arrays into calldata moves cost from execution to the caller: intrinsic calldata gas (4/16 gas per byte, plus the EIP-7623 floor for data-heavy transactions) is charged regardless of whether the callee copies",
+    "Compressed-calldata dispatchers add a decompression path that must be bounded, or a cheap transaction can be turned into an expensive one"
+  ],
+  "references": [
+    "Code 423n4, 'Use calldata instead of memory for function parameters' — Mellow audit finding (gas), https://github.com/code-423n4/2021-12-mellow-findings/issues/78",
+    "Code 423n4, same finding against the NFTX audit — sponsored, classified G (Gas Optimization), https://github.com/code-423n4/2021-12-nftx-findings/issues/132",
+    "ethereum/solidity, '[YulOpti] Converting loops that copy into memory into calldatacopy and returndatacopy' (issue #11586) — per-iteration gas analysis, 3k→700 gas example, https://github.com/ethereum/solidity/issues/11586",
+    "Vectorized, Solady LibZip — calldata run-length compression, cdDecompress and cdFallback dispatcher, https://github.com/Vectorized/solady/blob/main/src/utils/clz/LibZip.sol",
+    "Foundry memory-vs-calldata benchmark, 1,000-recipient airdrop: 27,838,295 vs 27,617,798 gas, https://github.com/rosarioborgesi/foundry-test-memory-calldata",
+    "Solidity docs, data locations — since 0.6.9 memory and calldata are allowed in all functions; constructor parameters cannot use calldata, https://github.com/ethereum/solidity/blob/develop/docs/types/reference-types.rst",
+    "EIP-7623 (Final, Pectra) — calldata floor: TOTAL_COST_FLOOR_PER_TOKEN=10 per token on top of the 4/16 schedule, https://eips.ethereum.org/EIPS/eip-7623"
+  ],
+  "version": "1.0.0"
+}

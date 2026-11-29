@@ -1,0 +1,106 @@
+{
+  "name": "meta-transactions-erc2771",
+  "aliases": ["erc-2771", "gasless-transaction", "trusted-forwarder", "native-meta-transaction", "relayer-pattern"],
+  "category": "account-abstraction",
+  "layer": "wallet",
+  "context": "An EOA without ETH cannot call a contract, which excludes users who have not funded a wallet, users on chains where they hold only a token, and dapps that want to subsidise onboarding. Meta-transactions solve it by splitting the signer from the payer: the user signs a message off-chain, and a third party — the gas relay — submits a transaction and pays for it. The subtlety is that the EVM gives the recipient contract `msg.sender == relayer`, so the contract cannot tell who actually authorised the call. ERC-2771 defines the protocol by which a Trusted Forwarder appends the real signer's address to the calldata, and the recipient's obligation to read it — and only when the caller is a forwarder it actually trusts.",
+  "mechanism": "Four roles: Transaction Signer signs and hands the request to a Gas Relay; the Gas Relay pays gas and submits through a Trusted Forwarder; the Trusted Forwarder verifies the signature and the nonce, then calls the Recipient with the signer's 20-byte address appended to the calldata: `to.call.value(value)(abi.encodePacked(data, from))`. The Recipient's `_msgSender()` returns the real signer only when `msg.sender` is a trusted forwarder *and* `msg.data.length >= 20`; otherwise it returns `msg.sender` unchanged, so ordinary direct calls behave normally. The forwarder that actually calls is always `msg.sender`, so the appended bytes are attacker-controlled unless the recipient verifies the caller first — which is the single most important rule in the EIP. Discovery is mandatory: the Recipient implements `isTrustedForwarder(address) → bool`, which must not revert and should stay under 50,000 gas, so wallets and front-ends can discover which forwarder (and therefore which signing scheme) a contract supports. OpenZeppelin's `ERC2771Context` implements exactly this by extending `Context`, and warns that `Multicall` must detect a non-canonical context and append the context suffix to nested subcalls, or a forwarder's identity is lost inside a batch.",
+  "invariants": [
+    "`_msgSender()` returns appended bytes ONLY when `msg.sender` is a trusted forwarder; otherwise it returns `msg.sender` verbatim.",
+    "The trusted-forwarder set is immutable or restricted to authorised owners — an attacker who can add their own address to it can forge any sender.",
+    "`isTrustedForwarder` never reverts and stays cheap, because it may be called on-chain by discovery tooling.",
+    "The forwarder must verify the signature and enforce per-signer nonces; the recipient gets no replay protection from ERC-2771 itself.",
+    "Any batch or multicall wrapper must propagate the trusted-forwarder context into nested calls, or authorisation silently degrades to the forwarder's identity.",
+    "Authorisation inside the recipient must use `_msgSender()` throughout — a single direct `msg.sender` check anywhere creates an unauthenticated path."
+  ],
+  "participants": [
+    {"role": "Transaction signer", "responsibility": "Signs the request (EIP-712 structured data in practice) and never has to hold gas."},
+    {"role": "Gas relay", "responsibility": "Submits the transaction, pays gas, and must not be able to alter the signed payload."},
+    {"role": "Trusted forwarder", "responsibility": "Verifies signature and nonce, then appends the signer address and calls the recipient."},
+    {"role": "Recipient contract", "responsibility": "Trusts a known forwarder set, resolves the real sender via `_msgSender()`, and authorises on that value."},
+    {"role": "Wallet / front-end", "responsibility": "Detects support via `isTrustedForwarder` and presents the signing flow."}
+  ],
+  "use_cases": [
+    "Gasless first-time onboarding for dapps subsidising new users",
+    "Airdrops and claims where the recipient holds no native token",
+    "Gaming and social applications where a platform pays for user actions",
+    "Meta-transactions on chains where users hold only ERC-20 balances",
+    "Relayed claims layered on top of a Merkle allowlist"
+  ],
+  "benefits": [
+    "Users need no native balance — the single biggest onboarding barrier for EOA-based applications.",
+    "No protocol change: the recipient implements a small read pattern, so existing contracts can opt in incrementally.",
+    "Standardised discovery (`isTrustedForwarder`) lets wallets and front-ends detect support generically rather than per-dapp.",
+    "The contract decides which forwarders it trusts, so an application can switch relay providers without changing user flows.",
+    "Compositional with other standards: claims, permits and swaps can all be relayed through the same context."
+  ],
+  "tradeoffs": [
+    "The signer address is appended to calldata, so any function that does not use `_msgSender()` is forgeable by the forwarder or by anyone who can make the forwarder call it.",
+    "Forwarder trust is a standing, concentrated risk: a malicious or upgradeable forwarder can impersonate any user, and the EIP explicitly warns that trusting an upgradeable forwarder means trusting its upgrades.",
+    "The relay can censor, delay or reorder submissions, and can indefinitely withhold a signed request — signed permissions are effectively public.",
+    "Replay is the forwarder's problem, and every forwarder implementation has had nonces done differently; portability between forwarders is imperfect.",
+    "Gas costs more: extra calldata bytes, a signature check per relayed call, and a storage write for the nonce.",
+    "Batching breaks context silently — nested `multicall` calls lose the appended suffix unless explicitly propagated."
+  ],
+  "quality_attributes": {
+    "security": 5,
+    "cost_efficiency": 7,
+    "scalability": 7,
+    "decentralization": 5,
+    "composability": 8,
+    "liquidity": 5,
+    "simplicity": 6,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Forged sender via appended calldata: an attacker calls a recipient that trusts their own address, appending an arbitrary victim address as the 'signer'.",
+    "Mixing `msg.sender` and `_msgSender()`: a single authorisation check using raw `msg.sender` in an ERC-2771 contract means either legitimate relayed users are rejected or the function is bypassable — the most common integration bug.",
+    "Upgradeable forwarder compromise: the forwarder is upgraded to call recipients with attacker-chosen suffixes; nothing on the recipient side detects the change.",
+    "Multicall context loss: `Multicall` dispatching nested subcalls without appending the context makes relayed calls execute as the forwarder, either failing or, worse, executing with the forwarder's authority.",
+    "Replay across forwarders or chains: a nonce scoped to one forwarder does not prevent the same signed request being replayed through another accepted forwarder."
+  ],
+  "mitigations": [
+    "Use OpenZeppelin's `ERC2771Context` and call `_msgSender()` in every authorisation check; grep the contract for raw `msg.sender` uses in logic paths.",
+    "Keep the trusted-forwarder list immutable where possible; if it must be mutable, restrict changes to authorised owners and consider a timelock.",
+    "Verify `msg.data.length >= 20` before reading the suffix (the reference implementation does), and have the forwarder reject zero-address signature recovery.",
+    "Use `Multicall` implementations that detect non-canonical contexts and re-append the context suffix to subcalls (OpenZeppelin ≥5.0.1 does).",
+    "Bind signatures to chainId, verifyingContract and a nonce via EIP-712 so a relay cannot move a request across chains or replay it.",
+    "Have the wallet call `isTrustedForwarder` before offering the gasless flow, rather than hard-coding a forwarder address."
+  ],
+  "audit_checklist": [
+    "Does every authorisation path use `_msgSender()` rather than `msg.sender`?",
+    "Is the trusted-forwarder check performed before reading the appended address, and is `msg.data.length >= 20` enforced?",
+    "Is the trusted-forwarder set immutable or access-controlled, and is the forwarder itself upgradeable?",
+    "Does `isTrustedForwarder` exist, never revert, and stay within its gas budget?",
+    "Is the context propagated through any batching/multicall path?",
+    "Are signatures domain-separated (chainId, verifyingContract) and nonced by the forwarder?",
+    "Can a relayed call and a direct call to the same function produce different outcomes?"
+  ],
+  "related_patterns": ["eip712-typed-data", "nonce-management", "erc4337", "merkle-whitelist", "multisig"],
+  "design_principles": [
+    "The recipient, not the forwarder, decides trust — appending data is meaningless without a verified caller.",
+    "Authentication is a read pattern, not a protocol change: the EVM's msg.sender guarantee stops at the forwarder, so the recipient must opt in explicitly.",
+    "Capability should be discoverable: a standard `isTrustedForwarder` lets any wallet support any compliant contract.",
+    "Context must be propagated: authorisation that survives a batch is authorisation that is correct everywhere."
+  ],
+  "best_practices": [
+    "Inherit `ERC2771Context` and override `_msgSender()` explicitly when inheriting from several bases, as Solidity requires.",
+    "Make the trusted forwarder an `immutable` set in the constructor wherever the relay choice can be fixed at deploy time.",
+    "Use EIP-712 for the relayed request so the signer sees what they are authorising.",
+    "Combine with `MerkleProof` for claims: proof-in, `_msgSender()`-identified claimant, relayed submission.",
+    "Test the negative cases explicitly: direct call with a forged 20-byte suffix, call through a non-trusted address, and nested multicall."
+  ],
+  "ecosystem": [
+    "ERC-2771: Secure Protocol for Native Meta Transactions (Ethereum Improvement Proposals no. 2771, Final, 2020)",
+    "OpenZeppelin `ERC2771Context` (trusted forwarder, `_msgSender`/`_msgData`/`_contextSuffixLength`) and `Context`",
+    "Biconomy-style gasless SDK stacks as the dominant commercial implementation",
+    "ERC-4337 paymasters as the newer, standardised alternative to relayer-managed gas",
+    "Multicall context propagation in OpenZeppelin ≥5.0.1 / 4.9.4"
+  ],
+  "references": [
+    "Ronan Sandford et al., ERC-2771: Secure Protocol for Native Meta Transactions, 2020 — https://eips.ethereum.org/EIPS/eip-2771",
+    "OpenZeppelin, Utils API Reference (Context, Multicall non-canonical context propagation, ERC2771Context interaction), 2025 — https://docs.openzeppelin.com/contracts/5.x/api/utils",
+    "Obinna Franklin Duru, MerkleAirdrop.sol (ERC2771Context-based gasless claims), 2025 — https://github.com/obinnafranklinduru/tailored-airdrop/blob/main/src/MerkleAirdrop.sol"
+  ],
+  "version": "1.0.0"
+}

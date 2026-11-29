@@ -1,0 +1,117 @@
+{
+  "name": "over-collateralized-lending",
+  "aliases": ["cdp-lending", "pooled-lending-market", "borrow-against-collateral", "health-factor-lending"],
+  "category": "defi-primitive",
+  "layer": "defi-primitive",
+  "context": "Over-collateralised lending lets a borrower lock volatile collateral and draw a stable or lower-volatility asset against it, with the position kept safe by a collateralisation ratio rather than by credit assessment. The design is defined by three numbers per reserve — LTV (max draw), liquidation threshold (when it becomes liquidatable), and liquidation bonus — and by the derived **health factor**: HF = (Σ collateral_i × LT_i) / total debt, liquidatable when HF < 1. Aave is the canonical implementation and its evolution is the pattern's history in miniature: pooled lending (v2) gained isolation mode, eMode, and supply/borrow caps (v3), then position-level close factors with bad-debt handling and a bad-debt-burn feature (v3.3), and the close factor was redesigned in v3.3 in two ways — first to apply per *position* rather than per *reserve* so multi-reserve dust could be cleared in one liquidation, then to allow a 100% close factor below a position-size threshold so small debt positions do not accumulate as un-liquidatable dust. Every one of those changes is about the same underlying problem: liquidation is a permissionless economic process, and its edges (dust, gas, per-reserve fragmentation) are where protocols leak bad debt.",
+  "mechanism": "Aave's accounting is a liquidity-index model rather than a rebasing balance. Supplied assets accrue to `aTokens` whose balances are `scaledBalance × liquidityIndex`; debt accrues to `variableDebtTokens` with a parallel `variableBorrowIndex`. This means interest compounds without iterating over depositors. A position's safety is recomputed on demand from the oracle: `calculateUserAccountData` sums each collateral's base-currency value weighted by its liquidation threshold and divides by total debt, with correlated assets optionally sharing a higher LTV via **eMode** categories (stablecoins, or stETH derivatives) that also carry their own liquidation bonus. Liquidation is the economic engine: a liquidator repays `debtToCover` and receives collateral at a discount (the liquidation bonus), with the protocol skimming a `liquidationProtocolFeeAmount` before the liquidator. Three parameters bound it — `DEFAULT_LIQUIDATION_CLOSE_FACTOR` (50%), `CLOSE_FACTOR_HF_THRESHOLD` (0.95; HF at or below it makes 100% of debt liquidatable), and `MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD` ($2,000 in base currency, assuming an 8-decimal USD-denominated base price). The 50% cap applies only when the reserve's collateral AND debt are both at or above $2,000 and HF is above 0.95; otherwise up to 100% is liquidatable. The dust rule is enforced as a hard `require`: a partial liquidation must either clear the position or leave at least `MIN_LEFTOVER_BASE` ($1,000) of *both* debt and collateral. The v3.3 bad-debt feature checks after liquidation whether the account ends with zero collateral and non-zero debt; if so the remaining variable debt is burned and the deficit is booked to the reserve, halting interest accrual on a liability that will never be repaid.",
+  "invariants": [
+    "Health factor must never fall below 1 for a position that is not liquidatable, and any position with HF < 1 must be liquidatable — the two must be exact complements.",
+    "Debt drawn must never exceed collateral × LTV at the moment of the borrow, using the same price used to compute the health factor.",
+    "A liquidation must leave the position either fully cleared (all reserve debt or all reserve collateral liquidated) or with at least `MIN_LEFTOVER_BASE` ($1,000 in base currency) of both debt and collateral — the `MustNotLeaveDust` require is not advisory.",
+    "An account ending a liquidation with zero collateral and non-zero debt must have its residual debt burned and booked as a reserve deficit, never left to accrue interest forever.",
+    "A liquidator must receive collateral worth at least the debt repaid plus the bonus, valued at the same oracle price used in the health-factor check.",
+    "Interest must accrue only through index changes; no function may iterate depositors to distribute yield.",
+    "eMode LTV must only apply when both the collateral and the borrowed asset are in the same eMode category and enabled for it."
+  ],
+  "participants": [
+    {"role": "Supplier", "responsibility": "Deposits assets, receives aTokens, and earns interest via the liquidity index."},
+    {"role": "Borrower", "responsibility": "Supplies collateral, draws debt up to the LTV, pays variable interest, and must keep the health factor above 1."},
+    {"role": "Liquidator", "responsibility": "Repays debt (up to the applicable close factor) and receives collateral at the liquidation bonus; permissionless and profit-driven."},
+    {"role": "Oracle", "responsibility": "Supplies asset prices; a single point of failure — a wrong price liquidates or unliquidates positions incorrectly."},
+    {"role": "Risk admin / governance", "responsibility": "Sets per-reserve LTV, liquidation threshold, liquidation bonus, borrow/debt caps, isolation-mode flags, and eMode categories."},
+    {"role": "Reserve", "responsibility": "Accounts bad debt, protocol fees, and the deficit created by uncollectable positions."}
+  ],
+  "use_cases": [
+    "Borrowing stablecoins against volatile crypto collateral without credit risk.",
+    "Leveraged yield positions and looping (borrow to re-stake, re-borrow), enabled by the LTV headroom.",
+    "Efficient-mode borrowing between correlated assets (e.g. DAI against USDC) at a higher LTV and low liquidation risk.",
+    "Collateral swaps and debt swaps executed atomically via flash loans."
+  ],
+  "benefits": [
+    "No counterparty credit risk: solvency is enforced continuously by the collateralisation ratio rather than by repayment promises.",
+    "Index-based interest accrual means there is no per-depositor iteration, so the market scales with the number of transactions, not the number of depositors.",
+    "Permissionless liquidation with a built-in bonus makes risk management economically self-sustaining without a keeper set.",
+    "Risk parameters are per-reserve and governance-adjustable, so a volatile asset can be given a lower LTV and higher bonus without affecting safer assets.",
+    "eMode raises capital efficiency substantially for genuinely correlated assets while capping the additional risk.",
+    "Bad-debt burning prevents uncollectable dust positions from accruing interest indefinitely and polluting the reserve."
+  ],
+  "tradeoffs": [
+    "Liquidation cascades: falling collateral prices trigger mass liquidations that deepen the fall — the reflexive failure the bonus is meant to price but cannot prevent.",
+    "Oracle dependence: the entire safety model rests on the price feed. A manipulated or stale price either unliquidates bad positions or liquidates good ones.",
+    "Close-factor fragmentation historically left multi-reserve dust positions unliquidatable (gas exceeded the bonus); the v3.3 position-level redesign shows this is an ongoing, not solved, problem.",
+    "The 50% close factor is a blunt risk-management tool: it lets a liquidator only partially unwind a marginally-unsafe position, requiring many liquidations and gas.",
+    "Variable-rate interest is always owed by the borrower regardless of profitability, so a leveraged loop accrues a fixed liability against a variable reward.",
+    "The liquidation bonus is a real cost to borrowers and a real transfer from depositors to liquidators; setting it too low starves liquidators and too high punishes borrowers.",
+    "Liquidation requires the collateral to be sellable — an illiquid or thin collateral asset makes liquidation capacity, not the ratio, the binding constraint."
+  ],
+  "quality_attributes": {
+    "security": 7,
+    "cost_efficiency": 7,
+    "scalability": 9,
+    "decentralization": 8,
+    "composability": 9,
+    "liquidity": 8,
+    "simplicity": 6,
+    "privacy": 5
+  },
+  "known_attacks": [
+    "Oracle manipulation: an attacker flash-borrows, moves the price of the collateral asset on an AMM, and liquidates an honest borrower's healthy position at a fake price (or unliquidates their own under-collateralised one). This is the canonical use of flash loans.",
+    "Liquidation cascade / bank run: a sharp price fall triggers mass liquidations; each liquidation sells collateral into the market, pushing the price lower and triggering the next round.",
+    "Bad debt from thin collateral: a collateral asset whose market depth is too shallow to absorb liquidation sales makes the liquidation capacity, not the ratio, the failure point.",
+    "Dust-position DoS: positions too small to liquidate profitably (gas > bonus) accumulate as unliquidatable bad debt. Aave's `MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD` and `MIN_LEFTOVER_BASE` rules exist to close exactly this.",
+    "eMode misuse: borrowing correlated assets at a high eMode LTV when the correlation breaks (e.g. a stablecoin depegs) turns a 'safe' high-LTV position into a bad-debt position.",
+    "Interest-index rounding / precision loss across many small updates, or an aToken/debtToken index divergence causing insolvency in one direction.",
+    "First-supplier / aToken donation attack on the initial liquidity index of a newly listed reserve, letting an attacker capture subsequent deposits."
+  ],
+  "mitigations": [
+    "Use deviation-bounded, multi-source oracles with sequencer-uptime checks (Chainlink-style), never AMM spot prices, for collateral valuation.",
+    "Enforce the position-level close factor and the `MIN_LEFTOVER_BASE` dust rule so liquidation can always either clear a position or make real progress.",
+    "Burn residual debt when an account ends a liquidation with zero collateral and non-zero debt (v3.3 bad-debt feature) to stop interest accrual on unrecoverable liabilities.",
+    "Cap liquidation size by the collateral's actual market depth, and set liquidation bonus high enough on illiquid assets to attract liquidators.",
+    "Isolate new/volatile assets in isolation mode with conservative LTV/LT until they are proven, and require governance (not a token listing) to change risk parameters.",
+    "Guard eMode strictly to correlated categories and monitor correlations; treat a stablecoin depeg as an eMode-breaking event.",
+    "Seed a new reserve's liquidity index defensively (virtual shares/offset or minimum liquidity) to block the first-supplier capture."
+  ],
+  "audit_checklist": [
+    "Is the health factor computed from the SAME oracle price used in every collateralisation check, and is that price deviation-bounded and sequencer-aware?",
+    "Is `debtToCover` bounded by the applicable close factor, and does the `MustNotLeaveDust` require correctly reject dust-creating partial liquidations?",
+    "Does a liquidation that zeroes collateral while leaving debt burn the debt and book a deficit (no infinite interest accrual)?",
+    "Are aToken and debtToken indexes updated in a cache-then-write pattern, and is any residual liquidity correctly distributed on reserve updates?",
+    "Is eMode LTV applied only when both assets are enabled in the same eMode category, and is the eMode liquidation bonus applied correctly?",
+    "Are new reserves isolated and given conservative LTV/LT/bonus, and can a reserve be listed without governance risk sign-off?",
+    "Is the liquidation collateral transfer safe (checks-effects-interactions, SafeERC20) against fee-on-transfer/rebasing collateral?",
+    "Does any external integration read the health factor or collateral value from an AMM spot price instead of the protocol oracle?"
+  ],
+  "related_patterns": ["cdp-maker", "erc4626-vault", "flash-loan", "perpetual-futures", "staking-rewards", "hybrid-stablecoin-frax"],
+  "design_principles": [
+    "Solvency is a continuously enforced ratio, not a promise — the collateralisation invariant is checked at every borrow and every withdrawal of collateral.",
+    "Express safety as a single scalar (health factor) so liquidation eligibility and user guidance use the same number.",
+    "Accrue interest via indexes, never by iterating depositors, so the market's cost scales with transactions.",
+    "Make liquidation economic and permissionless; design its edges (dust, close factor, size) as carefully as the borrow path.",
+    "Bound every risk parameter per asset and treat a new listing as unproven until governance sets conservative limits.",
+    "Clean up unrecoverable liabilities explicitly (burn residual debt) rather than letting them accrue forever."
+  ],
+  "best_practices": [
+    "Use index-based aToken/debtToken accounting for interest; never distribute yield by looping over depositors.",
+    "Use a deviation-bounded, multi-source, sequencer-aware oracle for all collateral and debt valuation.",
+    "Apply the close factor per *position* (not per reserve) and add a minimum-size rule so dust is always clearable.",
+    "Burn residual debt when a liquidation zeroes collateral but leaves debt, halting interest on bad debt.",
+    "Keep new/volatile assets in isolation mode with conservative LTV/LT until proven; cap liquidation size by collateral depth.",
+    "Seed new reserves defensively (virtual shares/offset) to prevent first-supplier capture of the liquidity index."
+  ],
+  "ecosystem": [
+    "Aave v2/v3 (aTokens + variableDebtTokens + liquidityIndex, health factor, close factor, eMode, v3.3 bad-debt burn) as the canonical implementation",
+    "Compound III / Comet (single-borrowable-asset markets, per-collateral borrow/liquidate factors, supply caps, absorb + buyCollateral liquidation) as the alternative accounting model",
+    "Spark/Sky (Aave-fork lineage, incl. SparkLend) and Radiant as downstream pooled-market implementations",
+    "Morpho Blue (isolated immutable per-pair markets, LLTV, oracle/IRM per market) as the contrasting isolated-market model vs Aave's pooled model"
+  ],
+  "references": [
+    "Aave, Health Factor & Liquidations (HF formula, close-factor thresholds, $2,000 dust rule), 2024 — https://aave.com/help/borrowing/liquidations",
+    "Aave, Aave v3 Overview (over-collateralisation, health factor, liquidation thresholds/bonus, eMode, variableDebtTokens), 2024 — https://www.aave.com/docs/aave-v3/overview",
+    "Aave, LiquidationLogic.sol (DEFAULT_LIQUIDATION_CLOSE_FACTOR 50%, CLOSE_FACTOR_HF_THRESHOLD 0.95, MIN_BASE_MAX_CLOSE_FACTOR_THRESHOLD/MIN_LEFTOVER_BASE, MustNotLeaveDust), 2024 — https://github.com/aave-dao/aave-v3-origin/blob/main/src/contracts/protocol/libraries/logic/LiquidationLogic.sol",
+    "Aave v3.3 feature notes, Liquidation close-factor redesign, position-size 100% close factor, forced position cleanup, and bad-debt burn, 2024 — https://github.com/aave-dao/aave-v3-origin/blob/main/docs/3.3/Aave-v3.3-features.md",
+    "Aave Risk, Risk Parameters (liquidation threshold/penalty/factor, eMode, health factor formula, volatility vs LTV), 2023 — https://github.com/aave/risk-v3/blob/main/asset-risk/risk-parameters.md"
+  ],
+  "version": "1.0.0"
+}

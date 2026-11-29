@@ -1,0 +1,135 @@
+{
+  "name": "flashbots-protect",
+  "aliases": ["protect-rpc", "private-transaction-routing", "frontrunning-protection-rpc", "user-side-mev-shield", "wallet-private-mempool"],
+  "category": "mev",
+  "layer": "mev",
+  "context": "MEV-Boost fixed the *proposer* side of extraction by inserting a builder auction; MEV-Share fixed the *searcher* side by auctioning backruns and refunding the user. Neither helps a wallet that simply posts `eth_sendRawTransaction` to the public mempool, which is where the overwhelming majority of user transactions still go. Flashbots Protect is the user-side answer and its design is instructive because it is an RPC endpoint, not a protocol change: a wallet points its write path at `rpc.flashbots.net` and everything else follows. The endpoint proxies read JSON-RPC to a node, and intercepts write calls. An `eth_sendRawTransaction` that is not on the whitelist is not broadcast — it is handed to the Flashbots relay as a private transaction and resubmitted as a bundle for up to 25 blocks. Three consequences follow directly from that one design decision and they are the pattern's real content. First, the transaction is not in the public mempool, so a sandwich bot cannot see it — the protection is *by construction*, not by a heuristic. Second, because the bundle is only landed if it does not revert, the user does not pay for a failed transaction, which changes the economics of a swap or a limit order. Third, and the honest cost, a transaction sent this way is invisible on public explorers, so it needs its own status API; the endpoint documentation says so plainly, and also warns that the transaction can be uncled, emitted to the mempool, and then included on-chain. Privacy is a routing decision, and routing decisions have a fallback.",
+  "mechanism": "Read path and write path diverge. Reads are proxied straight through (and can be redirected elsewhere entirely with the `url` query parameter, recommended for wallets with heavy read volume). Writes are intercepted: on `eth_sendRawTransaction` with data and not on a whitelist, the RPC sends the transaction to the relay as a private transaction and submits it as a bundle for 25 blocks, dropping it if it does not land. Defaults are deliberately conservative: transactions are forwarded only to the Flashbots builder; the `hash` and `default_logs` hints are shared with MEV-Share searchers; and 90% of MEV refunds go to `tx.origin` with the remaining 10% to the validator. Two modes widen the privacy/rate trade-off. `fast` shares full transaction information without signatures with searchers *inside TEEs*, keeping frontrunning protection while raising the refund, and gives TEE searchers full visibility — including of failed and reverted transactions — after a five-minute delay for debugging. Bundle mode lets a caller construct several transactions that must land together (whitehat rescues), with different semantics from the normal path. Builder selection is per-request and composable: `?builder=ABC&builder=XYZ` sends to those builders plus Flashbots, and adding builders raises inclusion rate at the cost of trusting more builders. The refund path has its own structure — MEV-Share bundles carry a `validity.refund` array of `{bodyIdx, percent}` plus a `refundConfig`, and refund parameters are post-inclusion predicates checked after landing. `canRevert=true` overrides the no-revert default for faster feedback on failing transactions, trading the gas saving for earlier visibility.",
+  "invariants": [
+    "A transaction must never be broadcast to the public mempool on the private path; a single fallback broadcast voids the protection the user paid for",
+    "The refund percentage must be checked after inclusion, not promised before it — a refund predicate that is not verified post-inclusion is a liability",
+    "Hints are a disclosure surface: each hint shared (`calldata`, `logs`, `default_logs`, `function_selector`, `contract_address`, `hash`, `tx_hash`, `full`) widens what a searcher learns, and the `hash` hint is shared implicitly whenever any other hint is",
+    "Builder selection is a trust decision and must be explicit per request; the chosen set is inherited by any bundle that uses the transaction, and can only be narrowed (intersection) — never widened — by that bundle",
+    "Every transaction submitted privately must have a status surface, because it will not appear on a public explorer",
+    "Bundle composition must preserve atomicity across the transactions it binds, including nested bundles"
+  ],
+  "participants": [
+    {"role": "Wallet / dapp", "responsibility": "Points its write path at the Protect RPC; owns the privacy decision it is making on the user's behalf."},
+    {"role": "Protect RPC endpoint", "responsibility": "Proxies reads, intercepts writes, enforces the retry window, applies hint and builder policy."},
+    {"role": "Relay", "responsibility": "Receives the private transaction and holds it out of the public mempool for up to 25 blocks."},
+    {"role": "Builders", "responsibility": "Include the bundle; each one added is additional trust and additional inclusion probability."},
+    {"role": "Searchers (MEV-Share)", "responsibility": "Bid to backrun against the disclosed hints; their captured value is what the refund is paid from."},
+    {"role": "Validator", "responsibility": "Receives the configured share of refunds (the 10% not sent to `tx.origin` in the default configuration)."}
+  ],
+  "use_cases": [
+    "A retail wallet whose swaps and limit orders are currently sandwichable",
+    "Any application that can direct users to a custom write endpoint without changing its transaction construction",
+    "Users opting into higher refunds in exchange for TEE-mediated disclosure, via the `fast` path",
+    "Multi-transaction bundles that must land together — whitehat rescues and protocol incident response",
+    "High-value, low-frequency operations where the inclusion-rate tradeoff of a single builder is acceptable",
+    "As the on-ramp that makes MEV-Share's backrun auction reachable by ordinary users at all"
+  ],
+  "avoid_when": [
+    "Inclusion matters more than privacy — the retry window is finite and the default forwards to a single builder",
+    "The application cannot accept that transactions are invisible to public explorers and needs explorer-based status",
+    "Users depend on public mempool visibility for front-running their own orders intentionally (liquidations, time-sensitive auctions)",
+    "The chain is not Ethereum-mainnet-shaped, so the relay and builder network the endpoint depends on does not exist",
+    "Failed-transaction gas is being used as an application signal; by default reverted transactions are not landed"
+  ],
+  "anti_patterns": [
+    "Assuming the protection is total: the endpoint documentation warns the transaction can be uncled, emitted to the mempool, and then included on-chain",
+    "Adding builders indiscriminately to chase inclusion rate, which converts a single-relay trust assumption into an N-relay one",
+    "Sharing every hint including `full`, defeating the privacy the routing was for, when the hint set needed for the backrun is much smaller",
+    "Promising a refund percentage before inclusion instead of checking it post-inclusion as a validity predicate",
+    "Using bundle mode for ordinary payments, where the atomicity requirement is not worth the different failure semantics",
+    "Treating the endpoint as a security boundary rather than a routing preference — it protects against public-mempool observers, not against a malicious builder",
+    "Relying on `fast` for privacy while assuming searchers cannot see the transaction at all, when the fast path's entire purpose is to show them"
+  ],
+  "known_attacks": [
+    "Builder trust leakage: a malicious builder sees the transaction before inclusion and can reorder or censor within its block",
+    "Timing analysis via inclusion latency — private transactions can be distinguished by their block position and retry pattern",
+    "Sandwich via TEE-side information leakage in the `fast` path, where full transaction data is deliberately shared",
+    "Refund non-payment: a searcher captures the backrun and the refund predicate fails or is never verified, leaving the user with none of the value",
+    "Relay censoring or outage — a private transaction queued at one relay may simply never land, and the user learns of it only via the status API",
+    "Fallback broadcast to the mempool on failure, converting a protected transaction into a sandwichable one at the worst possible moment",
+    "Bundle composition attacks where bundling multiple transactions reopens ordering exposure between them"
+  ],
+  "mitigations": [
+    "Verify refund predicates post-inclusion; treat an unverified refund as zero",
+    "Choose the narrowest hint set that still permits a backrun — `default_logs` and `hash` rather than `full`",
+    "Add builders deliberately and record that the inclusion-rate gain is purchased with builder trust",
+    "Surface the transaction status through a status API in the wallet so users are not left without feedback",
+    "Keep bundle mode for genuinely atomic operations; do not use it as a default for single transactions",
+    "Document that protection covers public-mempool observers, and set expectations for builder-level exposure"
+  ],
+  "audit_checklist": [
+    "Is the private path ever falling back to a public broadcast, and under what condition?",
+    "Which hints are shared by default, and does that set exceed what the backrun requires?",
+    "Are refund predicates checked after inclusion rather than assumed?",
+    "Which builders receive the transaction, and is that set explicit per request?",
+    "Does the wallet have a status surface for transactions that will not appear on an explorer?",
+    "Is `canRevert` defaulted in a way that matches the application's failure semantics?",
+    "Does the retry window's expiry produce a user-visible failure rather than a silent drop?",
+    "If the `fast` path is used, is TEE-based disclosure disclosed to users?"
+  ],
+  "related_patterns": ["mev-share-pattern", "mev-boost-pattern", "cow-protocol-pattern", "transaction-replacement", "nonce-management", "uniswapx-pattern"],
+  "design_principles": [
+    "Privacy is a routing decision: if the transaction is not in the public mempool, it cannot be sandwiched — and if it ever is, the protection was never there",
+    "Change the endpoint, not the transaction — the wallet's signing and construction are untouched",
+    "Make the no-revert property a user-visible guarantee, since it changes what a failed attempt costs",
+    "Each hint shared is a disclosure; the default set is a security decision, not a convenience default",
+    "Adding a builder trades privacy against inclusion, and the trade should be made explicitly per request",
+    "Every privacy mechanism needs a status surface; invisibility on public explorers is a consequence, not a detail"
+  ],
+  "best_practices": [
+    "Route only the write path through the endpoint; send reads elsewhere to keep the proxy cheap",
+    "Start with the default configuration and measure inclusion before adding builders",
+    "Use the narrowest viable hint set and revisit it if refunds are insufficient",
+    "Wire a status surface into the wallet so private transactions are observable to the user",
+    "Reserve bundle mode for operations that genuinely need atomicity",
+    "Use the `fast` path only with TEE disclosure explained, and only where refund value justifies it",
+    "Treat the endpoint as one component of an MEV strategy (routing, refund auction, solver selection), not a complete one"
+  ],
+  "ecosystem": [
+    "Flashbots Protect RPC (rpc.flashbots.net)",
+    "flashbots/rpc-endpoint",
+    "MEV-Share Node",
+    "Flashbots Protect Transaction Status API"
+  ],
+  "benefits": [
+    "Frontrunning protection by construction rather than by heuristic, because the transaction never enters the public mempool",
+    "Users do not pay for reverted transactions, which changes the cost model for speculative DeFi operations",
+    "No change to transaction construction — a wallet or dapp changes one endpoint and nothing else",
+    "MEV refunds return part of the extracted value to the user through the MEV-Share auction",
+    "Configurable per request, so privacy, speed and refund share can be traded explicitly rather than globally",
+    "Bundle mode gives atomic multi-transaction execution for incident response without touching protocol contracts"
+  ],
+  "tradeoffs": [
+    "Inclusion is not guaranteed: retries are bounded at 25 blocks by default, and a builder can simply not include",
+    "Transactions are invisible to public explorers, so status requires a separate API and users lose a familiar affordance",
+    "The endpoint documentation warns the transaction can be uncled, emitted to the mempool and then included — the protection has an edge",
+    "Default configuration forwards to a single builder, concentrating trust; adding builders spreads it but lowers privacy",
+    "The `fast` path deliberately shares full transaction data with TEE searchers, trading privacy for refund size",
+    "Refunds depend on a searcher bidding and on post-inclusion predicate checks, so the returned fraction is not guaranteed",
+    "This is a service, not a protocol guarantee — its policy, builder set and retry behaviour can change without a chain upgrade"
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 7,
+    "scalability": 6,
+    "decentralization": 6,
+    "composability": 7,
+    "liquidity": 5,
+    "simplicity": 8,
+    "privacy": 9
+  },
+  "references": [
+    "Flashbots Docs, Flashbots Protect overview — private mempool, MEV refunds, no failed transactions, configurable, https://docs.flashbots.net/flashbots-protect/overview",
+    "Flashbots Docs, Settings Guide — default configuration (25-block retry, hash and default_logs hints shared, 90% refund to tx.origin and 10% to the validator), fast mode and TEE disclosure with the 5-minute delay, builder query parameter and its trust cost, canRevert, bundle mode, custom read RPC, https://docs.flashbots.net/flashbots-protect/settings-guide",
+    "flashbots/rpc-endpoint README — the two responsibilities (proxy JSON-RPC; on eth_sendRawTransaction with data and not whitelisted, send to the relay as a private transaction and submit bundles for up to 25 blocks), the note that the transaction could be uncled, emitted to the mempool and then included on-chain, and the status-API link, https://github.com/flashbots/rpc-endpoint/blob/main/README.md",
+    "Flashbots Docs, Understanding MEV-Share Bundles — the hints set (calldata, contract_address, logs, default_logs, function_selector, hash, tx_hash, full), the validity.refund / refundConfig post-inclusion predicates, and builder-set intersection rules, https://docs.flashbots.net/flashbots-mev-share/searchers/understanding-bundles",
+    "Flashbots Docs, Interact directly with the Flashbots RPC endpoint — eth_sendPrivateTransaction: single transaction included within the next 25 blocks, cancellable via eth_cancelPrivateTransaction, default privacy routes to the MEV-Share Node with Stable configuration and 90% backrun refund to the signer, https://docs.flashbots.net/flashbots-auction/advanced/rpc-endpoint",
+    "ethereum.org, flashbots protect — 'an RPC endpoint that keeps transactions out of the public mempool and returns MEV refunds'; wallets point users at it, https://ethereum.org/developers/tools/flashbots-protect"
+  ],
+  "version": "1.0.0"
+}

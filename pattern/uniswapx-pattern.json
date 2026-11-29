@@ -1,0 +1,120 @@
+{
+  "name": "uniswapx-pattern",
+  "aliases": ["dutch-auction-swap", "exclusive-filler", "rfq-auction", "permit2-order"],
+  "category": "defi-trading",
+  "layer": "defi-trading",
+  "context": "UniswapX is a permissionless, auction-based swapping protocol where the swapper signs an order off-chain and never submits a transaction — no gas, no failed transaction, no MEV. The order specifies output token *amounts* that decay along a curve from a maximum to the swapper's minimum (their slippage tolerance). Fillers compete to be the first to settle the order on-chain, and the realised price depends purely on *when* the first successful filler settles. UniswapX layers a request-for-quote (RFQ) step in front of the auction: permissioned, vetted *quoters* bid off-chain, and the winner receives a short exclusivity window before the order opens to everyone. The whole design is one long-running experiment in whether you can get competitive pricing from a permissioned inner circle without losing the outer ring — the exclusivity window is short (about 24 seconds, 2 blocks, on Ethereum), and it is followed by a roughly one-minute open Dutch decay.",
+  "mechanism": "Two phases, and the boundary between them is the core of the pattern. Phase 1 (RFQ): the Order Service requests soft quotes from quoters; the swapper signs against the soft quote; quoters return hard quotes; the best hard quote wins **exclusivity** for a window set by the cosigner — currently about 24 seconds on Ethereum. If the winning quoter then does not fill, that is *fading*, and the system handles it by opening the order. Phase 2 (open Dutch auction): the order starts at (or just below) the faded quote and decays over roughly one minute, defined by `NonlinearDutchDecayLib` on-chain (block-based on the DutchV3 chains, time-based on Ethereum's Dutch V2) until it bottoms out at the swapper's signed minimum. Fillers poll the orders API and call `execute`/`executeBatch` on the reactor; the first to settle on-chain wins, and subsequent fillers revert. Authorisation is via **Permit2** — the swapper signs an EIP-712 `PermitTransferFrom` with a witness, so the reactor can pull the input token at fill time without the swapper ever approving it per-trade and without ever broadcasting a transaction. Because output amounts are signed against the decay curve, any fill that satisfies the curve at settlement time is valid. The optional **soft exclusivity** (`exclusivityOverrideBps > 0`) lets a non-exclusive filler fill *during* the window by providing extra tokens to the swapper — so the swapper is never worse off when exclusivity is overridden, only better. Gas fees are wrapped into the final price and paid by the filler; failed swaps cost the user nothing. Exclusivity and decay are measured in blocks on DutchV3 chains (Arbitrum, Arc, Avalanche, Base, BNB Smart Chain, Ink, Monad, Robinhood Chain, Tempo, Unichain) rather than timestamps, giving finer price granularity on fast chains.",
+  "invariants": [
+    "The swapper must never receive less than the signed minimum output amount, at any point in the decay — the curve's floor is the user's slippage tolerance.",
+    "A fill must be valid only if the output amount satisfies the decay curve *at the block/time of settlement*, not at signing.",
+    "The swapper must never pay gas: the order is signed, not submitted, so an unfilled or failed order costs nothing.",
+    "The Permit2 signature must bind the order contents (via the witness typestring) so it cannot be replayed for a different order.",
+    "Only the winning quoter may fill during the exclusivity window — except via an explicit soft-exclusivity override that compensates the swapper by a defined bps.",
+    "A faded quoter must be penalised (circuit breaker) to prevent systematic priority-gaming of the RFQ stage.",
+    "The cosigner sets the exclusivity window per order; a window that can be set arbitrarily long would reintroduce the MEV the design removes."
+  ],
+  "participants": [
+    {"role": "Swapper", "responsibility": "Signs a Permit2 order specifying decay inputs/outputs and a minimum; pays no gas and nothing on failure; may optionally hold the RFQ soft quote."},
+    {"role": "Quoter", "responsibility": "Permissioned, vetted market maker responding to off-chain RFQ quote requests; wins the exclusivity window if its hard quote is best; bears fade risk if it then fails to fill."},
+    {"role": "Filler", "responsibility": "Permissionless; discovers open orders via the orders API (4 RPS), evaluates profitability against its own liquidity/AMM routes, and calls `execute` on the reactor."},
+    {"role": "Order Service / parameterisation service", "responsibility": "Obtains soft quotes, decides UniswapX vs Classic routing, publishes signed orders, and routes quote requests to quoters."},
+    {"role": "Cosigner", "responsibility": "Vetted service that cosigns the order data and sets the exclusivity window per order."},
+    {"role": "DutchOrderReactor / ExclusiveDutchOrderReactor", "responsibility": "The on-chain contract that validates the signed order against the decay curve, pulls input via Permit2, pays the filler, and delivers output."},
+    {"role": "Filler executor contract", "responsibility": "The filler's own contract that supplies liquidity, routes through AMMs, and bears the inventory/timing risk."}
+  ],
+  "use_cases": [
+    "Swaps where the user wants MEV protection and zero gas — small, retail, and wallet-based swaps especially.",
+    "Swaps of long-tail or thin assets where an AMM curve would give poor execution and a market maker has better pricing.",
+    "Cross-chain swaps via the proposed ERC-7683 intent flow (Uniswap Labs + Across, 2024; UniswapX named as prospective first adopter), where the Dutch auction would be the price-resolution mechanism for the fill.",
+    "Limit orders expressed as a decaying Dutch order rather than an on-chain resting order."
+  ],
+  "benefits": [
+    "No gas and no cost for failed swaps: the user signs, never sends a transaction; gas is baked into the filler's price.",
+    "MEV protection: because the price is a signed decay curve rather than a pool state, a searcher cannot sandwich a sandwich — the worst case is being outbid by another filler on the curve.",
+    "Price improvement: the realised price depends on when the first filler settles, so a competitive filler set can beat the user's signed maximum.",
+    "Flexibility for fillers: they can fill from own inventory, an AMM, a private RFQ, or any route, and compete purely on realised price.",
+    "Cross-chain parity: the same RFQ + exclusive Dutch model runs on every supported chain, differing only in whether timing is measured in seconds or blocks.",
+    "Soft exclusivity means a user is never disadvantaged by an exclusive filler choosing not to fill."
+  ],
+  "tradeoffs": [
+    "Execution quality depends entirely on filler competition: with a thin filler set the user simply waits out the decay and gets the signed minimum, which may be materially worse than the AMM.",
+    "The RFQ/quoter stage is permissioned and centralised (vetted by Uniswap Labs), reintroducing a trusted inner circle even though the outer auction is permissionless.",
+    "Latency: an order waits for the exclusivity window and then the decay before the open auction, so there is a real settlement delay compared with an immediate AMM swap.",
+    "A fading quoter still has cost the user nothing (the order opens to everyone), but a *systematic* fading pattern degrades RFQ pricing for all users until the circuit breaker removes the quoter.",
+    "The DutchV3 block-based timing is chain-dependent: the exclusivity window is ~2-4 seconds followed by ~1 minute of block-based decay on sub-second chains, but the wall-clock duration follows each chain's block time, so the same code yields different effective windows per chain.",
+    "Requires the swapper to have signed a Permit2 allowance, and (for native ETH input) an EIP-7702 smart wallet using `ERC20ETH` — a real onboarding dependency.",
+    "Filler competition is itself a race that can be gamed (gas auctions, MEV on filler transactions), which is why fillers are advised to submit via private relays."
+  ],
+  "quality_attributes": {
+    "security": 8,
+    "cost_efficiency": 8,
+    "scalability": 8,
+    "decentralization": 6,
+    "composability": 8,
+    "liquidity": 7,
+    "simplicity": 5,
+    "privacy": 6
+  },
+  "known_attacks": [
+    "Fading / priority-gaming: a quoter wins the RFQ exclusivity and then declines to fill, hoping the decay lands in its favour or simply to waste the window. Mitigated by the circuit breaker that removes frequent faders from order flow.",
+    "Filler front-running within the decay: competing fillers race to settle; a filler that can see pending fill transactions can decide whether to outbid or let them settle, extracting value from the curve.",
+    "Permit2 signature replay: if the witness typestring or domain is not bound tightly, a signed order could be replayed for a different order or on another chain (on DutchV3 the cosignature digest hashes in chainId specifically to prevent this).",
+    "Decay-curve mispricing near the floor: if a reactor validates the output against the curve imprecisely (rounding, or wrong block/time source), a filler could settle slightly below the signed minimum.",
+    "Soft-exclusivity override abuse: a non-exclusive filler overrides during the window but fails to deliver the extra bps, leaving the swapper underpaid — the override must be validated as a strictly larger output at settlement.",
+    "Order-sniping via the public orders API: orders are broadcast, so a latency-advantaged bot sees every order and can pre-position inventory or outbid — this is inherent and is mitigated by the curve, not eliminated.",
+    "Exclusivity-window gaming by the cosigner: if the cosigner can set an arbitrarily long window, a colluding quoter can effectively censor the open auction for that order."
+  ],
+  "mitigations": [
+    "Verify the reactor validates the output amount against the signed decay curve at the block/time of settlement and reverts below the floor.",
+    "Circuit-break quoters that win exclusivity but fail to fill (fade), removing them from RFQ for a period.",
+    "Include chainId in the cosignature digest (DutchV3) so an order cannot be replayed across chains.",
+    "Implement soft exclusivity so any override must deliver a strictly larger output scaled by `exclusivityOverrideBps`, never less.",
+    "Recommend fillers submit `execute` transactions via private relays (e.g. Flashbots Protect) to reduce intra-decay front-running.",
+    "Cap the exclusivity window via the cosigner and document it; never let it be unbounded.",
+    "Keep the signed minimum (the curve floor) as the hard user guarantee — even with zero filler competition the user is not worse than their slippage tolerance.",
+    "Advance the decay and window in block numbers on DutchV3 chains for deterministic, per-chain-fine-grained timing rather than relying on timestamp ordering."
+  ],
+  "audit_checklist": [
+    "Does the reactor validate the output amount against the decay curve at the *settlement* block/time, and revert below the signed minimum?",
+    "Is the Permit2 signature bound to the order contents (witness typestring) and, on DutchV3, to the chainId?",
+    "Is the exclusivity window bounded by the cosigner, and is there a fade circuit-breaker that removes frequent faders?",
+    "Does soft exclusivity require a strictly larger output (scaled by exclusivityOverrideBps) at settlement, reverting if underpaid?",
+    "Are unfilled/expired orders guaranteed to cost the swapper nothing (no on-chain transaction by the swapper)?",
+    "For native-ETH orders via ERC20ETH/EIP-7702: is the reactor treating it as an ERC-20 and delivering real ETH to the filler, without a double-spend of the allowance?",
+    "Is the first-filler-wins race handled such that a losing filler's transaction reverts cleanly (no partial fill of a losing fill)?",
+    "Are limit orders (ExclusiveDutchOrderReactor) validated against the same decay/curve rules as Dutch orders?",
+    "Is the DutchV3 base-fee adjustment confirmed to be a no-op (set to zero) as the docs require, or does it introduce an unintended price input?"
+  ],
+  "related_patterns": ["intent-solver-pattern", "cow-protocol-pattern", "constant-product-amm", "flashbots-protect", "mev-share-pattern"],
+  "design_principles": [
+    "Users declare an outcome and a price tolerance; the route is the filler's problem, not the user's.",
+    "Price is a signed decay curve, not a pool state — this is what removes sandwiching.",
+    "Signed, not submitted: zero gas and zero cost on failure by construction.",
+    "Filler competition, not a single algorithm, is the price-discovery mechanism.",
+    "The user is never worse off than the signed minimum, even if exclusivity is overridden or no filler competes.",
+    "Gas is the filler's cost and is wrapped into the price — the user never sees a gas bill."
+  ],
+  "best_practices": [
+    "For swappers: sign with a floor (minimum output) you're actually willing to accept, and prefer chains with block-based decay for finer granularity.",
+    "For quoters: honour exclusivity or fade rarely — the circuit breaker removes frequent faders from order flow.",
+    "For fillers: submit `execute` via a private relay to reduce front-running, and validate the curve against the SDK before bidding.",
+    "For integrators: bind the Permit2 witness typestring and (on DutchV3) the chainId to prevent replay.",
+    "For the protocol: keep the cosigner-set exclusivity window short and documented; never let it gate the open auction indefinitely."
+  ],
+  "ecosystem": [
+    "UniswapX (Dutch V2 reactor on Ethereum; Dutch V3 block-based reactor on Arbitrum/Arc/Avalanche/Base/BNB/Ink/Monad/Robinhood Chain/Tempo/Unichain) as the reference implementation",
+    "Permit2 (EIP-712 signature-based token authorisation) and ERC20ETH (EIP-7702/ERC-7914 native-ETH ERC-20 wrapper) as the authorisation substrate",
+    "NonlinearDutchDecayLib (on-chain decay curve) and the cosigner as the pricing/trust components",
+    "Alongside CoW Protocol, 1inch Fusion, and Across as sibling intent/solver-based swap protocols"
+  ],
+  "references": [
+    "Uniswap Labs, UniswapX Overview (intent-based, gasless, MEV-protected, Dutch auction decay, Permit2 signed orders), 2024 — https://developers.uniswap.org/docs/liquidity/uniswapx/overview",
+    "Uniswap Labs, Auction Types (RFQ + exclusive Dutch auction, DutchV2 vs DutchV3, fading, soft exclusivity, timing table), 2024 — https://developers.uniswap.org/docs/liquidity/uniswapx/concepts/auction-types",
+    "Uniswap Labs, Fillers Overview (quoter vs filler roles, exclusivity window ~24s/2 blocks, fade/circuit-breaker, missing exclusivity, order discovery), 2024 — https://developers.uniswap.org/docs/liquidity/uniswapx/filling/overview",
+    "Uniswap Labs, Filler FAQ (soft-exclusivity override bps, ERC20ETH/EIP-7702 native ETH, fade definition, DutchV3 chain timing), 2024 — https://developers.uniswap.org/docs/liquidity/uniswapx/filling/faq",
+    "Uniswap Labs, Filling on Mainnet (Dutch and limit orders, execute/executeBatch, soft-exclusivity override example, Flashbots Protect recommendation), 2024 — https://developers.uniswap.org/docs/liquidity/uniswapx/filling/mainnet/filling-on-mainnet",
+    "Uniswap Labs, Filling Dutch V3 Auctions (block-based decay, cosigner digest with chainid, DutchV3 adjustments), 2024 — https://developers.uniswap.org/docs/liquidity/uniswapx/filling/dutch-v3-chains/filling-on-dutch-v3-chains"
+  ],
+  "version": "1.0.1"
+}

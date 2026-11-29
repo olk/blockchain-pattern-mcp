@@ -1,0 +1,133 @@
+{
+  "name": "calldata-storage",
+  "aliases": ["code-as-storage", "sstore2", "transient-scratch", "offslot-state", "blob-posted-data"],
+  "category": "developer-tooling",
+  "layer": "execution",
+  "context": "Persistent contract storage is the most expensive thing an EVM contract does: a zero-to-nonzero SSTORE on a cold slot is 22,100 gas and dominates mainnet execution — storage reads and writes together account for the majority of EVM gas burned, and SSTORE alone runs at thousands of gas per call. Yet a lot of what gets written into slots does not need slot semantics: large immutable blobs, scratch values needed only within one call, and bulk L2 transaction data all cost far less somewhere else. This pattern relocates data out of persistent slots into cheaper data locations — calldata, transaction blobs, contract bytecode, or transient storage — leaving only a pointer (or nothing at all) behind. It is the persistent-state counterpart to calldata-over-memory: that record is about how a parameter is read inside one call; this one is about where a contract's data actually lives across transactions.",
+  "mechanism": "Four concrete variants, chosen by lifetime and mutability. (1) Code-as-storage / SSTORE2: write the data into the *bytecode* of a freshly deployed contract and keep only its address as the pointer; reads come back with `EXTCODECOPY`. Because code is immutable, an update deploys a new store and rewrites the pointer. The economics work because a cold storage read is 2,100 gas while a cold n-byte code read is 2,600 + ceil(n/32)*3 — so from two words (64 bytes) on, code reads are cheaper, and SSTORE2's published tables show the write side breaking even at 32 bytes and reaching 3.35x savings at 24 KiB. The pointer costs an extra SLOAD, which is why SSTORE3 exists: make the pointer a small `uintNN` so it packs with other state variables. (2) Compression: FastLZ/RLE-compress the payload before the SSTORE, so fewer 32-byte words are written; decompression happens on read. (3) Transient storage (EIP-1153): `TSTORE`/`TLOAD` are a key-value store that behaves like storage but is discarded at the end of the transaction, priced at a flat 100 gas with no cold/warm distinction, no state-trie update and no refund logic — ideal for reentrancy locks and any cross-call scratch within one transaction. (4) Blobs (EIP-4844): rollups post batches as blobs rather than contract storage or even plain calldata; blob data is not readable by the EVM at all, only its commitment is, and blobs are pruned after roughly 18 days, which is exactly right for data whose canonical copy already lives on L2.",
+  "invariants": [
+    "Transient storage is cleared at the end of every transaction — anything that must survive must go to real storage, and anything that survives must never be assumed transient.",
+    "Transient storage is scoped to the transaction, not to the call frame; leaving a slot dirty to save the 100 gas of clearing restricts the contract to one call per transaction and breaks composition.",
+    "Code-as-storage pointers are write-once: SSTORE2 auto-generates a fresh address per write and SSTORE2Map reverts on a reused key, so a pointer never silently aliases old data.",
+    "Code-as-storage stores are bounded by the 24,576-byte maximum contract size, and the encoding must prefix a STOP so the store cannot be invoked.",
+    "Blob data is not EVM-readable and is pruned after a bounded window; anything needing on-chain reads must also exist in contract state.",
+    "Compression must be verified on decompression, or a malformed payload silently expands into garbage rather than reverting."
+  ],
+  "participants": [
+    {"role": "Writing contract", "responsibility": "Serialises data into the cheaper location and writes the pointer; must handle versioning because the old location is unreachable once the pointer moves."},
+    {"role": "Reading contract", "responsibility": "Follows the pointer, fetches or decompresses, and must handle a missing/empty store."},
+    {"role": "Storage-contract (SSTORE2)", "responsibility": "Holds the payload as immutable bytecode; deploy cost is charged once, at write time."},
+    {"role": "EVM (transient storage)", "responsibility": "Provides the 100-gas per-transaction key-value store and guarantees its clearing semantics."},
+    {"role": "Beacon node / rollup sequencer", "responsibility": "Stores and serves blobs until pruning, and verifies the KZG commitment against the versioned hash the L2 contract consumes."}
+  ],
+  "use_cases": [
+    "Storing large, rarely-read payloads (metadata blobs, images, long-form documents, precomputed Merkle trees) at a fraction of SSTORE cost — Solidity-optimised NFT collections and registries",
+    "Reentrancy guards, which are the canonical transient-storage use case: a 100-gas TSTORE/TLOAD replaces a 20,000-gas SSTORE",
+    "Cross-call scratch within one transaction where an untrusted intermediate frame cannot be trusted to pass the value through call arguments",
+    "Rollup data availability: posting batch data as EIP-4844 blobs instead of contract storage or plain calldata",
+    "Freeze-and-point registries (ENS-style) where an update deploys a new record contract and rewrites one slot"
+  ],
+  "avoid_when": [
+    "The data must be mutable in place — code-as-storage is immutable by construction and an update costs a fresh deploy",
+    "The payload is under ~32 bytes, where the SSTORE2 break-even point has not been reached and the pointer SLOAD makes it a loss",
+    "The data must be readable by other contracts — SSTORE2 data is readable by anyone who has the pointer, but transient storage is not readable after the transaction and blobs are not readable at all",
+    "You need deletions or refunds — SSTORE2 pointers cannot be deleted, and transient storage never refunds",
+    "The chain does not support the required opcode (transient storage needs Cancun or later; blobs need Cancun), or the deployment targets a fork without them"
+  ],
+  "anti_patterns": [
+    "Using transient storage without clearing the slot to save the 100 gas, which restricts the contract to a single call per transaction and destroys composability with composed transactions",
+    "Treating transient storage as a cheap SSTORE replacement for anything that must persist across transactions — it is silently zeroed",
+    "Deploying an SSTORE2 store without the STOP prefix, leaving a callable contract holding the data",
+    "Ignoring the 24,576-byte code-size limit on a single stored payload and failing mid-write",
+    "Storing mutable state in code-as-storage and re-deploying on every update without accounting for the deploy cost and the dead stores left behind",
+    "Expecting a full 20-byte address pointer to be free — it usually adds a slot read; use a small packable pointer or pack the pointer with adjacent state"
+  ],
+  "known_attacks": [
+    "Stale-pointer aliasing — if a pointer type allows reuse (a custom key rather than an auto-generated address), an old pointer can be made to resolve to attacker-chosen data",
+    "Unbounded transient-storage growth — TSTORE presents a linear-cost way to allocate node memory; a malicious call pattern within a transaction can consume the block gas budget with transient writes",
+    "Reentrancy-lock poisoning — a transient lock left set after an external call composes wrongly and can be exploited by a read-only reentrant call that assumes the lock is free",
+    "Blob non-accessibility misuse — a rollup that assumes EVM access to blob contents, or that treats blob presence as proof of L2 inclusion",
+    "Compressed-payload corruption — a decompressor that trusts the compressed stream length can read past the buffer or produce a wrong-sized output that downstream code treats as valid"
+  ],
+  "mitigations": [
+    "Always clear transient storage at the end of the external call into your contract, even though it costs 100 gas; the EIP-1153 and Solidity teams both recommend this explicitly",
+    "Use SSTORE2's auto-generated address rather than a reusable custom key, or make the key single-use",
+    "Prefix the stored payload with a STOP opcode and verify `extcodesize(pointer) >= 1` before every `EXTCODECOPY` read",
+    "Cap payload size below the 24,576-byte contract limit and revert early rather than failing inside the creation",
+    "Anchor blob commitments (versioned hashes) on-chain while keeping the canonical data on L2; never depend on blobs as a long-term archive",
+    "Bounds-check the decompressor against `calldatasize()`/`codesize()` and validate the declared output length before allocating"
+  ],
+  "audit_checklist": [
+    "Is every transient-storage slot cleared at the end of the external call into the contract?",
+    "Does any state that must persist across transactions sit in transient storage by mistake?",
+    "Is the SSTORE2 payload STOP-prefixed, and is `extcodesize` checked before every code read?",
+    "Is the payload size guaranteed to be under 24,576 bytes, with an early revert rather than a mid-creation failure?",
+    "Are code-as-storage pointers write-once, or can a custom key be reused?",
+    "Does updating a pointer leave old stores permanently reachable or permanently orphaned (and is that accounted for)?",
+    "Does the decompressor bounds-check against the actual buffer and validate the output length?",
+    "If blobs are used, is the on-chain commitment verified and is it clear the data is pruned after a bounded window?"
+  ],
+  "related_patterns": ["calldata-over-memory", "storage-packing", "eip4844-blob", "eternal-storage-pattern"],
+  "design_principles": [
+    "Match the data location to the data's lifetime — persistent storage is the only location that survives a transaction, and it should be used only for that",
+    "Move cost, do not remove it — the pointer, the decompression, and the deploy are all still paid; the pattern only relocates the expensive part",
+    "Immutability is a feature — freeze-and-pointer turns a mutability requirement into a versioning problem the caller must solve",
+    "Composability beats micro-optimisation — a 100 gas saving that restricts the contract to one call per transaction is a loss"
+  ],
+  "best_practices": [
+    "Default to transient storage for reentrancy guards and per-transaction scratch; it is 100 gas flat with no cold/warm penalty",
+    "Clear every transient slot before returning to the caller, unless the slot is intentionally passed to a composed call later in the same transaction",
+    "For large immutable payloads, compress first, then store as code, and keep the pointer small enough to pack with adjacent state",
+    "Keep SSTORE2 payloads under the contract size limit and reject oversize writes early",
+    "Treat compression as untrusted input: validate lengths on both compress and decompress paths",
+    "Use EIP-4844 blobs for rollup batch data, and treat the blob only as a temporary commitment, never as the canonical copy"
+  ],
+  "ecosystem": [
+    "EIP-1153: Transient storage opcodes (TSTORE/TLOAD, Cancun) — https://eips.ethereum.org/EIPS/eip-1153",
+    "Solidity 0.8.24 transient storage support and the compiler warning on `tstore` in assembly — https://www.soliditylang.org/blog/2024/01/26/transient-storage/",
+    "Vectorized, Solady SSTORE2 (code-as-storage with CREATE/CREATE2/CREATE3) and LibTransient — https://github.com/Vectorized/solady/blob/main/src/utils/SSTORE2.sol",
+    "0xSequence SSTORE2 — published gas comparison tables vs SLOAD/SSTORE — https://github.com/0xsequence/sstore2",
+    "Philogy, SSTORE3 — small packable pointers for code-as-storage — https://github.com/Philogy/sstore3",
+    "Vectorized, Solady LibZip — FastLZ/RLE compression for storage and calldata, https://github.com/Vectorized/solady/blob/main/src/utils/clz/LibZip.sol",
+    "EIP-4844: Shard Blob Transactions — rollup batch data posting, blob pruning window, KZG versioned hashes — https://eips.ethereum.org/EIPS/eip-4844"
+  ],
+  "benefits": [
+    "Transient storage replaces a 22,100-gas cold SSTORE with a flat 100-gas TSTORE for anything that only needs to survive within one transaction",
+    "Code-as-storage writes reach ~3.35x SSTORE savings at 24 KiB and reads become cheaper than SLOAD from two words onward",
+    "Transients have no cold/warm distinction, no state-trie update and no refund accounting, so their cost is trivially predictable",
+    "Compressing before the write reduces the number of 32-byte words that must be stored, sometimes by a large factor",
+    "Blobs let a rollup post batch data without paying storage costs and without forcing validators to retain it long-term",
+    "Freeze-and-pointer turns unbounded in-place updates into a single cheap pointer write",
+    "The ABI is unaffected; callers and selectors are unchanged"
+  ],
+  "quality_attributes": {
+    "security": 6,
+    "cost_efficiency": 10,
+    "scalability": 8,
+    "decentralization": 5,
+    "composability": 6,
+    "liquidity": 3,
+    "simplicity": 4,
+    "privacy": 5
+  },
+  "tradeoffs": [
+    "Code-as-storage is immutable — updates cost a fresh contract deployment and leave dead stores that cannot be reclaimed",
+    "The pointer is not free: an SSTORE2 read needs an extra SLOAD to fetch the address, which is exactly why SSTORE3's smaller packable pointer exists",
+    "SSTORE2 payloads are capped by the 24,576-byte contract size limit, so large blobs need chunking across multiple stores plus a chunk-list pointer",
+    "Transient storage silently zeroes at the transaction boundary, which is a foot-gun that produces plausible-looking wrong answers rather than reverts",
+    "Skipping transient clear to save 100 gas breaks composition, so the optimisation that feels free is the one that causes the hardest bug",
+    "Blobs are pruned after roughly 18 days and are not EVM-readable, so they are a transport, never an archive",
+    "Compression trades CPU for gas and adds a decompressor whose bounds checks are a real bug surface",
+    "Moving cost from storage to calldata shifts it to the caller as intrinsic gas (4 gas/zero byte, 16 gas/non-zero byte), so the saving is not uniformly social"
+  ],
+  "references": [
+    "Alexey Akhunov, Moody Salem, EIP-1153: Transient storage opcodes, 2018 — https://eips.ethereum.org/EIPS/eip-1153",
+    "Solidity team, Transient Storage Opcodes in Solidity 0.8.24, 2024 — https://www.soliditylang.org/blog/2024/01/26/transient-storage/",
+    "Vectorized, Solady SSTORE2 — code-as-storage write/read via CREATE, CREATE2 and CREATE3, https://github.com/Vectorized/solady/blob/main/src/utils/SSTORE2.sol",
+    "0xSequence, SSTORE2 — cost tables vs SLOAD/SSTORE, break-even at 32 bytes, up to 176x read savings, https://github.com/0xsequence/sstore2",
+    "Philogy, SSTORE3 — packable small pointers and cold-SLOAD vs cold-code-read arithmetic (2100 vs 2600 + ceil(n/32)*3), https://github.com/Philogy/sstore3",
+    "Vitalik Buterin et al., EIP-4844: Shard Blob Transactions, 2022 — blob format, pruning window, KZG versioned hashes — https://eips.ethereum.org/EIPS/eip-4844",
+    "Vitalik Buterin et al., EIP-2929: Gas cost increases for state access opcodes, 2020 — COLD_SLOAD_COST 2100, WARM_STORAGE_READ_COST 100 — https://eips.ethereum.org/EIPS/eip-2929"
+  ],
+  "version": "1.0.0"
+}
