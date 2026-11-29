@@ -1,7 +1,9 @@
 # Workflows — blockchain-pattern MCP in OMP
 
 Recipes for the four jobs this server is used for. Tool parameters and output fields are in
-`tools.md`; the entry-point rules (deadline, job trio) are in `SKILL.md`.
+`skill://blockchain-pattern-mcp/references/tools.md`; the entry-point rules (deadline, job trio) are in `skill://blockchain-pattern-mcp/SKILL.md`.
+`skill://blockchain-pattern-mcp/...` URIs resolve to files beside `SKILL.md` in this skill; bare `tools.md` / `workflows.md` names resolve against the session cwd and will dangle.
+
 
 Every call below is a JSON write to a device:
 
@@ -23,8 +25,8 @@ write xd://mcp__blockchain_pattern_<tool>  <json args>
 
 Use this when the agent will implement the system itself. `analyze_blockchain` returns the
 recommended style, top-k pattern cards (each with requirements-weighted `analysis_score`), an
-aggregate 0–10 quality profile of those patterns, matched domains, and
-strengths/weaknesses/recommendations — no generated design.
+aggregate 0–10 quality profile of those patterns, matched domains, requirement weights,
+a style-fallback flag, and strengths/weaknesses/recommendations — no generated design.
 
 There is no analyze-only job, so raise the server timeout first (Recipe 2); the call is one
 lightweight LLM round trip (~1 minute), far cheaper than a design run.
@@ -36,9 +38,10 @@ lightweight LLM round trip (~1 minute), far cheaper than a design run.
 Write the code against `selected_patterns` — each card carries context, mechanism, invariants,
 benefits, tradeoffs, known attacks, mitigations, and an audit checklist. `analysis_score` is the
 requirements-weighted ranking score; `quality_metrics` is only the aggregate quality profile of
-those patterns (the mean of their `quality_attributes`), not requirement weights — prioritise from
-the requirements you already have. `is_fallback: true` means the `state-channel` placeholder won:
-do not code against `recommended_style`; pick a real style explicitly or ask.
+those patterns (the mean of their `quality_attributes`) — the per-attribute requirement weights
+arrive separately in `requirement_weights` (0.0–1.0 each). `is_fallback: true` (or
+`style_fallback: true`) means the `state-channel` placeholder won: do not code against
+`recommended_style`; pick a real style explicitly or ask.
 
 When the caller wants the design artifact instead (components, relationships, API contracts, data
 models, event contracts, plus the evaluation), use Recipe 1.
@@ -94,12 +97,21 @@ Expect the whole job to land in the 5–10 minute range.
 
 ## Recipe 2 — One-shot `design_blockchain`
 
-Only for a user who prefers one blocking call and accepts a multi-minute turn. First raise the
-deadline for this server in `~/.omp/agent/mcp.json`:
+Only for a user who prefers one blocking call and accepts a multi-minute turn. First add the
+server (or raise the deadline on the existing entry) under `mcpServers` in `~/.omp/agent/mcp.json`:
 
 ```json
-"blockchain-pattern": { "type": "http", "url": "http://localhost:8813/mcp", "timeout": 900000 }
+"mcpServers": {
+  "blockchain-pattern": {
+    "type": "http",
+    "url": "http://localhost:8823/mcp",
+    "timeout": 900000
+  }
+}
 ```
+
+Port `8823` is the dev compose stack (README Path A, default); use `8813` for the persistent
+systemd stack (Path B) — match the stack you actually run (see README.md / INSTALL.md).
 
 - `timeout` is milliseconds; `0` disables the client-side deadline entirely.
 - `OMP_MCP_TIMEOUT_MS` overrides every per-server value process-wide.
@@ -133,7 +145,7 @@ still validate against the 109 `BlockchainStyle` values, so prefer a real name f
 ```
 
 → 3 patterns for `mev`; unknown categories return `[]`, so a typo looks like an empty
-catalog — cross-check against the 16 valid category values in `tools.md`.
+catalog — cross-check against the 16 valid category values in `skill://blockchain-pattern-mcp/references/tools.md`.
 
 **Narrow by domain** instead when the category is unclear:
 
@@ -187,17 +199,18 @@ skipped with a log line, not an error.
  "domain": "bridge"}
 ```
 
-Returns `{summary, metrics, recommendations}` — `summary` is a string carrying the overall `n/100`
-score, `metrics` maps attribute → score on a **0–10** scale (including `overall_quality`), and
-`recommendations` is a flat string list (the per-area map is flattened, each entry tagged with the
-component it targets). The call is an LLM round trip — minutes, so it needs the raised timeout
-from Recipe 2.
+Returns `{summary, metrics, recommendations, integrity_findings}` — `summary` is a string carrying
+the overall `n/100` score, `metrics` maps attribute → score on a **0–10** scale (including
+`overall_quality`), `recommendations` is a flat string list (the per-area map is flattened, each
+entry tagged with the component it targets), and `integrity_findings` lists advisory DIV-N
+cross-reference notes on the supplied design (never blocking). The call is an LLM round trip —
+minutes, so it needs the raised timeout from Recipe 2.
 
 Input validation is strict: `overview.style` must be one of the 109 `BlockchainStyle` values,
 `overview.category` one of the 16 categories, `principles` needs at least one entry, and every
 component needs a kebab-case `id` plus a non-empty `responsibilities` list — otherwise
 `ERR_012: overview failed validation` comes back quickly, before any LLM work. See the design
-dict shape in `tools.md` for the minimum viable payload.
+dict shape in `skill://blockchain-pattern-mcp/references/tools.md` for the minimum viable payload.
 
 Report order: state the overall score first, then metrics below ~7 on the 0–10 scale, then the
 recommendations grouped by the component/attribute they target.
@@ -263,17 +276,18 @@ attributes are `security`, `cost_efficiency`, `scalability`, `decentralization`,
 
 ### `matched_domains` and fallback
 
-Top domain slugs with `fusion_score` and `rerank_score`. When the top score is below
-`retrieval.style_score_threshold` (50) or `is_fallback` is `true`, the analyser substituted
-`state-channel` — expected behaviour. Pass `override_style` (design/submit) or `style`
-(generate) when the requirement clearly calls for another style.
+Top domain slugs with `fusion_score` and `rerank_score`. When the top `analysis_score` is below
+`retrieval.style_score_threshold` (50), `recommended_style` is substituted with `state-channel`
+(`style_fallback: true`; `selected_patterns` still holds the real candidates). `is_fallback: true`
+is the rarer empty-recall case instead. Either way this is expected behaviour — pass
+`override_style` (design/submit) or `style` (generate) when the requirement clearly calls for another style.
 
 ### `alternative_styles`
 
-`{pattern_name, style, score}` runner-ups (present in `design_blockchain` and job results; the
-bare `analyze_blockchain` call returns `selected_patterns` with `analysis_score` instead). Use
-them to present a genuine second option — e.g. `optimistic-rollup` → `zk-rollup` — instead of an
-invented comparison.
+`{name, score}` runner-ups — present in `design_blockchain` and job results, excluding the
+delivered `final_style` and empty when the pipeline fell back. (The bare `analyze_blockchain`
+call returns `selected_patterns` with `analysis_score` instead.) Use them to present a genuine
+second option — e.g. `optimistic-rollup` → `zk-rollup` — instead of an invented comparison.
 
 ---
 
@@ -284,7 +298,7 @@ invented comparison.
 | `MCP failure … failure: timeout … Request timeout after 30000ms` | OMP's per-request MCP deadline; server progress notifications do not extend it | use the job trio, or set `"timeout": 900000` (or `0`) for `blockchain-pattern` and `/mcp reload`. The aborted call's outcome is unknown — a job submitted before the timeout can still be polled; a one-shot call was discarded |
 | `read mcp://pattern://erc4337` says `Pattern not found: erc4337` | `pattern://` (and `template://`, `component://`) are registered by both pattern servers; OMP picked the sibling | read patterns via `get_blockchain_pattern` |
 | `read mcp://template://modular-blockchain-template` says `Template not found` | same sibling collision; the template exists on this server | use a client where the target server is unambiguous, or skip templates |
-| `ERR_012: overview failed validation` on evaluate | hand-written design failed schema validation | use the design dict shape in `tools.md`; check `overview.style`/`category` and component `id`/`responsibilities` |
+| `ERR_012: overview failed validation` on evaluate | hand-written design failed schema validation | use the design dict shape in `skill://blockchain-pattern-mcp/references/tools.md`; check `overview.style`/`category` and component `id`/`responsibilities` |
 | `1 validation error for call[analyze] …` (no `ERR_` code) | FastMCP schema validation rejected the argument before the tool ran | fix the argument (blank/stripped requirements, control characters, over-length strings) |
 | Tool list changed / calls fail after an edit to `src/` | OMP keeps stale MCP connections | `/mcp reload` (full) or `/mcp reconnect blockchain-pattern` |
 | `ERR_009` | LLM provider problem on the server side (model, credentials, quota) | report the message; do not retry blindly — check the server's generator config |

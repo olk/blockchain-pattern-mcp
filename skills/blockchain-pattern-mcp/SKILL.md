@@ -1,6 +1,6 @@
 ---
 name: blockchain-pattern-mcp
-description: Designs on-chain and off-chain system designs via the blockchain-pattern MCP server (OMP server name `blockchain-pattern`). Analyses requirements and domain, selects from 109 patterns (zk-rollup, optimistic-rollup, constant-product-amm, erc4337, erc4626-vault and 104 more), generates full designs with components, relationships, API contracts, data models and event contracts, and evaluates quality across security, cost efficiency, scalability, decentralization, composability, liquidity, simplicity and privacy. Use when designing a new on-chain/off-chain system, comparing blockchain styles, evaluating an existing design, or exploring the pattern catalog. Triggers on requests to design the system for a bridge/DEX/lending market/wallet, compare zk-rollup vs optimistic-rollup, evaluate this protocol design, choose a blockchain pattern for X. Do NOT use for implementing individual contracts, DevOps or IaC configuration, code-level refactoring, or single-contract design. Requires the blockchain-pattern MCP server connected.
+description: "Blockchain system design via the blockchain-pattern MCP server: analyses requirements and domain, selects from 109 patterns (zk-rollup, optimistic-rollup, constant-product-amm, erc4337, erc4626-vault and 104 more), generates full designs (components, relationships, API contracts, data models, event contracts), and evaluates quality across security, cost efficiency, scalability, decentralization, composability, liquidity, simplicity and privacy. Use when designing a new on-chain/off-chain system, comparing blockchain styles, evaluating an existing design, or exploring the pattern catalog. Triggers on bridge/DEX/lending-market/wallet design requests, style comparisons, and design evaluations. Do NOT use for single-contract implementation, DevOps/IaC, or code refactoring. Requires the blockchain-pattern MCP server connected."
 ---
 
 # blockchain-pattern MCP
@@ -20,7 +20,7 @@ Blockchain design pipeline exposed by the `blockchain-pattern` MCP server on thi
 
 OMP applies one MCP request deadline, resolved in this order: `OMP_MCP_TIMEOUT_MS` env → the server's `timeout` field (milliseconds) in `~/.omp/agent/mcp.json` → **30 000 ms default**. It is a single timer per request (`src/mcp/timeout.ts`, `src/mcp/transports/http.ts`); server progress notifications do **not** extend it, so the server's 30 s heartbeat buys nothing here.
 
-`blockchain-pattern` has no `timeout` entry in `~/.omp/agent/mcp.json` on this host, so the 30 s deadline applies. Every LLM-backed tool exceeds it — the pipeline shape is the same one measured on the sibling pattern server from the other catalogue, where analyse took ~66 s, generate ~211 s, evaluate ~197 s, and the full design 5–10 minutes:
+If the `blockchain-pattern` entry in `~/.omp/agent/mcp.json` sets no `timeout`, the 30 s deadline applies. Every LLM-backed tool exceeds it — the pipeline shape is the same one measured on the sibling pattern server from the other catalogue, where analyse took ~66 s, generate ~211 s, evaluate ~197 s, and the full design 5–10 minutes:
 
 | Call | Device | Latency |
 |------|--------|---------|
@@ -49,11 +49,19 @@ next: Check server health or increase the MCP timeout; the request outcome is un
 
 The timeout does not stop the server: the aborted call keeps running and its result goes nowhere. The outcome is unknown — a background job submitted before the timeout keeps running and can still be polled. The server's own tool descriptions call `design_blockchain` the default for callers that want the design artifact and the job trio "only for clients with short request timeouts (Cursor, Claude Desktop)"; under OMP's 30 s deadline **OMP is that client** — use the job trio for designs, whose result survives in the server's job store. `analyze_blockchain` (the guidance-only path for coding agents that write their own code) has no async job: raise the deadline first, as described below.
 
-To run the blocking one-shot pipeline instead, raise the deadline for this server — edit `~/.omp/agent/mcp.json`:
+To run the blocking one-shot pipeline instead, add the server (or raise the deadline on the existing entry) under `mcpServers` in `~/.omp/agent/mcp.json`:
 
 ```json
-"blockchain-pattern": { "type": "http", "url": "http://localhost:8813/mcp", "timeout": 900000 }
+"mcpServers": {
+  "blockchain-pattern": {
+    "type": "http",
+    "url": "http://localhost:8823/mcp",
+    "timeout": 900000
+  }
+}
 ```
+
+Port `8823` is the dev compose stack (README Path A, default); use `8813` for the persistent systemd stack (Path B) — match the stack you actually run (see README.md / INSTALL.md).
 
 `"timeout": 0` disables client-side MCP timeouts for the server. Then `/mcp reload`. A project `.omp/mcp.json` entry shadows the user entry; the user file's `disabledServers`/`enabledServers` win over both.
 
@@ -74,7 +82,7 @@ Device prefix = server name lowercased with `-` → `_` (`blockchain-pattern` �
 - `domain` — problem-space tag (1–200 chars, e.g. `bridge`, `defi-trading`, `l2-scaling`, `wallet`); drives BM25 + dense + cross-encoder pattern retrieval over 24 category/layer slugs. Results are `{slug, fusion_score, rerank_score}` in `matched_domains`. A pattern matches when the slug equals its `category` **or** its `layer`.
 - `style` / `override_style` — blockchain design decision (1–100 000 chars), one of the 109 `BlockchainStyle` names; **the same vocabulary as pattern names**, e.g. `zk-rollup`, `optimistic-rollup`, `state-channel`, `constant-product-amm`, `erc4337`. `override_style` (design/submit) and `style` (generate) win over the analyse-derived style.
 
-An unknown style string is **not** rejected: guidance falls back to a generic default and the override flows into generation. If retrieval's top score is below `retrieval.style_score_threshold` (default 50), the server falls back to `state-channel` and sets `is_fallback: true` — expected behaviour, not an error.
+An unknown style string is **not** rejected: guidance falls back to a generic default and the override flows into generation. If the top requirements-weighted `analysis_score` is below `retrieval.style_score_threshold` (default 50), `recommended_style` is substituted with `state-channel` and `style_fallback: true` is set (`selected_patterns` still holds the real scored candidates). `is_fallback: true` is the separate, rarer case where stage-1 recall found no real candidate at all — expected behaviour, not an error, in both cases.
 
 ### 4. Do not read patterns through `mcp://pattern://…` on this host
 
@@ -129,17 +137,18 @@ Existing design to score?
 | `failed` | `Job failed — see the error field.` | report `error` |
 | `cancelled` | `Job was cancelled by a cancel_blockchain_design call.` | report; offer to resubmit |
 
-4. **Cancel** — `write xd://mcp__blockchain_pattern_cancel_blockchain_design` with `{"job_id": "..."}` → `{"job_id": "...", "status": "cancelled", "cancelled": true, "task_was_running": true, "message": "..."}`. Best-effort: the pipeline checks the flag at stage boundaries, so up to one LLM call may still land. Terminal jobs cannot be cancelled (`ERR_404` for unknown ids).
+4. **Cancel** — `write xd://mcp__blockchain_pattern_cancel_blockchain_design` with `{"job_id": "..."}` → `{"job_id": "...", "status": "cancelled", "cancelled": true, "task_was_running": true, "message": "..."}`. Best-effort: the pipeline checks the flag at stage boundaries, so up to one LLM call may still land. Jobs already `completed`/`failed`/`cancelled` return `cancelled: false`; unknown ids raise `ERR_404`.
 
 ## Interpreting results
 
 - `final_quality_score` (0–100): ≥ 75 strong, 50–74 workable with named tradeoffs, < 50 means the pipeline regenerated and still returned its best attempt
 - `attempts` (1–3 with the default `max_tries`): > 1 means the pipeline self-healed — read `evaluation.recommendations` to see what changed
-- `evaluation.summary.overall_score` (0–100), `strengths`, `weaknesses`, `critical_findings`; `evaluation.metrics[]` carries `{name, score 0–100, description, findings, recommendations}` per attribute
+- `evaluation.summary.overall_score` (0–100), `strengths`, `weaknesses`, `critical_findings`; `evaluation.metrics[]` carries `{name, score 0–100, description, findings, recommendations, reasoning}` per attribute
 - The quality attributes are the eight keys attested in `docs/pattern-schema.json`: `security`, `cost_efficiency`, `scalability`, `decentralization`, `composability`, `liquidity`, `simplicity`, `privacy`
 - `evaluation.recommendations` is a map keyed by area (`{"security": [...], "decentralization": [...]}`); `evaluate_blockchain` flattens it to a list and scores 0–10
-- `final_style` + `alternative_styles` (`{pattern_name, style, score}` runner-ups) — present a genuine second option instead of an invented comparison
-- `matched_domains`: retrieval slugs with `fusion_score`/`rerank_score`; a low top score (or `is_fallback: true`) explains the `state-channel` fallback
+- `final_style` + `alternative_styles` (`{name, score}` runner-ups, excluding the delivered style; empty on fallback) — present a genuine second option instead of an invented comparison
+- `matched_domains`: retrieval slugs with `fusion_score`/`rerank_score`; a low top `analysis_score` (→ `style_fallback: true`) or empty recall (`is_fallback: true`) explains the `state-channel` substitution
+- `analyze_blockchain` extras: `requirement_weights` (0.0–1.0 per attribute; drove the deterministic ranking) and `style_fallback` (true when `recommended_style` is the fallback); `evaluate_blockchain` adds `integrity_findings` (advisory DIV-N notes, never blocking)
 
 ## Prompts (workflow templates)
 
@@ -158,3 +167,5 @@ Interactive OMP sessions expose each server prompt as a slash command named `<se
 
 - `skill://blockchain-pattern-mcp/references/tools.md` — per-tool schemas, exact output fields, error codes, the deadline-failure format, tool annotations, and the design-dict shape
 - `skill://blockchain-pattern-mcp/references/workflows.md` — recipes (job trio, raised-timeout one-shot, catalog → generate, evaluate, prompts), result interpretation, and OMP troubleshooting
+
+`skill://blockchain-pattern-mcp/...` URIs resolve to files beside this `SKILL.md`; bare `references/...` paths resolve against the session cwd and will dangle.

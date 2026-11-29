@@ -1,6 +1,8 @@
 # Tool reference — blockchain-pattern MCP server
 
-OMP-native reference for the `blockchain-pattern` server. The deadline policy that decides which entry point to use and the domain/style vocabulary live in `SKILL.md`; this file carries the per-tool parameter and output detail. Everything below was read off the server source (`src/tools/`, `src/resources/`, `src/mcp_prompts/`) and the frozen pattern catalogue in `pattern/`.
+OMP-native reference for the `blockchain-pattern` server. The deadline policy that decides which entry point to use and the domain/style vocabulary live in `skill://blockchain-pattern-mcp/SKILL.md`; this file carries the per-tool parameter and output detail. Everything below was read off the server source (`src/tools/`, `src/resources/`, `src/mcp_prompts/`) and the frozen pattern catalogue in `pattern/`.
+
+`skill://blockchain-pattern-mcp/...` URIs resolve to files beside `SKILL.md` in this skill; bare `SKILL.md` / `tools.md` names resolve against the session cwd and will dangle.
 
 ## How to call a tool
 
@@ -74,7 +76,9 @@ Output (flat object):
 | `quality_metrics` | aggregate 0–10 quality profile: per-attribute mean of the selected patterns' `quality_attributes` (`security`, `cost_efficiency`, `scalability`, `decentralization`, `composability`, `liquidity`, `simplicity`, `privacy`); not requirements-derived weights |
 | `matched_domains` | `{slug, fusion_score, rerank_score}` retrieval results |
 | `strengths`, `weaknesses`, `recommendations` | heuristic assessment derived from the selected patterns' quality attributes |
-| `is_fallback` | `true` when retrieval scored below the threshold and `state-channel` was substituted |
+| `is_fallback` | `true` when no real domain match was found and the `state-channel` fallback was used |
+| `requirement_weights` | per-attribute priorities (0.0–1.0) the LLM extracted from `requirements`; these drove the deterministic `analysis_score` ranking (may be `null`) |
+| `style_fallback` | `true` when `recommended_style` is the `state-channel` fallback rather than the top-scored selected pattern (top `analysis_score` below `style_score_threshold`, or empty selection) |
 
 ### `generate_blockchain`
 
@@ -89,7 +93,7 @@ Skips the analyse leg: use it when the style and patterns are already known.
 }
 ```
 
-Omit `selected_patterns` to let domain retrieval pick them; unknown names are skipped with a log line, not an error. Latency: one LLM round trip — minutes, so it aborts under OMP's default deadline exactly like `analyze_blockchain`. Not idempotent.
+If `selected_patterns` is omitted it defaults to `[]`: no domain retrieval runs — the design is generated with zero pattern context. Pass explicit names (discover them via `analyze_blockchain` or the catalog tools); unknown names are skipped with a log line, not an error. Latency: one LLM round trip — minutes, so it aborts under OMP's default deadline exactly like `analyze_blockchain`. Not idempotent.
 
 Output is the **design dict itself** (not wrapped in `design`): `overview`, `components`, `relationships`, `quality_attributes`, `api_contracts`, `shared_data_models`, `event_contracts` — see [Design dict shape](#design-dict-shape).
 
@@ -112,6 +116,7 @@ Output is **flattened**, unlike the `evaluation` object inside `design_blockchai
   summary: string;                  // "Overall score: 35.0/100"
   metrics: Record<string, number>;  // per-attribute score on a 0-10 scale, incl. overall_quality
   recommendations: string[];        // flattened from the per-area map, each tagged with component + rationale
+  integrity_findings: string[];        // advisory DIV-N cross-reference notes on the supplied design; never blocks
 }
 ```
 
@@ -132,7 +137,7 @@ plus its evaluation; coding agents that will write the implementation themselves
 }
 ```
 
-Latency 5–10 minutes: the analyse, generate, and evaluate legs each take minutes, and the pipeline runs them per attempt (up to 3 attempts) → it aborts under OMP's default 30 s deadline. Use the job trio, or raise the server timeout first (see `SKILL.md`). Its tool description recommends using it directly and calls the job trio "only for clients with short request timeouts" — under OMP's deadline that advice is wrong.
+Latency 5–10 minutes: the analyse, generate, and evaluate legs each take minutes, and the pipeline runs them per attempt (up to 3 attempts) → it aborts under OMP's default 30 s deadline. Use the job trio, or raise the server timeout first (see `skill://blockchain-pattern-mcp/SKILL.md`). Its tool description recommends using it directly and calls the job trio "only for clients with short request timeouts" — under OMP's deadline that advice is wrong.
 
 Output (same schema as the job's `result`):
 
@@ -146,7 +151,7 @@ Output (same schema as the job's `result`):
 | `final_quality_score` | 0–100 score of the best attempt |
 | `matched_domains` | retrieval slugs + fusion scores |
 | `is_fallback` | `true` when the `state-channel` fallback was used |
-| `alternative_styles` | `{pattern_name, style, score}` runner-ups |
+| `alternative_styles` | `{name, score}` runner-ups (excludes the delivered `final_style`; empty when the pipeline fell back) |
 
 Refinement loop: retries while the best score stays below `retrieval.min_quality_score` (default 50), up to `retrieval.max_tries` generate attempts (config default 3).
 
@@ -333,7 +338,7 @@ Config lives in the server's `config/config.json` (env-overridable) — useful w
 |---------|-----|---------|--------|
 | `retrieval.max_tries` | `RETRIEVAL_MAX_TRIES` | 3 | max generate attempts before returning the best one |
 | `retrieval.min_quality_score` | `RETRIEVAL_MIN_QUALITY_SCORE` | 50 | retry threshold on the 0–100 score |
-| `retrieval.style_score_threshold` | `RETRIEVAL_STYLE_SCORE_THRESHOLD` | 50 | below this, `state-channel` + `is_fallback: true` |
+| `retrieval.style_score_threshold` | `RETRIEVAL_STYLE_SCORE_THRESHOLD` | 50 | top `analysis_score` below this → `recommended_style: state-channel` + `style_fallback: true` |
 | `retrieval.top_k_patterns` | `RETRIEVAL_TOP_K_PATTERNS` | 5 | patterns carried into generation |
 | `tasks.heartbeat_interval_seconds` | `TASKS_HEARTBEAT_INTERVAL_SECONDS` | 30 | progress notifications (other clients only; OMP's deadline ignores them) |
 | `pipeline.timeout_seconds` | `PIPELINE_TIMEOUT_SECONDS` | 1200 | wall-clock budget for one complete design run (all phases, all retries); expiry cancels the run and the call fails with `WorkflowTimeoutError` |
