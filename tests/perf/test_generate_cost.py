@@ -36,7 +36,7 @@ import pytest
 from src.config import ConfigManager, RerankerConfig, RetrievalConfig, ServerConfig
 from src.schemas.blockchain import BlockchainDesignResponse, BlockchainDesignResponseWire
 from src.schemas.patterns import Pattern
-from src.schemas.enums import PatternCategory, BlockchainDomain
+from src.schemas.enums import PatternCategory, PatternLayer
 
 
 @pytest.mark.perf
@@ -134,22 +134,18 @@ def test_generate_subphase_timings_mocked() -> None:
     pipeline = create_test_pipeline()
     selected_patterns = [
         Pattern(
-            name="event-driven",
-            context="Async communication system",
-            category=PatternCategory.BRIDGE,
-            benefits=["Loose coupling", "Independent scaling"],
-            tradeoffs=["Eventual consistency"],
-            quality_attributes={"scalability": 9, "maintainability": 7, "reliability": 7, "security": 6, "performance": 9},
-            suitable_domains=[BlockchainDomain.E_COMMERCE],
-            use_cases=["High throughput"],
-            avoid_when=["Strong consistency required"],
-            component_types=["Message Broker", "Event Handler"],
-            technology_stack=["Kafka", "FastAPI"],
-            anti_patterns=["Chatty APIs"],
-            migration_from=["Monolith"],
-            migration_to=["Event-driven"],
-            design_principles=["Idempotency", "Schema registry"],
-            best_practices=["Dead-letter queues"],
+            name="constant-product-amm",
+            context="Decentralized token exchange without order books",
+            category=PatternCategory.DEFI_TRADING,
+            layer=PatternLayer.DEFI_TRADING,
+            benefits=["Always-on liquidity", "Permissionless listing"],
+            tradeoffs=["Impermanent loss", "MEV exposure"],
+            quality_attributes={"liquidity": 9, "simplicity": 8, "security": 6},
+            use_cases=["Long-tail token trading"],
+            avoid_when=["Large single trades against thin liquidity"],
+            anti_patterns=["Unbounded price impact"],
+            design_principles=["x*y=k invariant"],
+            best_practices=["Concentrated liquidity ranges"],
         )
     ]
 
@@ -202,7 +198,7 @@ def test_generate_subphase_timings_mocked() -> None:
         return await pipeline.generate(
             requirements="Test requirements",
             domain="test-domain",
-            style="event-driven",
+            style="constant-product-amm",
             selected_patterns=[p.model_dump() for p in selected_patterns],
         )
 

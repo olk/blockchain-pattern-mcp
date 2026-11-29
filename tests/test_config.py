@@ -469,17 +469,6 @@ class TestMinFusionScoreScaleInteraction:
     ServerConfig validator (and the field's `le=RANK_FUSION_BLEND_MAX`
     constraint) catch this."""
 
-    @staticmethod
-    def _server(**overrides) -> "ServerConfig":
-        kwargs = {
-            "generator": {"provider": "openai", "config": {"model": "gpt-4"}},
-            "embedder": {"provider": "tei", "config": {"base_url": "http://x"}},
-            "reranker": {"config": {"base_url": "http://x"}},
-            "retrieval": {"min_fusion_score": 0.25},
-        }
-        kwargs.update(overrides)
-        return ServerConfig(**kwargs)
-
     def test_field_validator_rejects_floor_above_blend_max(self) -> None:
         """Field-level le=RANK_FUSION_BLEND_MAX rejects values like 0.25."""
         from src.config import RANK_FUSION_BLEND_MAX

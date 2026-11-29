@@ -131,7 +131,7 @@ class JobsStoreStateMachine(RuleBasedStateMachine):
                     await setter(jid, *SETTER_ARGS[kind])
 
         self._run(_apply())
-        self._check_step_agreement(jid)
+        self._check_step_agreement()
 
     @rule(jid=jobs)
     def read_is_side_effect_free(self, jid: str) -> None:
@@ -155,7 +155,7 @@ class JobsStoreStateMachine(RuleBasedStateMachine):
 
     # ── invariants ─────────────────────────────────────────────────────────
 
-    def _check_step_agreement(self, changed_jid: str) -> None:
+    def _check_step_agreement(self) -> None:
         async def _verify() -> None:
             store = await JobsStore.get_instance()
             for jid in self.jids:
