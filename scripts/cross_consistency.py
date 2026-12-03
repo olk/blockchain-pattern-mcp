@@ -82,10 +82,9 @@ def _public_functions(tree: ast.AST) -> list[ast.FunctionDef | ast.AsyncFunction
 
 
 def main() -> int:
+    # argparse %-formats help strings; escape literal percents there.
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument(
-        "--strict", action="store_true", help="exit 1 when divergence exceeds 10%"
-    )
+    parser.add_argument("--strict", action="store_true", help="exit 1 when divergence exceeds 10%%")
     args = parser.parse_args()
 
     model = _checker_identity()
