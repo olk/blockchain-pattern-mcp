@@ -3,6 +3,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/olk/blockchain-pattern-mcp/ci.yml?branch=main)](https://github.com/olk/blockchain-pattern-mcp/actions)
 [![Python 3.12+](https://img.shields.io/badge/python-3.12+-blue.svg)](https://www.python.org/downloads/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+[![M8ven Score](https://m8ven.ai/badge/mcp/olk-blockchain-pattern-mcp-a7hcck)](https://m8ven.ai/mcp/olk-blockchain-pattern-mcp-a7hcck?s=readme)
 
 An MCP (Model Context Protocol) server that provides blockchain design expertise to AI coding agents. Given a requirements string and a domain, it analyses the problem, selects matching blockchain patterns (from 109 built-in patterns), generates a concrete design with components, relationships, API contracts, data models, and event contracts, and evaluates it against eight quality attributes (security, cost efficiency, scalability, decentralization, composability, liquidity, simplicity, privacy).
 
